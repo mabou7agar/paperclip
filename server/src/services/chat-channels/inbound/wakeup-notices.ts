@@ -1,3 +1,5 @@
+import { isCustomerChatConversation } from "../customer-agent.js";
+import { customerNeutralLine } from "../customer-agent-guidance.js";
 import type { DbOrTransaction } from "../runtime-types.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -282,6 +284,13 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
             return 0;
           if (prior && !(await inboundQueueNoticeStillVisible(tx, prior)))
             return 0;
+          // Customers see no queue notices; a turn that did not start gets one neutral line.
+          const customer = await isCustomerChatConversation(tx as never, {
+            companyId: action.companyId,
+            conversationId: action.conversationId,
+            agentId: typeof action.payload.agentId === "string" ? action.payload.agentId : null,
+          });
+          if (customer && context.state !== "not_started") return 0;
           await notifyChatPublicationWork(tx);
           const rows = await tx
             .insert(chatPublications)
@@ -300,7 +309,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
               payload: projectSafeChatPublication({
                 classification: "external",
                 source: "safe_milestone",
-                text: inboundWakePublicationText(context.state),
+                text: customer ? customerNeutralLine(null) : inboundWakePublicationText(context.state),
                 progressState: context.state === "queued" ? "queued" : "failed",
               }),
             })
