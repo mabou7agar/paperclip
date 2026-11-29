@@ -264,6 +264,14 @@ export interface ChatEndpointSetupState {
    * only an explicit false turns it off.
    */
   answerClientGroups?: boolean;
+  /**
+   * WhatsApp and Telegram: the restricted agent that answers customers (client
+   * groups and unlinked customers' direct chats). Staff keep the channel's
+   * assigned agent. Unset: customers are answered by the assigned agent.
+   */
+  customerAgentId?: string | null;
+  /** Who receives filed customer requests; unset means the channel's assigned agent. */
+  customerRequestAssigneeAgentId?: string | null;
 }
 
 /** The client (academy) staff introduced for a WhatsApp or Telegram group. */
@@ -599,6 +607,10 @@ export interface UpdateChatEndpointInput {
   whatsAppCustomerRateLimit?: WhatsAppCustomerRateLimit;
   /** WhatsApp and Telegram: answer unlinked people in client groups as that client's customers (default on). */
   answerClientGroups?: boolean;
+  /** WhatsApp and Telegram: the restricted agent that answers customers (null clears it). */
+  customerAgentId?: string | null;
+  /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
+  customerRequestAssigneeAgentId?: string | null;
 }
 
 export interface ConfigureChatEndpointInput {

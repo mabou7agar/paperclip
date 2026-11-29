@@ -1,3 +1,4 @@
+import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
 import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
@@ -671,7 +672,7 @@ async function resolvePublishedInteractionPromptBindings(
           eq(chatPublications.issueId, issueId),
           eq(chatPublications.state, "published"),
           eq(chatConversations.issueId, issueId),
-          eq(chatEndpoints.assignedAgentId, agentId),
+          chatEndpointServesAgentSql(agentId),
           eq(
             sql<string>`${chatPublications.payload}->>'interactionId'`,
             interactionId,
@@ -930,7 +931,7 @@ async function freshChatSourceAfterPublishedControl(
       and(
         eq(chatEndpoints.id, chatConversations.endpointId),
         eq(chatEndpoints.companyId, companyId),
-        eq(chatEndpoints.assignedAgentId, run.agentId),
+        chatEndpointServesAgentSql(run.agentId),
       ),
     )
     .innerJoin(
@@ -1625,7 +1626,7 @@ export async function resolveChatOriginPublicationBindings(
           eq(chatMessageLinks.direction, "inbound"),
           inArray(chatMessageLinks.commentId, wakeCommentIds),
           eq(chatConversations.issueId, issueId),
-          eq(chatEndpoints.assignedAgentId, lineageAgentId),
+          chatEndpointServesAgentSql(lineageAgentId),
           ...(originEndpointId
             ? [eq(chatConversations.endpointId, originEndpointId)]
             : []),

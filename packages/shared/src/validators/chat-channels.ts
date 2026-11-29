@@ -110,6 +110,8 @@ export const updateChatEndpointSchema = z
       windowMinutes: z.number().int().min(1).max(1440),
     }).strict().optional(),
     answerClientGroups: z.boolean().optional(),
+    customerAgentId: z.string().uuid().nullable().optional(),
+    customerRequestAssigneeAgentId: z.string().uuid().nullable().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

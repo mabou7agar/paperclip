@@ -1,3 +1,4 @@
+import { conversationAgentId, endpointServesAgent } from "./chat-channels/customer-agent.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
 import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
@@ -2255,6 +2256,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         taskUserId: string | null,
       ) => {
         let conversation = existingConversation;
+        // Customers (client groups, unlinked customers' direct chats) go to the
+        // channel's customer agent when one is set; staff keep the assigned agent.
+        const taskAgentId = conversationAgentId(taskEndpoint, {
+          clientGroup: clientGroup !== null,
+          customerSender: !taskUserId,
+          isDirectMessage: thread.isDM,
+        });
         if (conversation) {
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: conversation.issueId });
         }
@@ -2265,13 +2273,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           const responsibleUserId = taskUserId ?? taskEndpoint.sponsorUserId;
           await assertChatTaskCreationAccess(db, {
             companyId: taskEndpoint.companyId,
-            assigneeAgentId: taskEndpoint.assignedAgentId,
+            assigneeAgentId: taskAgentId,
             actor: responsibleUserId ? { type: "board", userId: responsibleUserId, source: "session", ignoreInstanceAdmin: true } : { type: "none" },
             defaults: executionDefaults,
           }, taskTx);
           await assertChatTaskCreationAccess(db, {
             companyId: taskEndpoint.companyId,
-            assigneeAgentId: taskEndpoint.assignedAgentId,
+            assigneeAgentId: taskAgentId,
             actor: { type: "agent", agentId: taskEndpoint.assignedAgentId, companyId: taskEndpoint.companyId, onBehalfOfUserId: responsibleUserId, source: "agent_key" },
             defaults: executionDefaults,
           }, taskTx);
@@ -2289,7 +2297,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               description: clientGroupTaskDescription(`Started from ${PROVIDER_LABELS[taskEndpoint.provider]}: ${resource.label}`, clientGroup),
               status: "todo",
               priority: "medium",
-              assigneeAgentId: taskEndpoint.assignedAgentId,
+              assigneeAgentId: taskAgentId,
               createdByUserId: taskUserId ?? taskEndpoint.sponsorUserId,
               responsibleUserId: taskUserId ?? taskEndpoint.sponsorUserId,
               originKind: "chat_channel",
@@ -2352,6 +2360,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(eq(issues.id, conversation.issueId))
                 .then((rows) => rows[0] ?? null);
         if (!issue) throw notFound("Bound task not found");
+        // A conversation that started before the customer agent was set moves to it.
+        if (taskAgentId !== taskEndpoint.assignedAgentId && issue.assigneeAgentId !== taskAgentId) {
+          await issuesSvc.update(issue.id, { assigneeAgentId: taskAgentId, actorUserId: taskUserId ?? taskEndpoint.sponsorUserId }, taskTx);
+          issue.assigneeAgentId = taskAgentId;
+        }
         const githubAgentRequiresLowTrust = taskEndpoint.provider === "github" && await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint);
         if (!taskUserId || ((githubAutomatic || githubIssue) && !principalResolution.userId) || githubAgentRequiresLowTrust) {
           await applyChatTaskReviewContainment(taskTx, endpoint, issue);
@@ -2506,6 +2519,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         await stageInboundWakeup(taskTx, {
           endpoint: taskEndpoint,
+          agentId: issue.assigneeAgentId && endpointServesAgent(taskEndpoint, issue.assigneeAgentId) ? issue.assigneeAgentId : taskEndpoint.assignedAgentId,
           deliveryId: activeDelivery.id,
           conversation,
           commentId: comment.id,

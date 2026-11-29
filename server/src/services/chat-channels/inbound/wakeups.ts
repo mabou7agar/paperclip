@@ -30,6 +30,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     tx: DbOrTransaction,
     input: {
       endpoint: EndpointRow;
+      /** The conversation's agent: the assigned agent, or the channel's customer agent. */
+      agentId?: string;
       deliveryId: string;
       conversation: typeof chatConversations.$inferSelect;
       commentId: string;
@@ -51,7 +53,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         payload: {
           version: 1,
           issueId: input.conversation.issueId,
-          agentId: input.endpoint.assignedAgentId,
+          agentId: input.agentId ?? input.endpoint.assignedAgentId,
           commentId: input.commentId,
           sessionGeneration: input.conversation.sessionGeneration,
           requestedByActorType: input.actorUserId ? "user" : "system",
