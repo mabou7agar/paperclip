@@ -1,0 +1,82 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Db } from "@paperclipai/db";
+import type { SupportToolContext } from "./support-tools.js";
+
+const issues = vi.hoisted(() => ({ create: vi.fn(), addComment: vi.fn() }));
+const activity = vi.hoisted(() => ({ logActivity: vi.fn() }));
+vi.mock("../issues.js", () => ({ issueService: () => issues }));
+vi.mock("../activity-log.js", () => activity);
+
+const { customerRequestService, customerRequestTitle, parseCustomerRequest, CustomerRequestError } = await import("./customer-requests.js");
+
+function context(overrides: Partial<SupportToolContext> = {}): SupportToolContext {
+  return {
+    companyId: "co-1", agentId: "support-1", runId: "run-1",
+    issue: { id: "conv-issue", identifier: "OSA-644", title: "t", projectId: "osarh-project", sourceTrust: null, executionPolicy: null },
+    agent: { id: "support-1", name: "Customer Support", adapterType: "claude_local", adapterConfig: {} },
+    allowedTools: ["file_customer_request"], restricted: true,
+    conversation: { id: "conv-1", endpointId: "ep-1", provider: "whatsapp", label: "Test Academy", isDirectMessage: false, endpointAssignedAgentId: "pm-1", endpointSetup: {}, sponsorUserId: "owner" },
+    clientGroup: { academyName: "Test Academy", academyId: "48", introducedByUserId: "owner", introducedAt: "2026-11-28T00:00:00Z", source: "group_command" },
+    wakeCommentId: "cm-1",
+    ...overrides,
+  };
+}
+
+function dbWithCount(n: number): Db {
+  const chain = { from: () => chain, where: async () => [{ n }] };
+  return { select: () => chain } as unknown as Db;
+}
+
+const sender = { Name: "Sara", "WhatsApp number": "+966500000000", "Provider ID": "whatsapp:966500000000" };
+
+beforeEach(() => {
+  issues.create.mockReset().mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ id: "new-issue", identifier: "OSA-700", status: input.status, assigneeAgentId: input.assigneeAgentId }));
+  issues.addComment.mockReset().mockResolvedValue({ id: "comment" });
+  activity.logActivity.mockReset();
+});
+
+describe("file_customer_request", () => {
+  it("creates the team's task in the conversation's project, assigned to the triage owner, with the customer's words quarantined", async () => {
+    const heartbeat = { wakeup: vi.fn().mockResolvedValue(undefined) };
+    const result = await customerRequestService(dbWithCount(0), { heartbeat }).file(context(), { kind: "issue", title: "SMS not sending", details: "رسائل SMS لا تصل للطلاب" }, sender);
+    expect(result).toEqual({ reference: "OSA-700", issueId: "new-issue", replayed: false });
+    const [companyId, input] = issues.create.mock.calls[0]!;
+    expect(companyId).toBe("co-1");
+    expect(input).toMatchObject({ title: "[Test Academy] Issue: SMS not sending", status: "todo", assigneeAgentId: "pm-1", projectId: "osarh-project", idempotencyKey: expect.stringMatching(/^customer-request:run-1:/) });
+    expect(input.description).toContain("Academy id: 48");
+    expect(input.description).toContain("Sender: Sara");
+    expect(input.description).toContain("WhatsApp number: +966500000000");
+    expect(input.description).toContain("From task: OSA-644");
+    expect(input.description).not.toContain("رسائل");
+    const [issueId, body, , options] = issues.addComment.mock.calls[0]!;
+    expect(issueId).toBe("new-issue");
+    expect(body).toContain("> رسائل SMS لا تصل للطلاب");
+    expect(options).toMatchObject({ authorType: "system", sourceTrust: { preset: "low_trust_review", disposition: "quarantined", sourceIssueId: "conv-issue" } });
+    expect(activity.logActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: "customer_request.filed", entityId: "new-issue" }));
+    expect(heartbeat.wakeup).toHaveBeenCalledWith("pm-1", expect.objectContaining({ reason: "issue_assigned" }));
+  });
+
+  it("keeps feature requests waiting for the owner and honours a configured assignee", async () => {
+    const heartbeat = { wakeup: vi.fn() };
+    await customerRequestService(dbWithCount(0), { heartbeat }).file(context({
+      conversation: { ...context().conversation!, endpointSetup: { customerRequestAssigneeAgentId: "triage-1" } },
+    }), { kind: "feature", title: "Bulk SMS", details: "Please add bulk SMS" }, sender);
+    expect(issues.create.mock.calls[0]![1]).toMatchObject({ title: "[Test Academy] Feature request: Bulk SMS", status: "backlog", assigneeAgentId: "triage-1" });
+    expect(issues.create.mock.calls[0]![1].description).toContain("waits for the owner's approval");
+    expect(heartbeat.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("rate-limits a sender with the channel's customer limit", async () => {
+    await expect(customerRequestService(dbWithCount(10)).file(context(), { kind: "issue", title: "Again", details: "x" }, sender))
+      .rejects.toMatchObject({ code: "rate_limited" });
+    expect(issues.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses runs without a customer conversation and malformed input", async () => {
+    await expect(customerRequestService(dbWithCount(0)).file(context({ conversation: null }), { kind: "issue", title: "Hello", details: "x" }, sender))
+      .rejects.toBeInstanceOf(CustomerRequestError);
+    expect(() => parseCustomerRequest({ kind: "bug", title: "x", details: "y" })).toThrow(CustomerRequestError);
+    expect(() => parseCustomerRequest({ kind: "issue", title: "x", details: "y" })).toThrow(/title/);
+    expect(customerRequestTitle({ kind: "feature", title: "Reports" }, null)).toBe("Feature request: Reports");
+  });
+});

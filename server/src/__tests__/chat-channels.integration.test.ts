@@ -1,3 +1,5 @@
+import { databaseConnectionService } from "../services/osarh-db/connections.js";
+import { conversationAgentId, endpointServingAgentIds } from "../services/chat-channels/customer-agent.js";
 import { guardSlackFixtureNetwork } from "./helpers/slack-cloud/transport.js";
 import { chatHistoryActionBlocks } from "./helpers/chat-history-proof.js";
 import type { NativeExecutionInput, NativeSession, NativeSessionBackend, PrpEvent } from "../vendor/paperclip-runner/index.js";
@@ -1448,6 +1450,71 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect((await service.telegramKnownPeople(telegram.id)).people).toEqual([{ username: "lead_dev", paperclipUserId: "owner-user" }]);
     await expect(service.replaceTelegramKnownPeople(telegram.id, { people: [{ username: "outsider", paperclipUserId: "nobody-here" }] }, "owner-user"))
       .rejects.toMatchObject({ status: 422 });
+  });
+
+  it("routes a client group's customers to a restricted customer agent and keeps database secrets out of responses and activity", async () => {
+    const fixture = await seedCompany();
+    const { service } = createService(new FakeChatSdkRuntime());
+    const endpoint = await service.create(fixture.companyId, { provider: "whatsapp", assignedAgentId: fixture.assignedAgentId, name: "WhatsApp" }, "owner-user");
+    const customerAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: customerAgentId, companyId: fixture.companyId, name: "Customer Support", role: "general", status: "idle", adapterType: "claude_local",
+      adapterConfig: { engine: "cli", model: "claude-sonnet-5-5", restrictedTools: { allow: ["academy_info", "file_customer_request"] } },
+      runtimeConfig: {}, permissions: {},
+    });
+    // Customer runs skip the sandbox only for a restricted agent, so nothing else can be the customer agent.
+    await expect(service.update(endpoint.id, { customerAgentId: fixture.replacementAgentId }, "owner-user")).rejects.toMatchObject({ status: 422 });
+    const updated = await service.update(endpoint.id, { customerAgentId }, "owner-user");
+    expect(updated.setup?.customerAgentId).toBe(customerAgentId);
+    const [stored] = await readChatEndpointsById(endpoint.id);
+    expect(conversationAgentId(stored!, { clientGroup: true, customerSender: true, isDirectMessage: false })).toBe(customerAgentId);
+    expect(conversationAgentId(stored!, { clientGroup: false, customerSender: false, isDirectMessage: true })).toBe(fixture.assignedAgentId);
+    expect(endpointServingAgentIds(stored!)).toEqual([fixture.assignedAgentId, customerAgentId]);
+
+    const password = `pw-${randomUUID()}`;
+    const fingerprint = `SHA256:${"Q".repeat(43)}`;
+    const pushes: Array<{ ssh: { privateKey: string; hostKeyFingerprint: string | null }; mysql: { password: string }; revision: string }> = [];
+    const sidecar = {
+      pushConfig: vi.fn(async (payload: (typeof pushes)[number]) => { pushes.push(payload); return { revision: payload.revision, pinned: Boolean(payload.ssh.hostKeyFingerprint) }; }),
+      test: vi.fn(async () => ({ ok: true as const, hostKeyFingerprint: fingerprint, pinned: false, serverVersion: "8.0.36" })),
+      clearConfig: vi.fn(async () => undefined),
+    };
+    const connections = databaseConnectionService(db, { sidecar: sidecar as never });
+    const saved = await connections.save(fixture.companyId, {
+      ssh: { host: "jump.example.com", username: "tunnel" }, mysql: { host: "10.0.0.5", user: "readonly" }, mysqlPassword: password,
+    }, "owner-user");
+    const withKey = await connections.save(fixture.companyId, { generateSshKey: true }, "owner-user");
+    expect(withKey.sshPrivateKey).toMatchObject({ saved: true, publicKey: expect.stringMatching(/^ssh-ed25519 /) });
+    expect(withKey.mysqlPassword).toEqual({ saved: true });
+    for (const value of [saved, withKey, await connections.get(fixture.companyId)]) {
+      expect(JSON.stringify(value)).not.toContain(password);
+      expect(JSON.stringify(value)).not.toContain("PRIVATE KEY");
+    }
+    // The decrypted secrets travel only to the sidecar push.
+    expect(pushes.at(-1)!.mysql.password).toBe(password);
+    expect(pushes.at(-1)!.ssh.privateKey).toContain("BEGIN OPENSSH PRIVATE KEY");
+
+    // No pin yet: a test shows the key; queries stay refused until an admin pins exactly that key.
+    const tested = await connections.test(fixture.companyId, "owner-user");
+    expect(tested).toMatchObject({ ok: true, needsPin: true, hostKeyFingerprint: fingerprint });
+    await expect(connections.readyConnection(fixture.companyId)).rejects.toMatchObject({ status: 422 });
+    await expect(connections.pinHostKey(fixture.companyId, `SHA256:${"Z".repeat(43)}`, "owner-user")).rejects.toMatchObject({ status: 422 });
+    const pinned = await connections.pinHostKey(fixture.companyId, fingerprint, "owner-user");
+    expect(pinned.hostKey.pinnedFingerprint).toBe(fingerprint);
+    expect(pushes.at(-1)!.ssh.hostKeyFingerprint).toBe(fingerprint);
+    await connections.test(fixture.companyId, "owner-user");
+    expect((await connections.readyConnection(fixture.companyId)).status).toBe("ready");
+
+    const activity = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), eq(activityLog.entityType, "database_connection")));
+    expect(activity.map((row) => row.action)).toEqual(expect.arrayContaining([
+      "database_connection.created", "database_connection.updated", "database_connection.tested", "database_connection.host_key_pinned",
+    ]));
+    expect(JSON.stringify(activity.map((row) => row.details))).not.toContain(password);
+    expect(JSON.stringify(activity.map((row) => row.details))).not.toContain("PRIVATE KEY");
+
+    await connections.remove(fixture.companyId, "owner-user");
+    expect(await connections.get(fixture.companyId)).toBeNull();
+    expect(sidecar.clearConfig).toHaveBeenCalled();
   });
 
   it("retries a colliding company fixture prefix and creates a distinct complete fixture", async () => {
