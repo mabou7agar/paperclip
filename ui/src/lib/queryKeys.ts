@@ -57,6 +57,9 @@ export const queryKeys = {
     activity: (endpointId: string) => ["chat-endpoints", endpointId, "activity"] as const,
     clientGroups: (endpointId: string) => ["chat-endpoints", endpointId, "client-groups"] as const,
   },
+  databaseConnections: {
+    list: (companyId: string) => ["database-connections", companyId] as const,
+  },
   tools: {
     aggregatorApps: (connectionId: string, userId: string | null) => ["tools", "aggregator-apps", connectionId, userId] as const,
     composioApps: (connectionId: string) => ["tools", "composio-apps", connectionId] as const,
