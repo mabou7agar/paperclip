@@ -5,12 +5,13 @@ import { logger } from "../../middleware/logger.js";
 import { secretService } from "../secrets.js";
 
 /** Which secret a server or database field holds; used only in secret names and descriptions, never values. */
-export type SecretField = "server_private_key" | "database_password" | "osarh_api_token";
+export type SecretField = "server_private_key" | "database_password" | "osarh_api_token" | "osarh_api_signing_secret";
 
 const DESCRIPTIONS: Record<SecretField, string> = {
   server_private_key: "SSH private key of a server used to reach external databases",
   database_password: "Password of a read-only external database user",
   osarh_api_token: "Service token for the OSARH platform API (academy setting changes)",
+  osarh_api_signing_secret: "Request signing secret for the OSARH platform API (academy setting changes)",
 };
 
 /**

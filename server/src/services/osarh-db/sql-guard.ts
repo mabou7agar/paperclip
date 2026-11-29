@@ -15,6 +15,7 @@ export type SqlGuardCode =
   | "sql_not_select"
   | "sql_unsafe"
   | "sql_switching"
+  | "sql_introspection"
   | "sql_system_schema"
   | "sql_other_database";
 
@@ -27,6 +28,9 @@ export class SqlGuardError extends Error {
 
 const UNSAFE = /(?:;|--|#|\/\*|\*\/|\b(?:insert|update|delete|replace|alter|drop|truncate|create|rename|grant|revoke|call|execute|prepare|deallocate|do|handler|load|outfile|dumpfile|sleep|benchmark|get_lock|release_lock|load_file|sys_eval|sys_exec|lock|unlock|kill|flush|reset|purge|install|uninstall|shutdown)\b|\bfor\s+(?:update|share)\b|\block\s+in\s+share\b)/i;
 const SWITCHING = /\b(?:use|into|show|describe|explain|set)\b/i;
+// Session and server introspection: user and system variables (@x, @@x) and the
+// functions that name the account, server or connection.
+const INTROSPECTION = /@|\b(?:user|version|database|schema|connection_id|last_insert_id|row_count|found_rows|uuid_short)\s*\(|\b(?:current_user|session_user|system_user|current_role)\b/i;
 // MySQL allows unquoted identifiers that start with a digit (tenant names are
 // hex), so a qualifier is any word with at least one non-digit.
 const QUALIFIED = /(?<![\w$.`])(?:`([^`]+)`|([\w$]*[A-Za-z_$][\w$]*))\s*\.\s*(?:`[^`]+`|[\w$]+|\*)/g;
@@ -57,6 +61,8 @@ export function assertReadOnlyScopedSql(
     throw new SqlGuardError("sql_unsafe", "The query contains a construct that is not allowed (writes, locks, comments, delays, files or a second statement).");
   if (SWITCHING.test(query))
     throw new SqlGuardError("sql_switching", "The query may not switch databases, write into variables or inspect server state.");
+  if (INTROSPECTION.test(query))
+    throw new SqlGuardError("sql_introspection", "The query may not read variables or the account, server or connection details.");
   for (const schema of SQL_SYSTEM_SCHEMAS) {
     if (new RegExp(`(?<![\\w$])\`?${escapeRegExp(schema)}\`?(?![\\w$])`, "i").test(query))
       throw new SqlGuardError("sql_system_schema", `The query may not read the ${schema} schema; ask for the schema instead.`);

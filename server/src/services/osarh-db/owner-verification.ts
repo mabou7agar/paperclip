@@ -3,6 +3,9 @@ import { chatDeliveries, chatExternalPrincipals, chatMessageLinks, issueComments
 import type { OsarhDbCell } from "./sidecar-client.js";
 import type { OsarhQueryActor, OsarhQueryService } from "./queries.js";
 import type { SupportToolContext } from "./support-tools.js";
+import { DEFAULT_ACADEMY_COUNTRY_CODE, phonesMatch } from "./phone-numbers.js";
+
+export { CALLING_CODES, phonesMatch, splitInternational, storedPhoneDigits } from "./phone-numbers.js";
 
 /**
  * Who sent the message that woke this run, and whether that person is the
@@ -17,7 +20,8 @@ import type { SupportToolContext } from "./support-tools.js";
  * academy with type 'super_admin', status 1, not deleted and a verified
  * mobile, whose number matches the sender's. Stored numbers vary (with or
  * without the country code, a leading 0, "+", "00", spaces), so both sides are
- * reduced to digits and compared in their national and international forms.
+ * reduced to digits and compared: international forms always, national forms
+ * only when the sender's country is the academy's (default 966).
  * The stored number is read with a Paperclip-owned query, compared in memory
  * and never returned, logged or shown.
  */
@@ -28,10 +32,12 @@ export interface WakeSender {
   externalId: string;
   commentId: string;
   commentCreatedAt: Date;
+  /** The message text as received (the inbound comment body). */
+  text: string | null;
 }
 
 export type OwnerCheck =
-  | { owner: true; managerId: number; phoneLast4: string }
+  | { owner: true; managerId: number; phone: string }
   | { owner: false; reason: OwnerRefusalReason };
 
 export type OwnerRefusalReason =
@@ -42,48 +48,10 @@ export type OwnerRefusalReason =
   | "ambiguous_match"
   | "no_data_source";
 
-/**
- * Calling codes used to split a sender's international number into country
- * code and national number (longest prefix wins). Arab League countries first,
- * then other common origins. A number from a code not listed still matches a
- * stored number written in full international form.
- */
-export const CALLING_CODES: readonly string[] = [
-  "966", "971", "965", "973", "974", "968", "967", "962", "961", "963", "964", "970", "20", "212", "213", "216", "218", "249", "222", "252", "253", "269",
-  "90", "98", "92", "91", "93", "880", "60", "62", "63", "44", "1", "49", "33", "39", "34", "31", "32", "41", "43", "46", "47", "45", "7", "61", "64",
-  "27", "234", "254", "255", "256", "251", "86", "81", "82", "65", "66", "84", "55", "52",
-];
-
 /** The sender's number as digits, or null for a hidden-id ("lid:") sender or a non-WhatsApp principal. */
 export function senderPhoneDigits(sender: Pick<WakeSender, "provider" | "externalId"> | null | undefined): string | null {
   if (!sender || sender.provider !== "whatsapp") return null;
   return /^\d{6,20}$/.test(sender.externalId) ? sender.externalId : null;
-}
-
-/** A stored mobile reduced to digits, without a leading international "00". */
-export function storedPhoneDigits(value: OsarhDbCell): string | null {
-  if (value === null || value === undefined) return null;
-  let digits = String(value).replace(/\D+/g, "");
-  if (digits.startsWith("00")) digits = digits.slice(2);
-  return digits.length >= 6 && digits.length <= 20 ? digits : null;
-}
-
-/** Country code and national number of an international number, or null when no listed code fits. */
-export function splitInternational(digits: string): { countryCode: string; national: string } | null {
-  const match = [...CALLING_CODES].sort((a, b) => b.length - a.length).find((code) => digits.startsWith(code) && digits.length - code.length >= 7);
-  return match ? { countryCode: match, national: digits.slice(match.length) } : null;
-}
-
-/** Whether a stored mobile is the sender's number (full form, national form, with or without a trunk 0). */
-export function phonesMatch(senderDigits: string, stored: OsarhDbCell): boolean {
-  const storedDigits = storedPhoneDigits(stored);
-  if (!storedDigits) return false;
-  if (storedDigits === senderDigits) return true;
-  const split = splitInternational(senderDigits);
-  if (!split) return false;
-  const { countryCode, national } = split;
-  const nationalNoTrunk = national.replace(/^0+/, "");
-  return [nationalNoTrunk, `0${nationalNoTrunk}`, `${countryCode}0${nationalNoTrunk}`, `${countryCode}${nationalNoTrunk}`].includes(storedDigits);
 }
 
 /** Paperclip-owned, read-only: the academy's super admins (bounded). The mobile is compared in memory only. */
@@ -98,22 +66,36 @@ function truthy(value: OsarhDbCell): boolean {
 }
 
 /** Decide from the super-admin rows: exactly one active, verified, matching row is the owner. */
-export function decideOwner(senderDigits: string | null, rows: Array<Record<string, OsarhDbCell>>): OwnerCheck {
+export function decideOwner(
+  senderDigits: string | null,
+  rows: Array<Record<string, OsarhDbCell>>,
+  academyCountryCode: string = DEFAULT_ACADEMY_COUNTRY_CODE,
+): OwnerCheck {
   if (!senderDigits) return { owner: false, reason: "sender_has_no_number" };
-  const matching = rows.filter((row) => phonesMatch(senderDigits, row.mobile ?? null));
+  const matching = rows.filter((row) => phonesMatch(senderDigits, row.mobile ?? null, academyCountryCode));
   if (matching.length === 0) return { owner: false, reason: "no_matching_manager" };
   const qualifying = matching.filter((row) => truthy(row.status ?? null) && truthy(row.live ?? null) && truthy(row.mobile_verified ?? null));
   if (qualifying.length > 1) return { owner: false, reason: "ambiguous_match" };
   if (qualifying.length === 0) return { owner: false, reason: "manager_not_verified" };
   const managerId = Number(qualifying[0]!.id);
   if (!Number.isSafeInteger(managerId) || managerId <= 0) return { owner: false, reason: "no_matching_manager" };
-  return { owner: true, managerId, phoneLast4: senderDigits.slice(-4) };
+  // The full number goes only to OSARH (actor.phone), never to a log or the model.
+  if (!/^[1-9]\d{7,14}$/.test(senderDigits)) return { owner: false, reason: "sender_has_no_number" };
+  return { owner: true, managerId, phone: senderDigits };
 }
 
 /** Look the sender up among the academy's super admins through the company's academy data source. */
 export async function verifyAcademyOwner(
   queries: Pick<OsarhQueryService, "run">,
-  input: { companyId: string; databaseId: string | null; actor: OsarhQueryActor; academyId: string; sender: Pick<WakeSender, "provider" | "externalId"> | null },
+  input: {
+    companyId: string;
+    databaseId: string | null;
+    actor: OsarhQueryActor;
+    academyId: string;
+    sender: Pick<WakeSender, "provider" | "externalId"> | null;
+    /** The academy's country for national-form numbers; default 966. */
+    academyCountryCode?: string | null;
+  },
 ): Promise<OwnerCheck> {
   if (!input.sender) return { owner: false, reason: "no_sender" };
   const digits = senderPhoneDigits(input.sender);
@@ -132,7 +114,7 @@ export async function verifyAcademyOwner(
     unmaskedColumns: ["mobile"],
   });
   const rows = answer.rows.map((row) => Object.fromEntries(answer.columns.map((column, index) => [column, row[index] ?? null])));
-  return decideOwner(digits, rows);
+  return decideOwner(digits, rows, input.academyCountryCode ?? DEFAULT_ACADEMY_COUNTRY_CODE);
 }
 
 /** Comment ids that woke the run, oldest first (the last one is SupportToolContext.wakeCommentId). */
@@ -157,6 +139,7 @@ export async function wakeSenders(db: Db, context: SupportToolContext): Promise<
       externalId: chatExternalPrincipals.externalId,
       commentId: issueComments.id,
       commentCreatedAt: issueComments.createdAt,
+      text: issueComments.body,
     })
     .from(chatMessageLinks)
     .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatMessageLinks.deliveryId), eq(chatDeliveries.companyId, chatMessageLinks.companyId)))
@@ -170,7 +153,7 @@ export async function wakeSenders(db: Db, context: SupportToolContext): Promise<
       eq(issueComments.issueId, context.issue.id),
     ))
     .limit(50);
-  return rows.map((row) => ({ ...row, provider: String(row.provider) }));
+  return rows.map((row) => ({ ...row, provider: String(row.provider), text: typeof row.text === "string" ? row.text : null }));
 }
 
 /**
