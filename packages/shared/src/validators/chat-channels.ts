@@ -112,6 +112,7 @@ export const updateChatEndpointSchema = z
     answerClientGroups: z.boolean().optional(),
     customerAgentId: z.string().uuid().nullable().optional(),
     customerRequestAssigneeAgentId: z.string().uuid().nullable().optional(),
+    quietChatCloseMinutes: z.number().int().min(0).max(10080).nullable().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {
