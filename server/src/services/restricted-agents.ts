@@ -30,5 +30,15 @@ export function isRestrictedSafeAgent(agent: { adapterType: string; adapterConfi
   return allow !== null && allow.every((name) => RESTRICTED_SAFE_TOOL_NAMES.has(name));
 }
 
+/**
+ * Phase routing rebuilds an agent's adapter config from a routing profile and
+ * keeps only a fixed list of keys, which drops `restrictedTools`. A restricted
+ * agent therefore never takes a phase route: it always runs with its own
+ * adapter, model and tool limits.
+ */
+export function phaseRoutingAppliesTo(agent: { adapterConfig: Record<string, unknown> | null | undefined } | null | undefined): boolean {
+  return restrictedToolAllowList(agent?.adapterConfig) === null && !(agent?.adapterConfig && "restrictedTools" in agent.adapterConfig);
+}
+
 /** A customer agent is a restricted-safe agent. */
 export const isRestrictedCustomerAgent = isRestrictedSafeAgent;

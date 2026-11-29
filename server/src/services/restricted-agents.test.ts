@@ -132,3 +132,13 @@ describe("tool exposure", () => {
     expect(staffDatabaseToolsFor({ ...staff, issue: { ...staff.issue, sourceTrust: { preset: "low_trust_review" } } }, [ASSIGNED])).toEqual([]);
   });
 });
+
+describe("phase routing and restricted agents", () => {
+  it("never phase-routes a restricted agent, even with a malformed allow list", async () => {
+    const { phaseRoutingAppliesTo } = await import("./restricted-agents.js");
+    expect(phaseRoutingAppliesTo({ adapterConfig: { model: "x" } })).toBe(true);
+    expect(phaseRoutingAppliesTo({ adapterConfig: null })).toBe(true);
+    expect(phaseRoutingAppliesTo({ adapterConfig: { restrictedTools: { allow: ["academy_info", "file_customer_request"] } } })).toBe(false);
+    expect(phaseRoutingAppliesTo({ adapterConfig: { restrictedTools: { allow: "bad" } } })).toBe(false);
+  });
+});
