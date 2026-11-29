@@ -110,6 +110,35 @@ describe("customer tools", () => {
   });
 });
 
+describe("academy_action", () => {
+  it("routes to the academy action service with the run's context, and is hidden unless allowed", async () => {
+    const academyActions = { run: vi.fn().mockResolvedValue({ status: "ok", academyId: "48", settings: {} }) };
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = agentActor; next(); });
+    const f = fixture();
+    app.use("/api", supportToolRoutes({} as Db, { connections: f.connections as never, queries: f.queries as never, customerRequests: f.customerRequests as never, academyActions }));
+    app.use(errorHandler);
+    const hidden = await request(app).post("/api/mcp/customer-tools").send(call("academy_action", { action: "list" }));
+    expect(hidden.body.result.isError).toBe(true);
+    expect(academyActions.run).not.toHaveBeenCalled();
+    contextRef.value = context({ allowedTools: ["academy_info", "file_customer_request", "academy_action"] });
+    const listed = await request(app).post("/api/mcp/customer-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).toContain("academy_action");
+    const res = await request(app).post("/api/mcp/customer-tools").send(call("academy_action", { action: "list" }));
+    expect(res.body.result.structuredContent).toMatchObject({ status: "ok", academyId: "48" });
+    expect(academyActions.run).toHaveBeenCalledWith(expect.objectContaining({ companyId: COMPANY, clientGroup: expect.objectContaining({ academyId: "48" }) }), { action: "list" });
+  });
+
+  it("answers that it is unavailable when the instance has no academy action service", async () => {
+    contextRef.value = context({ allowedTools: ["academy_action"] });
+    const f = fixture();
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("academy_action", { action: "list" }));
+    expect(res.body.result.isError).toBe(true);
+    expect(res.body.result.content[0].text).toMatch(/cannot be changed from here yet/);
+  });
+});
+
 describe("staff database tools", () => {
   const staff = () => context({ restricted: false, allowedTools: [], issue: { ...context().issue, sourceTrust: null } });
   const rows = { columns: ["id"], rows: [[1]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 3 };

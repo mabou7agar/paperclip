@@ -6,7 +6,9 @@ import { answerAcademyQuestion, unknownAcademyAnswer, ACADEMY_INFO_QUESTIONS, ty
 import type { DatabaseConnectionService } from "../services/osarh-db/connections.js";
 import { CustomerRequestError, type customerRequestService } from "../services/osarh-db/customer-requests.js";
 import { OsarhQueryError, normalizeAcademyId, osarhToolErrorMessage, type OsarhQueryService } from "../services/osarh-db/queries.js";
+import { academyActionErrorMessage, type AcademyActionService } from "../services/osarh-db/academy-actions.js";
 import {
+  ACADEMY_ACTION_TOOL,
   ACADEMY_INFO_TOOL,
   CUSTOMER_TOOL_NAMES,
   FILE_CUSTOMER_REQUEST_TOOL,
@@ -59,7 +61,7 @@ function question(value: unknown): AcademyInfoQuestion {
 /** Customer tools are granted per agent (restrictedTools.allow) and act only for the conversation's own academy. */
 export function customerToolsFor(context: SupportToolContext) {
   const allowed = new Set(context.allowedTools);
-  return [ACADEMY_INFO_TOOL, FILE_CUSTOMER_REQUEST_TOOL].filter((tool) => allowed.has(tool.name) && (CUSTOMER_TOOL_NAMES as readonly string[]).includes(tool.name));
+  return [ACADEMY_INFO_TOOL, FILE_CUSTOMER_REQUEST_TOOL, ACADEMY_ACTION_TOOL].filter((tool) => allowed.has(tool.name) && (CUSTOMER_TOOL_NAMES as readonly string[]).includes(tool.name));
 }
 
 /** Add the optional `database` argument (by name) when the agent may query more than one database. */
@@ -88,9 +90,11 @@ export function supportToolRoutes(db: Db, options: {
   connections: Pick<DatabaseConnectionService, "academyDataSourceId" | "staffDatabases" | "resolveStaffDatabase">;
   queries: OsarhQueryService;
   customerRequests: ReturnType<typeof customerRequestService>;
+  /** Absent: academy_action answers that it is not available on this instance. */
+  academyActions?: Pick<AcademyActionService, "run"> | null;
 }) {
   const router = Router();
-  const { connections, queries, customerRequests } = options;
+  const { connections, queries, customerRequests, academyActions } = options;
 
   router.post("/mcp/customer-tools", async (req, res) => {
     const context = await supportToolContext(db, req.actor);
@@ -100,7 +104,7 @@ export function supportToolRoutes(db: Db, options: {
       serverName: "paperclip-customer-tools",
       list: async () => customerToolsFor(context),
       errorMessage: (error) =>
-        error instanceof CustomerRequestError ? error.message : osarhToolErrorMessage(error),
+        error instanceof CustomerRequestError ? error.message : academyActionErrorMessage(error) ?? osarhToolErrorMessage(error),
       call: async (name, args) => {
         if (name === "academy_info") {
           // Bound by Paperclip from the conversation's client group; never from the arguments.
@@ -111,6 +115,10 @@ export function supportToolRoutes(db: Db, options: {
           const databaseId = await connections.academyDataSourceId(context.companyId);
           if (!databaseId) return unknownAcademyAnswer(asked, academyId);
           return answerAcademyQuestion(queries, { companyId: context.companyId, databaseId, actor, academyId, question: asked, tool: "academy_info" });
+        }
+        if (name === "academy_action") {
+          if (!academyActions) throw new OsarhQueryError("academy_action_unavailable", "Academy settings cannot be changed from here yet; offer to file a request for the team.");
+          return academyActions.run(context, args);
         }
         const sender = await wakeCommentSender(db, context);
         const filed = await customerRequests.file(context, args, sender.rows);

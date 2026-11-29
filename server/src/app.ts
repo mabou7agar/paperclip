@@ -62,6 +62,8 @@ import { databaseConnectionRoutes, osarhDbSidecarCallbackRoutes } from "./routes
 import { databaseConnectionService } from "./services/osarh-db/connections.js";
 import { osarhQueryService } from "./services/osarh-db/queries.js";
 import { customerRequestService } from "./services/osarh-db/customer-requests.js";
+import { osarhApiConnectionService } from "./services/osarh-db/osarh-api.js";
+import { academyActionService } from "./services/osarh-db/academy-actions.js";
 import { optionalOsarhDbSidecarConfig } from "./services/osarh-db/sidecar-config.js";
 import { emailChannelService } from "./services/email-channels.js";
 import { emailRoutes, emailWebhookRoutes } from "./routes/email.js";
@@ -657,6 +659,8 @@ export async function createApp(
   const databaseConnections = databaseConnectionService(db);
   const osarhQueries = osarhQueryService(db, { connections: databaseConnections });
   const customerRequests = customerRequestService(db, { heartbeat: connectionIntentHeartbeat });
+  const osarhApiConnection = osarhApiConnectionService(db);
+  const academyActions = academyActionService(db, { connections: databaseConnections, queries: osarhQueries, osarhApi: osarhApiConnection });
   app.use(osarhDbSidecarCallbackRoutes({ connections: databaseConnections }));
   if (optionalOsarhDbSidecarConfig()) void databaseConnections.pushAll("startup");
   // The instance validates single-use registration state and its trusted
@@ -813,8 +817,8 @@ export async function createApp(
   api.use(assetRoutes(db, opts.storageService));
   api.use(agentProfileAvatarRoutes(db, opts.storageService));
   api.use(projectToolRoutes(db));
-  api.use(supportToolRoutes(db, { connections: databaseConnections, queries: osarhQueries, customerRequests }));
-  api.use(databaseConnectionRoutes(db, { connections: databaseConnections }));
+  api.use(supportToolRoutes(db, { connections: databaseConnections, queries: osarhQueries, customerRequests, academyActions }));
+  api.use(databaseConnectionRoutes(db, { connections: databaseConnections, osarhApi: osarhApiConnection }));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(caseRoutes(db, opts.storageService));

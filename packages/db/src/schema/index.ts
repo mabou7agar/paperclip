@@ -278,6 +278,7 @@ export { providerQuotaProbes } from "./provider_quota_probes.js";
 export { externalDatabaseConnections, type ExternalDatabaseConnectionConfig } from "./external_database_connections.js";
 export { externalServers } from "./external_servers.js";
 export { companyAcademyDataSources } from "./company_academy_data_sources.js";
+export { companyOsarhApiConnections } from "./company_osarh_api_connections.js";
 export { companyObservability } from "./company_observability.js";
 
 export * from "./prompt_injection_prevention.js";

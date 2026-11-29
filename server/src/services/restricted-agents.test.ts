@@ -27,6 +27,8 @@ describe("restricted agents", () => {
   it("is restricted-safe only for claude_local limited to the customer tools", () => {
     expect(isRestrictedSafeAgent(restricted)).toBe(true);
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["academy_info"] } } })).toBe(true);
+    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["academy_info", "file_customer_request", "academy_action"] } } })).toBe(true);
+    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["academy_action", "osarh_db_query"] } } })).toBe(false);
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: [] } } })).toBe(true);
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["academy_info", "osarh_db_query"] } } })).toBe(false);
     expect(isRestrictedSafeAgent({ adapterType: "codex_local", adapterConfig: restricted.adapterConfig })).toBe(false);
@@ -107,6 +109,9 @@ describe("customer-facing messages", () => {
     expect(withCustomerAgentGuidance("## Client group\nX")).toContain("## Customer support");
     expect(customerAgentGuidance()).toContain("academy_info");
     expect(customerAgentGuidance()).toContain("file_customer_request");
+    expect(customerAgentGuidance()).toContain("academy_action");
+    expect(customerAgentGuidance()).toMatch(/owner's own next reply/);
+    expect(customerAgentGuidance()).not.toMatch(/Herm[ae]s/i);
   });
 });
 
@@ -122,6 +127,8 @@ describe("tool exposure", () => {
     expect(customerToolsFor(base).map((tool) => tool.name)).toEqual(["academy_info", "file_customer_request"]);
     expect(customerToolsFor({ ...base, allowedTools: ["academy_info"] }).map((tool) => tool.name)).toEqual(["academy_info"]);
     expect(customerToolsFor({ ...base, allowedTools: [] })).toEqual([]);
+    expect(customerToolsFor({ ...base, allowedTools: ["academy_info", "file_customer_request", "academy_action"] }).map((tool) => tool.name))
+      .toEqual(["academy_info", "file_customer_request", "academy_action"]);
   });
 
   it("never offers database queries to a restricted agent, an unlisted agent or a customer-sourced task", () => {

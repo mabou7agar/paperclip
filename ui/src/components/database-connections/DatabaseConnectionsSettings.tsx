@@ -8,10 +8,13 @@ import { agentsApi } from "@/api/agents";
 import {
   databaseConnectionsApi,
   databaseServersApi,
+  osarhApiConnectionApi,
   type DatabaseConnection,
   type DatabaseConnectionTestResult,
   type DatabaseServer,
   type DatabaseServerTestResult,
+  type OsarhApiConnection,
+  type OsarhApiConnectionTestResult,
   type SaveDatabaseConnectionInput,
   type SaveDatabaseServerInput,
 } from "@/api/databaseConnections";
@@ -517,6 +520,100 @@ function AcademyDataSourcePicker({ companyId, databases, value }: { companyId: s
 }
 
 /**
+ * OSARH API: the platform's internal endpoint used for owner-confirmed academy
+ * setting changes from chat. The service token is write-only.
+ */
+function OsarhApiSection({ companyId }: { companyId: string }) {
+  const queryClient = useQueryClient();
+  const onError = useErrorToast();
+  const connection = useQuery({ queryKey: queryKeys.databaseConnections.osarhApi(companyId), queryFn: () => osarhApiConnectionApi.get(companyId) });
+  const [baseUrl, setBaseUrl] = useState("");
+  const [testAcademyId, setTestAcademyId] = useState("");
+  const [token, setToken] = useState("");
+  const [replacingToken, setReplacingToken] = useState(false);
+  const [test, setTest] = useState<OsarhApiConnectionTestResult | null>(null);
+  const current: OsarhApiConnection | undefined = connection.data;
+
+  useEffect(() => {
+    setBaseUrl(current?.baseUrl ?? "");
+    setTestAcademyId(current?.testAcademyId ?? "");
+  }, [current?.baseUrl, current?.testAcademyId]);
+
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: queryKeys.databaseConnections.osarhApi(companyId) });
+  const save = useMutation({
+    mutationFn: (input: Parameters<typeof osarhApiConnectionApi.save>[1]) => osarhApiConnectionApi.save(companyId, input),
+    onSuccess: () => { setToken(""); setReplacingToken(false); refresh(); },
+    onError: onError("Couldn’t save the OSARH API connection"),
+  });
+  const runTest = useMutation({
+    mutationFn: () => osarhApiConnectionApi.test(companyId),
+    onSuccess: (result) => { setTest(result); refresh(); },
+    onError: onError("Couldn’t test the OSARH API connection"),
+  });
+  const remove = useMutation({
+    mutationFn: () => osarhApiConnectionApi.remove(companyId),
+    onSuccess: () => { setTest(null); refresh(); },
+    onError: onError("Couldn’t remove the OSARH API connection"),
+  });
+  const busy = save.isPending || runTest.isPending || remove.isPending;
+  const exists = Boolean(current?.baseUrl);
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <h3 className="text-sm font-semibold">OSARH API</h3>
+        <p className="text-xs text-muted-foreground">
+          The platform’s internal endpoint. Customer support uses it to change an academy’s allowed settings after the academy owner confirms. The service token is stored encrypted and never shown again.
+        </p>
+      </div>
+      <div className="space-y-3 rounded-md border border-border p-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Base URL" hint="For example https://osarh.example.com">
+            <Input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://" />
+          </Field>
+          <Field label="Test academy id" hint="An academy the Test button reads.">
+            <Input inputMode="numeric" value={testAcademyId} onChange={(event) => setTestAcademyId(event.target.value)} />
+          </Field>
+        </div>
+        <div className="space-y-2 rounded-md border border-border p-3">
+          <div className="text-xs font-medium">Service token</div>
+          {current?.token.saved && !replacingToken ? (
+            <div className="flex items-center gap-2 text-xs">
+              <span>Saved.</span>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => setReplacingToken(true)}>Replace</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => save.mutate({ removeToken: true })}>Remove</Button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <Input type="password" autoComplete="new-password" aria-label="OSARH API service token" value={token} onChange={(event) => setToken(event.target.value)} />
+              {replacingToken && <Button size="sm" variant="ghost" onClick={() => { setReplacingToken(false); setToken(""); }}>Cancel</Button>}
+            </div>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={busy} onClick={() => save.mutate({
+            baseUrl: baseUrl.trim(),
+            testAcademyId: testAcademyId.trim() || null,
+            ...(token ? { token } : {}),
+          })}>
+            Save
+          </Button>
+          {exists && <Button size="sm" variant="outline" disabled={busy} onClick={() => runTest.mutate()}>Test</Button>}
+          {exists && (
+            <Button size="sm" variant="ghost" disabled={busy}
+              onClick={() => { if (window.confirm("Remove the OSARH API connection and its saved token?")) remove.mutate(); }}>
+              Remove
+            </Button>
+          )}
+        </div>
+        {exists && <StatusLine status={current?.configured ? (current.lastTest.status === "error" ? "error" : "ready") : "draft"} message={test?.message ?? current?.lastTest.message ?? null} />}
+        {test && !test.ok && <p className="text-xs text-destructive">{test.message}</p>}
+      </div>
+    </div>
+  );
+}
+
+/**
  * Company settings > Connections > Servers and databases. SSH keys and
  * database passwords are stored encrypted and never shown again; a generated
  * key shows only its public half.
@@ -540,6 +637,7 @@ export function DatabaseConnectionsSettingsSection({ companyId }: { companyId: s
       <ServersSection companyId={companyId} servers={serverList} />
       <DatabasesSection companyId={companyId} databases={databaseList} servers={serverList} />
       <AcademyDataSourcePicker companyId={companyId} databases={databaseList} value={databases.data?.academyDataSourceId ?? null} />
+      <OsarhApiSection companyId={companyId} />
     </section>
   );
 }
