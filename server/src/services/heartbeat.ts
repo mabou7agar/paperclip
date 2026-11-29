@@ -1,3 +1,4 @@
+import { phaseRoutingAppliesTo } from "./restricted-agents.js";
 import { NativeCompletionValidationError } from "./native-runtime/completion-validation.js";
 import { taskCompletionReceiptInstruction } from "./task-completion-receipts.js";
 import { isAddressedInteractionWakeContext } from "./addressed-interaction-wake.js";
@@ -2117,7 +2118,9 @@ export function heartbeatService(
       const selectedAdapter = claimedAdapterType(run);
       const adapterDispatch = parseObject(parseObject(run.runnerProfileJson).adapterDispatch);
       const persistedAgentRuntimeConfig = agent.runtimeConfig;
-      const phaseRoute = adapterDispatch.phaseRoute ? phaseRouteDispatchSchema.parse(adapterDispatch.phaseRoute) : null;
+      // A restricted agent never runs under a phase route, even one an older claim recorded.
+      const phaseRoute = adapterDispatch.phaseRoute && phaseRoutingAppliesTo({ adapterConfig: agent.adapterConfig as Record<string, unknown> | null })
+        ? phaseRouteDispatchSchema.parse(adapterDispatch.phaseRoute) : null;
       const claimedAgentAdapter = phaseRoute ? readNonEmptyString(adapterDispatch.agentAdapterType) : selectedAdapter;
       if (claimedAgentAdapter && claimedAgentAdapter !== agent.adapterType) {
         throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");

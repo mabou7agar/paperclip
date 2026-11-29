@@ -1,3 +1,4 @@
+import { phaseRoutingAppliesTo } from "../restricted-agents.js";
 import { ordinaryChatConversation } from "../owner-card-push.js";
 import { claimRunnerPolicyRecovery } from "../recovery/runner-policy-claim.js";
 import { loadRunnerPolicyTrust } from "../recovery/runner-policy-trust.js";
@@ -1215,7 +1216,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         )).limit(1)
       : [];
     const sourceRoute = phaseRouteDispatchSchema.safeParse(parseObject(parseObject(retrySource?.profile).adapterDispatch).phaseRoute).data;
-    const phaseRoute = run.runtimeMode === "legacy" && !run.startedAt
+    // A restricted agent keeps its own adapter, model and tool limits (phase routing would drop them).
+    const phaseRoute = run.runtimeMode === "legacy" && !run.startedAt && phaseRoutingAppliesTo({ adapterConfig: agent.adapterConfig as Record<string, unknown> | null })
       ? await phaseRoutingService(db).resolve({
           companyId: run.companyId, agentId: agent.id, userId: responsibleUserId,
           adapterType: agent.adapterType, runtimeConfig: agent.runtimeConfig, agentRole: agent.role,
