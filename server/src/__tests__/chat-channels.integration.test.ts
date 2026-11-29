@@ -8727,6 +8727,74 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     }
   });
 
+  it("rolls a Telegram chat over to a new session when its agent changes, without telling the chat", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, service } = await configuredTelegramEndpoint(fixture);
+    try {
+      const thread = makeThread({ channelId: "55115511", id: "telegram:55115511", isDM: true, name: "Rollover customer" });
+      const send = (id: number, text: string) => deliverMessage({
+        callbacks,
+        endpointId: endpoint.id,
+        provider: "telegram",
+        thread: thread.thread,
+        message: makeMessage({ id: String(id), text, userId: "55115511", raw: { message_id: id, chat: { id: 55115511, type: "private", username: "rollover_customer" } } }),
+        trigger: "direct_message",
+      });
+      await send(201, "Hello, I need help with my subscription");
+      const [first] = await readChatConversationsByEndpointId(endpoint.id);
+      expect(first).toBeDefined();
+      const [firstIssue] = await db.select().from(issues).where(eq(issues.id, first!.issueId));
+      expect(firstIssue!.assigneeAgentId).toBe(fixture.assignedAgentId);
+
+      // The channel gets a restricted customer agent; this unlinked person's
+      // direct chat now routes to it. Reassigning the bound task used to fail
+      // with "Agent assignment cannot change while this task is bound".
+      const customerAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: customerAgentId, companyId: fixture.companyId, name: "Customer Support", role: "general", status: "idle", adapterType: "claude_local",
+        adapterConfig: { engine: "cli", model: "claude-sonnet-5-5", restrictedTools: { allow: ["academy_info", "file_customer_request"] } },
+        runtimeConfig: {}, permissions: {},
+      });
+      const [stored] = await readChatEndpointsById(endpoint.id);
+      await db.update(chatEndpoints).set({ setup: { ...(stored!.setup ?? {}), customerAgentId } }).where(eq(chatEndpoints.id, endpoint.id));
+      const publicationsBefore = (await db.select({ id: chatPublications.id }).from(chatPublications).where(eq(chatPublications.conversationId, first!.id))).length;
+
+      await send(202, "Are you still there?");
+
+      const conversations = await readChatConversationsByEndpointId(endpoint.id);
+      expect(conversations).toHaveLength(2);
+      const previous = conversations.find((row) => row.id === first!.id)!;
+      const next = conversations.find((row) => row.id !== first!.id)!;
+      expect(previous.state).toBe("completed");
+      expect(next).toMatchObject({ state: "active", sessionGeneration: first!.sessionGeneration + 1, externalThreadId: first!.externalThreadId });
+      const [cancelled] = await db.select().from(issues).where(eq(issues.id, first!.issueId));
+      expect(cancelled).toMatchObject({ status: "cancelled", assigneeAgentId: fixture.assignedAgentId });
+      const [replacement] = await db.select().from(issues).where(eq(issues.id, next.issueId));
+      expect(replacement).toMatchObject({ assigneeAgentId: customerAgentId, originKind: "chat_channel" });
+      const oldComments = await readIssueCommentsByIssueId(first!.issueId);
+      expect(oldComments.find((comment) => comment.body.startsWith("Superseded: this chat is now handled by Customer Support"))?.authorType).toBe("system");
+      // The message is processed in the new session.
+      expect((await readIssueCommentsByIssueId(next.issueId)).map((comment) => comment.body)).toContain("Are you still there?");
+      // Nothing is published to the chat for the closed session.
+      expect((await db.select({ id: chatPublications.id }).from(chatPublications).where(eq(chatPublications.conversationId, first!.id))).length).toBe(publicationsBefore);
+      // The new session starts with a summary of the earlier one.
+      expect(next.communicationGuidance).toContain("## Earlier sessions of this chat");
+      expect(next.communicationGuidance).toContain("Hello, I need help with my subscription");
+      const rollover = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), eq(activityLog.action, "chat_conversation.agent_rollover")));
+      expect(rollover).toHaveLength(1);
+
+      // Removing the customer agent rolls back to the channel's agent the same way.
+      await db.update(chatEndpoints).set({ setup: { ...(stored!.setup ?? {}), customerAgentId: null } }).where(eq(chatEndpoints.id, endpoint.id));
+      await send(203, "One more question");
+      const third = (await readChatConversationsByEndpointId(endpoint.id)).find((row) => row.sessionGeneration === first!.sessionGeneration + 2);
+      expect(third).toBeDefined();
+      const [thirdIssue] = await db.select().from(issues).where(eq(issues.id, third!.issueId));
+      expect(thirdIssue!.assigneeAgentId).toBe(fixture.assignedAgentId);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
   async function configuredDiscordEndpoint(
     fixture: Awaited<ReturnType<typeof seedCompany>>,
     overrides: Parameters<typeof createService>[2] = {},

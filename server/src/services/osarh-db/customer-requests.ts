@@ -8,6 +8,7 @@ import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../i
 import { whatsAppCustomerRateLimit } from "../chat-channels/whatsapp/customers.js";
 import { describeClient } from "../chat-channels/client-groups/core.js";
 import type { SupportToolContext } from "./support-tools.js";
+import { chatCustomerRequestOriginId } from "../chat-channels/session-memory.js";
 
 export const CUSTOMER_REQUEST_ACTION = "customer_request.filed";
 
@@ -133,6 +134,10 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
         createdByUserId: context.conversation.sponsorUserId,
         responsibleUserId: context.conversation.sponsorUserId,
         idempotencyKey,
+        // Links the request to its chat so the Chats view and the next
+        // session's summary can list it. The origin stays "manual": it is
+        // real work for the team and stays on the board.
+        originId: chatCustomerRequestOriginId(context.conversation.id),
         onDeduplicated: () => { replayed = true; },
         ...(projectId ? { projectId } : {}),
       });
