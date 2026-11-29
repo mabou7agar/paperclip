@@ -59,6 +59,7 @@ export const queryKeys = {
   },
   databaseConnections: {
     list: (companyId: string) => ["database-connections", companyId] as const,
+    servers: (companyId: string) => ["database-servers", companyId] as const,
   },
   tools: {
     aggregatorApps: (connectionId: string, userId: string | null) => ["tools", "aggregator-apps", connectionId, userId] as const,
