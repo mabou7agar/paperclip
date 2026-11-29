@@ -1,3 +1,4 @@
+import { endpointServingAgentIds } from "../customer-agent.js";
 import { issues } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { LOW_TRUST_REVIEW_PRESET, LOW_TRUST_REVIEW_PRESET_VERSION, LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION } from "@paperclipai/shared";
@@ -36,7 +37,7 @@ export async function applyChatTaskReviewContainment(taskTx: DbOrTransaction, en
             companyId: endpoint.companyId,
             rootIssueId: issue.id,
             issueIds: [issue.id],
-            allowedAgentIds: [endpoint.assignedAgentId],
+            allowedAgentIds: endpointServingAgentIds(endpoint),
             allowedToolClasses: [
               "git.read",
               "github.pr.read",

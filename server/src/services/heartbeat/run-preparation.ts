@@ -1,3 +1,4 @@
+import { chatEndpointServesAgentSql } from "../chat-channels/customer-agent.js";
 import { ordinaryChatConversation } from "../owner-card-push.js";
 import { addressedInteractionWakeContext } from "../addressed-interaction-wake.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -2015,7 +2016,7 @@ export async function resolveExternalChatWakeProvider(input: {
         eq(chatConversations.issueId, input.issueId),
         inArray(chatConversations.state, ["active", "waiting"]),
         eq(chatEndpoints.provider, provider),
-        eq(chatEndpoints.assignedAgentId, input.agentId),
+        chatEndpointServesAgentSql(input.agentId),
         inArray(chatEndpoints.status, ["active", "verifying"]),
       ),
     );
@@ -2924,6 +2925,8 @@ export function createHeartbeatRunPreparation(db: Db) {
       .select({
         chatCommunicationGuidance: chatConversations.communicationGuidance,
         chatAssignedAgentId: chatEndpoints.assignedAgentId,
+        // Only the agent id, never the rest of setup state.
+        chatCustomerAgentId: sql<string | null>`case when ${chatEndpoints.provider} in ('whatsapp', 'telegram') then ${chatEndpoints.setup}->>'customerAgentId' end`,
         chatProvider: chatEndpoints.provider,
         // Select only the public command, never the rest of setup state.
         chatSlackCommand: sql<string | null>`case when ${chatEndpoints.provider} = 'slack' and ${chatEndpoints.status} in ('active', 'verifying') then ${chatEndpoints.setup}->>'command' end`,

@@ -177,6 +177,10 @@ export interface ChatEndpoint {
     whatsAppCustomerRateLimit?: import("@paperclipai/shared").WhatsAppCustomerRateLimit;
     /** WhatsApp and Telegram: unlinked people in client groups are answered as the client's customers. */
     answerClientGroups?: boolean;
+    /** WhatsApp and Telegram: the restricted agent that answers customers. */
+    customerAgentId?: string | null;
+    /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
+    customerRequestAssigneeAgentId?: string | null;
   };
 }
 

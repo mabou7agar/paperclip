@@ -275,6 +275,7 @@ export { companyUsageHealth } from "./company_usage_health.js";
 export { companyMonitoringPolicies } from "./company_monitoring_policies.js";
 
 export { providerQuotaProbes } from "./provider_quota_probes.js";
+export { externalDatabaseConnections, type ExternalDatabaseConnectionConfig } from "./external_database_connections.js";
 export { companyObservability } from "./company_observability.js";
 
 export * from "./prompt_injection_prevention.js";

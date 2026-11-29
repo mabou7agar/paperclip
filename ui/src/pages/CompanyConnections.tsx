@@ -6,6 +6,7 @@ import { DecisionModelSettingsSection } from "../components/decision-models/Deci
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
 import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
 import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
+import { DatabaseConnectionsSettingsSection } from "../components/database-connections/DatabaseConnectionsSettings";
 
 export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
@@ -38,6 +39,7 @@ export function CompanyConnections() {
       <div className="max-w-2xl border-t border-border pt-8">
         <PromptInjectionPreventionSettingsSection key={`injection-${selectedCompanyId}`} companyId={selectedCompanyId} />
       </div>
+      <DatabaseConnectionsSettingsSection key={`database-${selectedCompanyId}`} companyId={selectedCompanyId} />
       {enabled && <div className="max-w-2xl border-t border-border pt-8">
         <FastResponseSettingsSection key={`fast-${selectedCompanyId}`} companyId={selectedCompanyId} />
       </div>}

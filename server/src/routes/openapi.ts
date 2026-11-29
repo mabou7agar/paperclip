@@ -1,3 +1,4 @@
+import { pinHostKeySchema, saveDatabaseConnectionSchema } from "../services/osarh-db/schemas.js";
 import { monitoringPolicySchema } from "@paperclipai/shared";
 import { quotaRecoveryRequestSchema, usageHealthPolicySchema, usageHealthQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -1388,6 +1389,8 @@ const RUNTIME_TOOLS_OPERATIONS = new Set([
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
+  // Signed with the database sidecar's secret (HMAC v1); carries no data.
+  "POST /api/osarh-db-sidecar/config-request",
   "GET /api/agent-avatars/{version}/{palette}/{file}",
   "GET /api/health",
   "GET /api/liveness",
@@ -1705,7 +1708,8 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
-  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
+  if (key === "POST /api/mcp/project-tools" || key === "POST /api/mcp/customer-tools" || key === "POST /api/mcp/database-tools"
+      || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -2803,6 +2807,111 @@ registry.registerPath({
     "Requires connection-management access; people only. At most 500 entries; every user must be an active member of the company. The first message from a listed number links it to its user (a normal identity link) and is handled as that user. A link an admin removed is not recreated.",
   request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(whatsAppKnownPeopleSchema) },
   responses: { 200: r.ok(whatsAppKnownPeopleResponseSchema), 400: r.badRequest, ...whatsAppErrorResponses },
+});
+
+const databaseConnectionViewSchema = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  provider: z.literal("osarh_mysql"),
+  name: z.string(),
+  ssh: z.object({ host: z.string(), port: z.number().int(), username: z.string() }),
+  mysql: z.object({ host: z.string(), port: z.number().int(), user: z.string() }),
+  centralDatabase: z.string(),
+  tenantDatabasePattern: z.string(),
+  statementTimeoutMs: z.number().int(),
+  maxRows: z.number().int(),
+  staffAgentIds: z.array(z.string().uuid()),
+  sshPrivateKey: z.object({ saved: z.boolean(), publicKey: z.string().nullable(), fingerprint: z.string().nullable() }),
+  mysqlPassword: z.object({ saved: z.boolean() }),
+  hostKey: z.object({ pinnedFingerprint: z.string().nullable(), pinnedAt: z.string().nullable(), observedFingerprint: z.string().nullable(), needsConfirmation: z.boolean() }),
+  status: z.enum(["draft", "ready", "error"]),
+  revision: z.number().int(),
+  lastTest: z.object({ at: z.string().nullable(), status: z.string().nullable(), message: z.string().nullable() }),
+  updatedAt: z.string(),
+});
+const databaseConnectionParams = z.object({ companyId: z.string().uuid() });
+const databaseConnectionNote = "Requires connection-management access; people only. Secret values (the SSH private key, the MySQL password) are stored encrypted as company secrets and never returned: a saved secret shows as saved, a generated key only by its public half.";
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/database-connections",
+  tags: ["database-connections"],
+  summary: "List the company's read-only database connections",
+  description: databaseConnectionNote,
+  request: { params: databaseConnectionParams },
+  responses: { 200: r.ok(z.object({ connections: z.array(databaseConnectionViewSchema), sidecarConfigured: z.boolean() })), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "put",
+  path: "/api/companies/{companyId}/database-connections/osarh",
+  tags: ["database-connections"],
+  summary: "Create or update the OSARH database connection",
+  description: `${databaseConnectionNote} generateSshKey creates an ed25519 key pair; paste sshPrivateKey to use an existing key. Changing the jump host clears the pinned host key.`,
+  request: { params: databaseConnectionParams, body: jsonBody(saveDatabaseConnectionSchema) },
+  responses: { 200: r.ok(databaseConnectionViewSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/database-connections/osarh/test",
+  tags: ["database-connections"],
+  summary: "Test the connection through the database service",
+  description: `${databaseConnectionNote} Without a pinned jump host key, the key the host presented is shown for an admin to confirm; queries stay refused until it is pinned.`,
+  request: { params: databaseConnectionParams },
+  responses: { 200: r.ok(z.object({ ok: z.boolean(), code: z.string(), message: z.string(), hostKeyFingerprint: z.string().nullable(), needsPin: z.boolean(), serverVersion: z.string().nullable() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/database-connections/osarh/pin-host-key",
+  tags: ["database-connections"],
+  summary: "Pin the jump host key the last test showed",
+  description: `${databaseConnectionNote} A later different key fails closed until an admin pins again.`,
+  request: { params: databaseConnectionParams, body: jsonBody(pinHostKeySchema) },
+  responses: { 200: r.ok(databaseConnectionViewSchema), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "delete",
+  path: "/api/companies/{companyId}/database-connections/osarh/pin-host-key",
+  tags: ["database-connections"],
+  summary: "Remove the pinned jump host key (queries stop until a new key is pinned)",
+  description: databaseConnectionNote,
+  request: { params: databaseConnectionParams },
+  responses: { 200: r.ok(databaseConnectionViewSchema), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "delete",
+  path: "/api/companies/{companyId}/database-connections/osarh",
+  tags: ["database-connections"],
+  summary: "Remove the OSARH database connection and its secrets",
+  description: databaseConnectionNote,
+  request: { params: databaseConnectionParams },
+  responses: { 200: r.ok(z.object({ removed: z.boolean() })), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/osarh-db-sidecar/config-request",
+  tags: ["database-connections"],
+  summary: "The database sidecar asks Paperclip to push its connection again",
+  description: "Signed with the sidecar's shared secret (x-osarh-db-sidecar-signature, v1 HMAC-SHA256, five-minute window). The answer is a push to the sidecar; the response carries no data.",
+  request: { body: jsonBody(z.object({ reason: z.string().max(64).optional() })) },
+  responses: { 202: r.ok(z.object({ accepted: z.boolean(), throttled: z.boolean().optional() })), 401: r.unauthorized },
 });
 
 const telegramKnownPeopleResponseSchema = z.object({
@@ -11436,6 +11545,36 @@ for (const route of [
       : {}),
   });
 }
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/customer-tools",
+  tags: ["projects"],
+  summary: "Customer tools (academy_info, file_customer_request) for a restricted agent's run",
+  description: "Run-token only. Tools are limited to the agent's restrictedTools allow list; the academy is the conversation's client group, never an argument.",
+  body: z.object({
+    jsonrpc: z.literal("2.0"),
+    id: z.union([z.string(), z.number()]).nullable().optional(),
+    method: z.string(),
+    params: z.record(z.string(), z.unknown()).optional(),
+  }),
+  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/database-tools",
+  tags: ["projects"],
+  summary: "Read-only OSARH database tools for staff agents an admin listed on the company's database connection",
+  description: "Run-token only. Never offered to restricted agents or in customer-sourced tasks. Queries are guarded, capped, masked and audited.",
+  body: z.object({
+    jsonrpc: z.literal("2.0"),
+    id: z.union([z.string(), z.number()]).nullable().optional(),
+    method: z.string(),
+    params: z.record(z.string(), z.unknown()).optional(),
+  }),
+  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
 
 // --- Connection intents ------------------------------------------------------
 

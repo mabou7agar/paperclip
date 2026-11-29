@@ -364,6 +364,8 @@ export function stripHostWorkspaceProvision(input: {
 
 export async function preflightLowTrustWorkspaceIsolation(input: {
   db?: Db;
+  /** The run's agent: a restricted-safe agent runs low-trust work without a sandbox. */
+  agent?: { adapterType: string; adapterConfig: Record<string, unknown> | null | undefined } | null;
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
@@ -388,6 +390,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
 
   await assertLowTrustWorkspaceIsolation({
     db: input.db,
+    agent: input.agent,
     resolution: input.trustPreset,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
@@ -402,6 +405,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
   TWorkspace,
 >(input: {
   db?: Db;
+  agent?: { adapterType: string; adapterConfig: Record<string, unknown> | null | undefined } | null;
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
@@ -418,6 +422,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
 }> {
   const selectedEnvironmentDriver = await preflightLowTrustWorkspaceIsolation({
     db: input.db,
+    agent: input.agent,
     trustPreset: input.trustPreset,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,

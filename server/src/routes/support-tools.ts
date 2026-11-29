@@ -1,0 +1,134 @@
+import { Router, type Request, type Response } from "express";
+import type { Db } from "@paperclipai/db";
+import { forbidden } from "../errors.js";
+import { assertCompanyAccess } from "./authz.js";
+import { answerAcademyQuestion, ACADEMY_INFO_QUESTIONS, type AcademyInfoQuestion } from "../services/osarh-db/academy-info.js";
+import type { DatabaseConnectionService } from "../services/osarh-db/connections.js";
+import { CustomerRequestError, type customerRequestService } from "../services/osarh-db/customer-requests.js";
+import { OsarhQueryError, normalizeAcademyId, osarhToolErrorMessage, type OsarhQueryService } from "../services/osarh-db/queries.js";
+import {
+  ACADEMY_INFO_TOOL,
+  CUSTOMER_TOOL_NAMES,
+  FILE_CUSTOMER_REQUEST_TOOL,
+  OSARH_DB_QUERY_TOOL,
+  OSARH_DB_SCHEMA_TOOL,
+  STAFF_ACADEMY_INFO_TOOL,
+  supportToolContext,
+  wakeCommentSender,
+  type SupportToolContext,
+} from "../services/osarh-db/support-tools.js";
+import { isLowTrustSourcedIssue } from "../services/low-trust-runtime-containment.js";
+
+export const CUSTOMER_TOOLS_MCP_PATH = "/mcp/customer-tools";
+export const DATABASE_TOOLS_MCP_PATH = "/mcp/database-tools";
+
+type ToolResult = Record<string, unknown>;
+
+function jsonRpc(req: Request, res: Response, handlers: {
+  serverName: string;
+  list: () => Promise<readonly { name: string }[]>;
+  call: (name: string, args: Record<string, unknown>) => Promise<ToolResult>;
+  errorMessage: (error: unknown) => string;
+}) {
+  const { id = null, method, params } = req.body ?? {};
+  const send = (result: unknown) => res.json({ jsonrpc: "2.0", id, result });
+  return (async () => {
+    if (method === "initialize")
+      return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: handlers.serverName, version: "1" } });
+    if (method === "notifications/initialized") return res.status(202).end();
+    const tools = await handlers.list();
+    if (method === "tools/list") return send({ tools });
+    if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+    try {
+      const name = typeof params?.name === "string" ? params.name : "";
+      if (!tools.some((tool) => tool.name === name)) throw forbidden("Tool is unavailable");
+      const args = params?.arguments && typeof params.arguments === "object" ? (params.arguments as Record<string, unknown>) : {};
+      const result = await handlers.call(name, args);
+      return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+    } catch (error) {
+      return send({ isError: true, content: [{ type: "text", text: handlers.errorMessage(error) }] });
+    }
+  })();
+}
+
+function question(value: unknown): AcademyInfoQuestion {
+  if (typeof value === "string" && (ACADEMY_INFO_QUESTIONS as readonly string[]).includes(value)) return value as AcademyInfoQuestion;
+  throw new OsarhQueryError("question_invalid", "question must be 'features', 'subscription' or 'status'.");
+}
+
+/** Customer tools are granted per agent (restrictedTools.allow) and act only for the conversation's own academy. */
+export function customerToolsFor(context: SupportToolContext) {
+  const allowed = new Set(context.allowedTools);
+  return [ACADEMY_INFO_TOOL, FILE_CUSTOMER_REQUEST_TOOL].filter((tool) => allowed.has(tool.name) && (CUSTOMER_TOOL_NAMES as readonly string[]).includes(tool.name));
+}
+
+/**
+ * Staff database tools: only for agents an admin listed on the database
+ * connection, never for a restricted agent, and never in a customer-sourced
+ * (low-trust) task.
+ */
+export function staffDatabaseToolsFor(context: SupportToolContext, staffAgentIds: readonly string[]) {
+  if (context.restricted || !staffAgentIds.includes(context.agentId)) return [];
+  if (isLowTrustSourcedIssue(context.issue)) return [];
+  return [OSARH_DB_QUERY_TOOL, OSARH_DB_SCHEMA_TOOL, STAFF_ACADEMY_INFO_TOOL];
+}
+
+export function supportToolRoutes(db: Db, options: {
+  connections: DatabaseConnectionService;
+  queries: OsarhQueryService;
+  customerRequests: ReturnType<typeof customerRequestService>;
+}) {
+  const router = Router();
+  const { connections, queries, customerRequests } = options;
+
+  router.post("/mcp/customer-tools", async (req, res) => {
+    const context = await supportToolContext(db, req.actor);
+    assertCompanyAccess(req, context.companyId);
+    const actor = { agentId: context.agentId, runId: context.runId, issueId: context.issue.id };
+    await jsonRpc(req, res, {
+      serverName: "paperclip-customer-tools",
+      list: async () => customerToolsFor(context),
+      errorMessage: (error) =>
+        error instanceof CustomerRequestError ? error.message : osarhToolErrorMessage(error),
+      call: async (name, args) => {
+        if (name === "academy_info") {
+          // Bound by Paperclip from the conversation's client group; never from the arguments.
+          if (!context.clientGroup) throw new OsarhQueryError("academy_not_linked", "No academy is linked to this conversation yet; the team will need to answer.");
+          return answerAcademyQuestion(queries, { companyId: context.companyId, actor, academyId: normalizeAcademyId(context.clientGroup.academyId), question: question(args.question), tool: "academy_info" });
+        }
+        const sender = await wakeCommentSender(db, context);
+        const filed = await customerRequests.file(context, args, sender.rows);
+        return { reference: filed.reference, kind: args.kind, message: "Filed for the team. Share the reference with the customer." };
+      },
+    });
+  });
+
+  router.post("/mcp/database-tools", async (req, res) => {
+    const context = await supportToolContext(db, req.actor);
+    assertCompanyAccess(req, context.companyId);
+    const actor = { agentId: context.agentId, runId: context.runId, issueId: context.issue.id };
+    const connectionView = await connections.get(context.companyId);
+    const staffAgentIds = connectionView?.staffAgentIds ?? [];
+    await jsonRpc(req, res, {
+      serverName: "paperclip-database-tools",
+      list: async () => staffDatabaseToolsFor(context, staffAgentIds),
+      errorMessage: osarhToolErrorMessage,
+      call: async (name, args) => {
+        if (name === "academy_info")
+          return answerAcademyQuestion(queries, { companyId: context.companyId, actor, academyId: normalizeAcademyId(args.academyId), question: question(args.question), tool: "osarh_academy_info" });
+        if (name === "osarh_db_schema") {
+          const scope = args.scope === "central" ? "central" : "tenant";
+          return { ...(await queries.schema({ companyId: context.companyId, actor, scope, academyId: scope === "tenant" ? normalizeAcademyId(args.academyId) : null })) } as ToolResult;
+        }
+        const params = Array.isArray(args.params) ? (args.params as Array<string | number | boolean | null>) : [];
+        const answer = await queries.run({
+          companyId: context.companyId, actor, academyId: normalizeAcademyId(args.academyId), scope: "tenant",
+          sql: String(args.sql ?? ""), params, tool: "osarh_db_query",
+        });
+        return { ...answer } as ToolResult;
+      },
+    });
+  });
+
+  return router;
+}

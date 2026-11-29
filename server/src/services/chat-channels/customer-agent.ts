@@ -1,0 +1,87 @@
+import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { chatEndpoints } from "@paperclipai/db";
+
+/**
+ * Customer agent routing (WhatsApp and Telegram). A channel may name a
+ * restricted "customer agent" (setup.customerAgentId). Conversations of
+ * customers, meaning client groups and unlinked customers' direct chats, are
+ * assigned to it; everything else stays with the channel's assigned agent.
+ * Both agents are agents the channel's admin chose, so every check that used
+ * to accept only the assigned agent accepts either.
+ */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type EndpointLike = { provider?: string; assignedAgentId: string; setup?: unknown };
+
+export function endpointCustomerAgentId(endpoint: { provider?: string; setup?: unknown } | null | undefined): string | null {
+  if (!endpoint || (endpoint.provider !== undefined && endpoint.provider !== "whatsapp" && endpoint.provider !== "telegram")) return null;
+  const value = (endpoint.setup as { customerAgentId?: unknown } | null | undefined)?.customerAgentId;
+  return typeof value === "string" && UUID.test(value) ? value : null;
+}
+
+/** The channel's assigned agent or its customer agent. */
+export function endpointServesAgent(endpoint: EndpointLike | null | undefined, agentId: unknown): boolean {
+  if (!endpoint || typeof agentId !== "string" || !agentId) return false;
+  return endpoint.assignedAgentId === agentId || endpointCustomerAgentId(endpoint) === agentId;
+}
+
+/** The agents a channel's conversations may be handled by. */
+export function endpointServingAgentIds(endpoint: EndpointLike): string[] {
+  const customer = endpointCustomerAgentId(endpoint);
+  return customer && customer !== endpoint.assignedAgentId ? [endpoint.assignedAgentId, customer] : [endpoint.assignedAgentId];
+}
+
+/**
+ * Which agent handles a conversation. A client group with a customer agent is
+ * a customer room: its conversation goes to the customer agent, staff
+ * messages in it included (one group thread is one conversation; staff use a
+ * direct chat with the bot for the full agent). An unlinked customer's direct
+ * chat goes to the customer agent too.
+ */
+export function conversationAgentId(
+  endpoint: EndpointLike,
+  input: { clientGroup: boolean; customerSender: boolean; isDirectMessage: boolean },
+): string {
+  const customer = endpointCustomerAgentId(endpoint);
+  if (!customer) return endpoint.assignedAgentId;
+  if (input.clientGroup) return customer;
+  if (input.isDirectMessage && input.customerSender) return customer;
+  return endpoint.assignedAgentId;
+}
+
+/** SQL: the joined chat_endpoints row is served by `agentId` (a column or a value). */
+export function chatEndpointServesAgentSql(agentId: SQLWrapper | string): SQL<boolean> {
+  return sql<boolean>`(${chatEndpoints.assignedAgentId} = ${agentId} or (${chatEndpoints.provider} in ('whatsapp', 'telegram') and ${chatEndpoints.setup} ->> 'customerAgentId' = (${agentId})::text))`;
+}
+
+/**
+ * A customer conversation: its group is a client group, its task is
+ * customer-sourced, or `agentId` is the channel's customer agent. Customers
+ * there never see status notices, agent names or admin instructions.
+ */
+export async function isCustomerChatConversation(
+  db: { execute: (query: SQL) => Promise<unknown> },
+  input: { companyId: string; conversationId: string; agentId?: string | null },
+): Promise<boolean> {
+  const result = await db.execute(sql`
+    select (
+      exists (
+        select 1 from chat_endpoint_resources r
+        where r.id = c.resource_id and r.endpoint_id = c.endpoint_id
+          and jsonb_typeof(r.metadata -> 'clientGroup') = 'object'
+      )
+      or exists (
+        select 1 from issues i
+        where i.id = c.issue_id and i.company_id = c.company_id
+          and i.source_trust ->> 'preset' = 'low_trust_review'
+      )
+      or (e.provider in ('whatsapp', 'telegram') and e.setup ->> 'customerAgentId' = ${input.agentId ?? ""})
+    ) as customer
+    from chat_conversations c
+    inner join chat_endpoints e on e.id = c.endpoint_id and e.company_id = c.company_id
+    where c.company_id = ${input.companyId} and c.id = ${input.conversationId}
+    limit 1
+  `);
+  const rows = (Array.isArray(result) ? result : (result as { rows?: unknown[] })?.rows ?? []) as Array<{ customer?: unknown }>;
+  return rows[0]?.customer === true;
+}

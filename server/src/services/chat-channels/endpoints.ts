@@ -1,3 +1,4 @@
+import { isRestrictedCustomerAgent } from "../restricted-agents.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { whatsAppCustomerRateLimit, whatsAppUnknownSenderPolicy } from "./whatsapp/customers.js";
 import { supportsChatCommunicationInstructions } from "../chat-communication-guidance.js";
@@ -187,7 +188,11 @@ function providerSetupState(
             }
           : {}),
         ...(endpoint.provider === "whatsapp" || endpoint.provider === "telegram"
-          ? { answerClientGroups: endpoint.setup?.answerClientGroups !== false }
+          ? {
+              answerClientGroups: endpoint.setup?.answerClientGroups !== false,
+              customerAgentId: endpoint.setup?.customerAgentId ?? null,
+              customerRequestAssigneeAgentId: endpoint.setup?.customerRequestAssigneeAgentId ?? null,
+            }
           : {}),
         ...(endpoint.provider === "github"
           ? {
@@ -489,13 +494,36 @@ function providerSetupState(
             throw unprocessable("Client groups only apply to WhatsApp and Telegram connections");
           values.setup = { ...(values.setup ?? existing.endpoint.setup), answerClientGroups: input.answerClientGroups };
         }
+        // The customer agent must be a restricted agent limited to the customer
+        // tools: customer runs skip the sandbox only for such an agent.
+        for (const field of ["customerAgentId", "customerRequestAssigneeAgentId"] as const) {
+          const value = input[field];
+          if (value === undefined) continue;
+          if (existing.endpoint.provider !== "whatsapp" && existing.endpoint.provider !== "telegram")
+            throw unprocessable("Customer agents only apply to WhatsApp and Telegram connections");
+          if (value !== null) {
+            const [agent] = await db
+              .select({ id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+              .from(agents)
+              .where(eq(agents.id, value));
+            if (!agent || agent.companyId !== existing.endpoint.companyId) throw unprocessable("Agent not found in this company");
+            if (field === "customerAgentId" && !isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+              throw unprocessable("The customer agent must be a restricted claude_local agent whose tools are limited to academy_info and file_customer_request");
+            if (field === "customerAgentId" && value === existing.endpoint.assignedAgentId)
+              throw unprocessable("The customer agent must differ from the channel's assigned agent");
+            if (field === "customerRequestAssigneeAgentId" && isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+              throw unprocessable("Customer requests must go to a team agent, not a restricted one");
+          }
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), [field]: value };
+        }
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
           if ((input.allowDirectMessages === true && !existing.endpoint.allowDirectMessages)
             || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
             || (values.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)
-            || (input.answerClientGroups === true && existing.endpoint.setup?.answerClientGroups === false)) {
+            || (input.answerClientGroups === true && existing.endpoint.setup?.answerClientGroups === false)
+            || (input.customerAgentId !== undefined && input.customerAgentId !== (existing.endpoint.setup?.customerAgentId ?? null))) {
             await notifyChatCompanyAuthorityChange(tx, { companyId: existing.endpoint.companyId });
           }
           if (input.executionDefaults !== undefined) {

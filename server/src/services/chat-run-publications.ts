@@ -1,3 +1,6 @@
+import { customerNeutralLine } from "./chat-channels/customer-agent-guidance.js";
+export { customerNeutralLine };
+import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import { notifyChatNativeProgress } from "./chat-native-progress-notifications.js";
 import { allowsAutomaticRunPublication, chatRunProjectionWindow } from "./chat-run-publication-policy.js";
@@ -213,6 +216,10 @@ type ChatRunMilestoneCandidate = {
   endpointId: string;
   conversationId: string;
   agentName: string;
+  /** Client group, customer agent run or customer-sourced task: no status lines, no agent names. */
+  customerConversation: boolean;
+  /** The conversation's latest inbound message, to answer in the customer's language. */
+  lastInboundText: string | null;
 };
 
 
@@ -266,6 +273,39 @@ export function safeMilestoneText(input: {
   }`;
 }
 
+
+/**
+ * Milestone text for a customer conversation: nothing for queued, working or
+ * recovery states; the neutral line for a failed turn or one that ended with
+ * no answer. null means publish nothing.
+ */
+export function customerMilestoneText(milestone: SafeRunMilestone, lastInboundText: string | null | undefined): string | null {
+  if (milestone === "failed" || milestone === "completed") return customerNeutralLine(lastInboundText);
+  return null;
+}
+
+/**
+ * SQL: the candidate's conversation is a customer conversation (its group is a
+ * client group, the run's agent is the channel's customer agent, or the task
+ * is customer-sourced).
+ */
+export function customerConversationSql() {
+  return sql<boolean>`(
+    (${chatEndpoints.provider} in ('whatsapp', 'telegram') and ${chatEndpoints.setup} ->> 'customerAgentId' = ${heartbeatRuns.agentId}::text)
+    or exists (
+      select 1 from chat_endpoint_resources customer_resource
+      where customer_resource.id = ${chatConversations.resourceId}
+        and customer_resource.endpoint_id = ${chatConversations.endpointId}
+        and jsonb_typeof(customer_resource.metadata -> 'clientGroup') = 'object'
+    )
+    or exists (
+      select 1 from issues customer_issue
+      where customer_issue.id = ${chatConversations.issueId}
+        and customer_issue.company_id = ${chatConversations.companyId}
+        and customer_issue.source_trust ->> 'preset' = 'low_trust_review'
+    )
+  )`;
+}
 
 type ChatRunMilestoneCursor = {
   updatedAt: string;
@@ -405,6 +445,19 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         endpointId: chatConversations.endpointId,
         conversationId: chatConversations.id,
         agentName: agents.name,
+        customerConversation: customerConversationSql(),
+        lastInboundText: sql<string | null>`(
+          select left(inbound_comment.body, 400)
+          from chat_message_links inbound_link
+          inner join issue_comments inbound_comment
+            on inbound_comment.id = inbound_link.comment_id
+            and inbound_comment.company_id = inbound_link.company_id
+          where inbound_link.company_id = ${chatConversations.companyId}
+            and inbound_link.conversation_id = ${chatConversations.id}
+            and inbound_link.direction = 'inbound'
+          order by inbound_comment.created_at desc
+          limit 1
+        )`,
       })
       .from(chatRunMilestoneSource(since))
       .innerJoin(
@@ -422,7 +475,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
           eq(chatEndpoints.companyId, chatConversations.companyId),
           eq(chatEndpoints.id, chatConversations.endpointId),
           eq(chatEndpoints.publicationMode, "automatic"),
-          eq(chatEndpoints.assignedAgentId, heartbeatRuns.agentId),
+          chatEndpointServesAgentSql(heartbeatRuns.agentId),
         ),
       )
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
@@ -631,6 +684,10 @@ export async function enqueueChatRunLifecycleMilestones(
       if (inserted >= limit) break;
       const milestone = milestoneForStatus(row.runStatus, row.runErrorCode);
       if (!milestone) continue;
+      // Customers never see run status, agent names, setup errors or admin
+      // instructions: only a neutral line when a turn ends without an answer.
+      const customerText = row.customerConversation ? customerMilestoneText(milestone, row.lastInboundText) : undefined;
+      if (customerText === null) continue;
       const bindingCacheKey = `${row.companyId}:${row.issueId}:${row.runId}`;
       let bindings = bindingsCache.get(bindingCacheKey);
       if (!bindings) {
@@ -707,7 +764,7 @@ export async function enqueueChatRunLifecycleMilestones(
             payload: projectSafeChatPublication({
               classification: "external",
               source: "safe_milestone",
-              text: safeMilestoneText({
+              text: customerText ?? safeMilestoneText({
                 agentName: row.agentName,
                 errorCode: row.runErrorCode,
                 milestone,

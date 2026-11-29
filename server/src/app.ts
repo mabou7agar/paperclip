@@ -57,6 +57,12 @@ import { phaseRoutingRoutes } from "./routes/phase-routing.js";
 import { monitoringRoutes } from "./routes/monitoring.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
+import { supportToolRoutes } from "./routes/support-tools.js";
+import { databaseConnectionRoutes, osarhDbSidecarCallbackRoutes } from "./routes/database-connections.js";
+import { databaseConnectionService } from "./services/osarh-db/connections.js";
+import { osarhQueryService } from "./services/osarh-db/queries.js";
+import { customerRequestService } from "./services/osarh-db/customer-requests.js";
+import { optionalOsarhDbSidecarConfig } from "./services/osarh-db/sidecar-config.js";
 import { emailChannelService } from "./services/email-channels.js";
 import { emailRoutes, emailWebhookRoutes } from "./routes/email.js";
 import { toolActionDeliveryService } from "./services/tool-action-delivery.js";
@@ -645,6 +651,14 @@ export async function createApp(
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
   });
   app.use(chatWebhookRoutes(chatChannels));
+  // Read-only OSARH database: connection settings (encrypted secrets), the
+  // database sidecar's signed "push my connection again" callback, and the
+  // customer and staff tools agents reach over MCP.
+  const databaseConnections = databaseConnectionService(db);
+  const osarhQueries = osarhQueryService(db, { connections: databaseConnections });
+  const customerRequests = customerRequestService(db, { heartbeat: connectionIntentHeartbeat });
+  app.use(osarhDbSidecarCallbackRoutes({ connections: databaseConnections }));
+  if (optionalOsarhDbSidecarConfig()) void databaseConnections.pushAll("startup");
   // The instance validates single-use registration state and its trusted
   // current origin. These exact callback routes are the public setup returns.
   app.get("/api/chat-github/manifest/callback", async (req, res) => {
@@ -799,6 +813,8 @@ export async function createApp(
   api.use(assetRoutes(db, opts.storageService));
   api.use(agentProfileAvatarRoutes(db, opts.storageService));
   api.use(projectToolRoutes(db));
+  api.use(supportToolRoutes(db, { connections: databaseConnections, queries: osarhQueries, customerRequests }));
+  api.use(databaseConnectionRoutes(db, { connections: databaseConnections }));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(caseRoutes(db, opts.storageService));

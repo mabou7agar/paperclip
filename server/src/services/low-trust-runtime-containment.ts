@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
+import { isRestrictedSafeAgent } from "./restricted-agents.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
@@ -41,6 +42,27 @@ async function workspaceIssueWithinLowTrustBoundary(input: {
   return issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId);
 }
 
+/**
+ * A customer-sourced task: its source trust or its execution policy carries
+ * the low-trust preset. Staff database tools are never offered in one.
+ */
+export function isLowTrustSourcedIssue(issue: { sourceTrust?: unknown; executionPolicy?: unknown } | null | undefined): boolean {
+  const sourceTrust = issue?.sourceTrust as { preset?: unknown } | null | undefined;
+  const policy = (issue?.executionPolicy as { authorizationPolicy?: { trustPreset?: unknown } } | null | undefined)?.authorizationPolicy;
+  return sourceTrust?.preset === "low_trust_review" || policy?.trustPreset === "low_trust_review";
+}
+
+/**
+ * Restricted-safe runs: the run's agent is restricted (no built-in tools, an
+ * empty scratch directory, no repository) and may use only the customer tools
+ * (see restricted-agents.ts). Such a run may execute a low-trust task without
+ * an isolated workspace or a sandbox. It must still stay inside the trust
+ * boundary. Fails closed: anything else is not restricted-safe.
+ */
+export function isRestrictedSafeRun(agent: { adapterType: string; adapterConfig: Record<string, unknown> | null | undefined } | null | undefined): boolean {
+  return isRestrictedSafeAgent(agent);
+}
+
 export async function assertLowTrustWorkspaceIsolation(input: {
   db?: Db;
   resolution: TrustPresetResolution;
@@ -48,6 +70,8 @@ export async function assertLowTrustWorkspaceIsolation(input: {
   effectiveExecutionWorkspaceMode: string | null | undefined;
   selectedEnvironmentDriver: string | null | undefined;
   issue: { companyId: string; id?: string | null; projectId?: string | null } | null;
+  /** The run's agent; a restricted-safe agent needs no sandbox. */
+  agent?: { adapterType: string; adapterConfig: Record<string, unknown> | null | undefined } | null;
 }) {
   if (input.resolution.kind === "denied") {
     throw unprocessable(input.resolution.detail, {
@@ -56,6 +80,11 @@ export async function assertLowTrustWorkspaceIsolation(input: {
     });
   }
   if (input.resolution.kind !== "low_trust_review") return;
+
+  if (isRestrictedSafeRun(input.agent)) {
+    await assertLowTrustIssueWithinBoundary(input.db, input.resolution, input.issue);
+    return;
+  }
 
   if (!input.isolatedWorkspacesEnabled) {
     throw unprocessable("Low-trust execution requires isolated workspaces to be enabled.", {
@@ -67,23 +96,31 @@ export async function assertLowTrustWorkspaceIsolation(input: {
       code: "low_trust_requires_isolated_workspace",
     });
   }
+  await assertLowTrustIssueWithinBoundary(input.db, input.resolution, input.issue);
+  if (input.selectedEnvironmentDriver !== "sandbox") {
+    throw unprocessable("Low-trust execution requires a sandbox environment driver.", {
+      code: "low_trust_requires_sandbox_environment",
+    });
+  }
+}
+
+async function assertLowTrustIssueWithinBoundary(
+  db: Db | undefined,
+  resolution: Extract<TrustPresetResolution, { kind: "low_trust_review" }>,
+  issue: { companyId: string; id?: string | null; projectId?: string | null } | null,
+) {
   if (
-    !input.issue ||
-    !(input.resolution.humanDirectedIssueId && input.issue.companyId === input.resolution.boundary.companyId &&
-      input.issue.id === input.resolution.humanDirectedIssueId) &&
+    !issue ||
+    !(resolution.humanDirectedIssueId && issue.companyId === resolution.boundary.companyId &&
+      issue.id === resolution.humanDirectedIssueId) &&
     !(await workspaceIssueWithinLowTrustBoundary({
-      db: input.db,
-      boundary: input.resolution.boundary,
-      issue: input.issue,
+      db,
+      boundary: resolution.boundary,
+      issue,
     }))
   ) {
     throw unprocessable("Low-trust execution issue is outside the active trust boundary.", {
       code: "low_trust_boundary_mismatch",
-    });
-  }
-  if (input.selectedEnvironmentDriver !== "sandbox") {
-    throw unprocessable("Low-trust execution requires a sandbox environment driver.", {
-      code: "low_trust_requires_sandbox_environment",
     });
   }
 }

@@ -107,6 +107,8 @@ import type { NativeExecutionInput, NativeSessionBackend } from "../../vendor/pa
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
+import { isRestrictedCustomerAgent } from "../restricted-agents.js";
+import { paperclipSupportMcpServers } from "../osarh-db/runtime-servers.js";
 
 type Selection = HeartbeatRuntimeSelectionInput;
 type Selected = Extract<HeartbeatRuntimeSelectionResult, { selected: true }>;
@@ -843,6 +845,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         runtimeMcpServers.unshift({ name: "Paperclip projects", url: `${paperclipApiBaseUrl()}/api/mcp/project-tools`,
           token: authToken, connectionId: "paperclip-project-tools" });
       }
+      // Restricted (customer) agents get only their customer tools; staff an
+      // admin listed on the database connection also get the database tools.
+      const supportMcpServers = authToken && configuredPaperclipApiBaseUrl() && issueRef
+        ? await paperclipSupportMcpServers(db, { agent, authToken, apiBaseUrl: paperclipApiBaseUrl() })
+        : { restricted: isRestrictedCustomerAgent(agent), servers: [] };
+      if (supportMcpServers.restricted) runtimeMcpServers.splice(0, runtimeMcpServers.length);
+      runtimeMcpServers.push(...supportMcpServers.servers);
       const runtimeMcp = createAdapterRuntimeMcpAccess(runtimeMcpServers);
       if (runtimeTools && runtimeToolDelivery === "invocation_context") {
         adapterContext.paperclipRuntimeTools = runtimeTools;

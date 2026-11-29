@@ -88,6 +88,8 @@ const apiPrefixes: Record<string, string> = {
   "primary-agent.ts": "/api",
   "public-mcp.ts": "/api",
   "project-tools.ts": "/api",
+  "support-tools.ts": "/api",
+  "database-connections.ts": "/api",
   "resource-memberships.ts": "/api",
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
@@ -203,6 +205,7 @@ function resolveMountedPath(file: string, prefix: string, routePath: string) {
     return routePath;
   }
   if (file === "voice-sessions.ts" && routePath.startsWith("/api/voice-webhooks/")) return routePath;
+  if (file === "database-connections.ts" && routePath.startsWith("/api/osarh-db-sidecar/")) return routePath;
   if (file === "tool-gateway.ts" && routePath.startsWith("/mcp/gateways/")) {
     return routePath;
   }

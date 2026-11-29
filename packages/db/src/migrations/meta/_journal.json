@@ -3235,6 +3235,13 @@
       "when": 1795260726144,
       "tag": "0463_whatsapp_chat_provider",
       "breakpoints": true
+    },
+    {
+      "idx": 464,
+      "version": "7",
+      "when": 1795347126144,
+      "tag": "0464_external_database_connections",
+      "breakpoints": true
     }
   ]
 }

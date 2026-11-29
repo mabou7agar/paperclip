@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
+import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
 import { useToast } from "@/context/ToastContext";
@@ -28,6 +29,14 @@ export function ChatClientGroupsSettings({ endpoint }: { endpoint: ChatEndpoint 
     onError: (error) => pushToast({ title: "Couldn’t update client groups", body: describeError(error).body, tone: "error" }),
   });
   const list = groups.data?.groups ?? [];
+  const agents = useQuery({ queryKey: queryKeys.agents.list(endpoint.companyId), queryFn: () => agentsApi.list(endpoint.companyId) });
+  const setAgent = useMutation({
+    mutationFn: (input: { customerAgentId?: string | null; customerRequestAssigneeAgentId?: string | null }) => chatEndpointsApi.update(endpoint.id, input),
+    onSuccess: (next) => queryClient.setQueryData(queryKeys.chatEndpoints.detail(endpoint.id), next),
+    onError: (error) => pushToast({ title: "Couldn’t update the customer agent", body: describeError(error).body, tone: "error" }),
+  });
+  const restricted = (agents.data ?? []).filter((agent) => Boolean((agent.adapterConfig as { restrictedTools?: unknown } | undefined)?.restrictedTools));
+  const team = (agents.data ?? []).filter((agent) => !(agent.adapterConfig as { restrictedTools?: unknown } | undefined)?.restrictedTools);
 
   return (
     <section className="space-y-4 border-t border-border pt-5" aria-labelledby="chat-client-groups">
@@ -45,6 +54,35 @@ export function ChatClientGroupsSettings({ endpoint }: { endpoint: ChatEndpoint 
           disabled={toggle.isPending}
           onCheckedChange={(value) => toggle.mutate(value)}
         />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="space-y-1 text-xs">
+          <span className="font-medium">Customer agent</span>
+          <select
+            aria-label="Customer agent"
+            className="block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
+            value={endpoint.setup?.customerAgentId ?? ""}
+            disabled={setAgent.isPending}
+            onChange={(event) => setAgent.mutate({ customerAgentId: event.target.value || null })}
+          >
+            <option value="">Same as the channel’s agent</option>
+            {restricted.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+          </select>
+          <span className="block text-muted-foreground">A restricted agent that answers customers in client groups and customer chats. Team members keep the channel’s agent in their own chats.</span>
+        </label>
+        <label className="space-y-1 text-xs">
+          <span className="font-medium">Customer requests go to</span>
+          <select
+            aria-label="Customer requests assignee"
+            className="block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
+            value={endpoint.setup?.customerRequestAssigneeAgentId ?? ""}
+            disabled={setAgent.isPending}
+            onChange={(event) => setAgent.mutate({ customerRequestAssigneeAgentId: event.target.value || null })}
+          >
+            <option value="">The channel’s agent</option>
+            {team.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+          </select>
+        </label>
       </div>
       {groups.isLoading ? (
         <p className="text-xs text-muted-foreground">Loading groups…</p>

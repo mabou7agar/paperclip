@@ -100,6 +100,7 @@ import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
+import { buildRestrictedClaudeArgs, parseRestrictedTools, prepareRestrictedScratchDir, restrictedMcpServers } from "./restricted-tools.js";
 import { resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   createClaudeAcpExecutor,
@@ -410,6 +411,17 @@ export async function runClaudeLogin(input: {
   });
 }
 
+function restrictedRunRefused(message: string): AdapterExecutionResult {
+  return {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorCode: "restricted_tools_unavailable",
+    errorMessage: message,
+    resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+  };
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
@@ -425,7 +437,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       },
     };
   }
+  // Restricted agents: no built-in tools, an empty scratch directory and only
+  // the allowed Paperclip tools. Fail closed on anything this path cannot enforce.
+  let restrictedAllow: string[] | null;
+  try {
+    restrictedAllow = parseRestrictedTools(ctx.config.restrictedTools);
+  } catch (error) {
+    return restrictedRunRefused(error instanceof Error ? error.message : "restrictedTools is invalid");
+  }
   if (engineSelection.engine === "acp") {
+    if (restrictedAllow) return restrictedRunRefused("Restricted tools need the Claude CLI engine, not ACP");
     return executeClaudeAcp(ctx);
   }
 
@@ -491,7 +512,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     graceSec,
     extraArgs,
   } = runtimeConfig;
-  Object.assign(env, claudeSandboxPermissionEnv({ dangerouslySkipPermissions, targetIsSandbox: executionTargetIsSandbox }));
+  if (restrictedAllow) {
+    if (executionTargetIsRemote) return restrictedRunRefused("Restricted tools run only on the local execution target");
+    // No repository, no project files: an empty directory of this run's own.
+    const scratchKey = typeof context.issueId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(context.issueId) ? context.issueId : runId;
+    cwd = await prepareRestrictedScratchDir(resolveManagedClaudeRuntimeStateDir(process.env, agent.companyId, agent.id), scratchKey);
+    extraArgs = [];
+  }
+  Object.assign(env, claudeSandboxPermissionEnv({ dangerouslySkipPermissions: dangerouslySkipPermissions && !restrictedAllow, targetIsSandbox: executionTargetIsSandbox }));
   if (ctx.observability) applyObservabilityEnvironment(env, ctx.observability);
   let loggedEnv = buildInvocationEnvForLogs(env, {
     runtimeEnv: initialLoggedEnv,
@@ -512,7 +540,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const model = resolveClaudeModel(config.model, modelEnv);
   const billingType = resolveClaudeBillingType(effectiveEnv, config.managedAiRouting);
   const claudeSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
-  const desiredSkillNames = new Set(resolveClaudeDesiredSkillNames(config, claudeSkillEntries));
+  const desiredSkillNames = new Set(restrictedAllow ? [] : resolveClaudeDesiredSkillNames(config, claudeSkillEntries));
   // Keep per-run working-copy paths out of the content-addressed system prompt.
   // Resumed sessions retain that prompt, so refresh the location on every turn.
   let combinedInstructionsContents: string | null = null;
@@ -542,7 +570,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // skills "are not installed". Deterministic text appended to the
   // instructions, so it participates in the prompt-bundle cache key and only
   // busts the cache when the library really changes.
-  const skillLibraryManifest = buildSkillLibraryManifestMarkdown({
+  const skillLibraryManifest = restrictedAllow ? "" : buildSkillLibraryManifestMarkdown({
     entries: claudeSkillEntries,
     desiredSkillKeys: desiredSkillNames,
   });
@@ -569,7 +597,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     instructionsContents: combinedInstructionsContents,
     onLog,
   });
-  const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const allRuntimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = restrictedAllow ? restrictedMcpServers(allRuntimeMcpServers) : allRuntimeMcpServers;
   const runtimeMcpIdentity = JSON.stringify(
     runtimeMcpServers.map(({ name, url, connectionId }) => ({ name, url, connectionId })),
   );
@@ -853,6 +882,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     resumeSessionId: string | null,
     attemptInstructionsFilePath: string | undefined,
   ) => {
+    if (restrictedAllow) {
+      return buildRestrictedClaudeArgs({
+        allow: restrictedAllow,
+        resumeSessionId,
+        model: passesConfiguredModel ? model : null,
+        effort: effectiveEffort || null,
+        maxTurns,
+        instructionsFilePath: attemptInstructionsFilePath,
+        mcpConfigPath: runtimeMcpServers.length > 0 ? effectiveMcpConfigPath : null,
+      });
+    }
     const args = ["--print", "--output-format", "stream-json", "--verbose"];
     if (config.managedAiConnection) args.push("--setting-sources", "user");
     if (resumeSessionId) args.push("--resume", resumeSessionId);

@@ -1,3 +1,4 @@
+import { withCustomerAgentGuidance } from "../chat-channels/customer-agent-guidance.js";
 import { createHash } from "node:crypto";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
@@ -228,10 +229,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const liveVoiceGuidance = issueContext?.chatAssignedAgentId === agent.id && issueContext.chatProvider === "speko"
     ? await liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
     : null;
+  const isChatCustomerAgent = Boolean(issueContext?.chatCustomerAgentId) && issueContext?.chatCustomerAgentId === agent.id;
   context.paperclipTaskCommunicationGuidance =
     issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatCommunicationGuidance
-      : null;
+      : isChatCustomerAgent
+        ? withCustomerAgentGuidance(issueContext?.chatCommunicationGuidance ?? null)
+        : null;
   // Use the standing chat owner's saved presentation choice, never worker text.
   // Recovery retains the admitted choice instead of silently changing its prompt.
   const coordinatorWorkspace = agent.adapterType === "paperclip_runner" && isConversation(issueContext)
