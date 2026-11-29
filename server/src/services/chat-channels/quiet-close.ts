@@ -106,7 +106,7 @@ export async function findQuietChatCandidates(db: Executor, input: { now: Date; 
       and c.session_generation > 0
       and m.minutes > 0
       and c.last_activity_at is not null
-      and c.last_activity_at < ${input.now}::timestamptz - make_interval(mins => m.minutes)
+      and c.last_activity_at < ${input.now.toISOString()}::timestamptz - make_interval(mins => m.minutes)
       and e.provider not in ('imessage-photon', 'speko', 'agentmail', 'github')
       -- Linear surfaces only (see quietCloseSurfaceSupported), so native
       -- threads never take a batch slot.
@@ -120,9 +120,9 @@ export async function findQuietChatCandidates(db: Executor, input: { now: Date; 
       and i.origin_kind = 'chat_channel'
       and i.status in ('todo', 'in_progress', 'in_review')
       and i.assignee_user_id is null
-      and i.updated_at < ${input.now}::timestamptz - make_interval(mins => m.minutes)
+      and i.updated_at < ${input.now.toISOString()}::timestamptz - make_interval(mins => m.minutes)
       and last_link.direction = 'outbound'
-      and last_link.created_at < ${input.now}::timestamptz - make_interval(mins => m.minutes)
+      and last_link.created_at < ${input.now.toISOString()}::timestamptz - make_interval(mins => m.minutes)
       ${input.issueId ? sql`and i.id = ${input.issueId}` : sql``}
       and not exists (
         select 1 from heartbeat_runs r
