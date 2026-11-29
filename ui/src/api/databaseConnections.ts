@@ -1,63 +1,121 @@
 import { api } from "./client";
 
-/** A company's read-only database connection. Secret values are never returned. */
+type LastTest = { at: string | null; status: string | null; message: string | null };
+
+/** A server the company reaches its databases through. Secret values are never returned. */
+export interface DatabaseServer {
+  id: string;
+  companyId: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  viaServerId: string | null;
+  notes: string | null;
+  enabled: boolean;
+  privateKey: { saved: boolean; publicKey: string | null; fingerprint: string | null };
+  hostKey: { pinnedFingerprint: string | null; pinnedAt: string | null; observedFingerprint: string | null; needsConfirmation: boolean };
+  status: "draft" | "ready" | "error";
+  revision: number;
+  lastTest: LastTest;
+  usedBy: { databases: number; servers: number };
+  updatedAt: string;
+}
+
+export interface SaveDatabaseServerInput {
+  name?: string;
+  host?: string;
+  port?: number;
+  username?: string;
+  viaServerId?: string | null;
+  notes?: string | null;
+  enabled?: boolean;
+  privateKey?: string;
+  generateKey?: boolean;
+  removePrivateKey?: boolean;
+}
+
+export interface DatabaseServerTestResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  hostKeyFingerprint: string | null;
+  needsPin: boolean;
+  failedServerId: string | null;
+}
+
+/** One of the company's read-only databases. The password is never returned. */
 export interface DatabaseConnection {
   id: string;
   companyId: string;
   provider: "osarh_mysql";
+  engine: "mysql";
   name: string;
-  ssh: { host: string; port: number; username: string };
-  mysql: { host: string; port: number; user: string };
+  serverId: string | null;
+  host: string;
+  port: number;
+  user: string;
   centralDatabase: string;
   tenantDatabasePattern: string;
   statementTimeoutMs: number;
   maxRows: number;
   staffAgentIds: string[];
-  sshPrivateKey: { saved: boolean; publicKey: string | null; fingerprint: string | null };
-  mysqlPassword: { saved: boolean };
-  hostKey: { pinnedFingerprint: string | null; pinnedAt: string | null; observedFingerprint: string | null; needsConfirmation: boolean };
+  password: { saved: boolean };
+  enabled: boolean;
+  academyDataSource: boolean;
   status: "draft" | "ready" | "error";
   revision: number;
-  lastTest: { at: string | null; status: string | null; message: string | null };
+  lastTest: LastTest;
   updatedAt: string;
 }
 
 export interface SaveDatabaseConnectionInput {
   name?: string;
-  ssh?: { host?: string; port?: number; username?: string };
-  mysql?: { host?: string; port?: number; user?: string };
+  engine?: "mysql";
+  serverId?: string | null;
+  host?: string;
+  port?: number;
+  user?: string;
   centralDatabase?: string;
   tenantDatabasePattern?: string;
   statementTimeoutMs?: number;
   maxRows?: number;
   staffAgentIds?: string[];
-  sshPrivateKey?: string;
-  generateSshKey?: boolean;
-  removeSshPrivateKey?: boolean;
-  mysqlPassword?: string;
-  removeMysqlPassword?: boolean;
+  enabled?: boolean;
+  password?: string;
+  removePassword?: boolean;
 }
 
 export interface DatabaseConnectionTestResult {
   ok: boolean;
   code: string;
   message: string;
-  hostKeyFingerprint: string | null;
-  needsPin: boolean;
   serverVersion: string | null;
+  databaseCount: number | null;
+  failedServerId: string | null;
 }
+
+const servers = (companyId: string) => `/companies/${companyId}/database-servers`;
+const databases = (companyId: string) => `/companies/${companyId}/database-connections`;
+
+export const databaseServersApi = {
+  list: (companyId: string) => api.get<{ servers: DatabaseServer[]; sidecarConfigured: boolean }>(servers(companyId)),
+  create: (companyId: string, input: SaveDatabaseServerInput) => api.post<DatabaseServer>(servers(companyId), input),
+  update: (companyId: string, id: string, input: SaveDatabaseServerInput) => api.patch<DatabaseServer>(`${servers(companyId)}/${id}`, input),
+  remove: (companyId: string, id: string) => api.delete<{ removed: boolean }>(`${servers(companyId)}/${id}`),
+  test: (companyId: string, id: string) => api.post<DatabaseServerTestResult>(`${servers(companyId)}/${id}/test`, {}),
+  generateKey: (companyId: string, id: string) => api.post<DatabaseServer>(`${servers(companyId)}/${id}/generate-key`, {}),
+  pinHostKey: (companyId: string, id: string, fingerprint: string) => api.post<DatabaseServer>(`${servers(companyId)}/${id}/pin-host-key`, { fingerprint }),
+  unpinHostKey: (companyId: string, id: string) => api.delete<DatabaseServer>(`${servers(companyId)}/${id}/pin-host-key`),
+};
 
 export const databaseConnectionsApi = {
   list: (companyId: string) =>
-    api.get<{ connections: DatabaseConnection[]; sidecarConfigured: boolean }>(`/companies/${companyId}/database-connections`),
-  save: (companyId: string, input: SaveDatabaseConnectionInput) =>
-    api.put<DatabaseConnection>(`/companies/${companyId}/database-connections/osarh`, input),
-  test: (companyId: string) =>
-    api.post<DatabaseConnectionTestResult>(`/companies/${companyId}/database-connections/osarh/test`, {}),
-  pinHostKey: (companyId: string, fingerprint: string) =>
-    api.post<DatabaseConnection>(`/companies/${companyId}/database-connections/osarh/pin-host-key`, { fingerprint }),
-  unpinHostKey: (companyId: string) =>
-    api.delete<DatabaseConnection>(`/companies/${companyId}/database-connections/osarh/pin-host-key`),
-  remove: (companyId: string) =>
-    api.delete<{ removed: boolean }>(`/companies/${companyId}/database-connections/osarh`),
+    api.get<{ databases: DatabaseConnection[]; academyDataSourceId: string | null; sidecarConfigured: boolean }>(databases(companyId)),
+  create: (companyId: string, input: SaveDatabaseConnectionInput) => api.post<DatabaseConnection>(databases(companyId), input),
+  update: (companyId: string, id: string, input: SaveDatabaseConnectionInput) => api.patch<DatabaseConnection>(`${databases(companyId)}/${id}`, input),
+  remove: (companyId: string, id: string) => api.delete<{ removed: boolean }>(`${databases(companyId)}/${id}`),
+  test: (companyId: string, id: string) => api.post<DatabaseConnectionTestResult>(`${databases(companyId)}/${id}/test`, {}),
+  setAcademyDataSource: (companyId: string, databaseId: string | null) =>
+    api.put<{ academyDataSourceId: string | null }>(`/companies/${companyId}/academy-data-source`, { databaseId }),
 };

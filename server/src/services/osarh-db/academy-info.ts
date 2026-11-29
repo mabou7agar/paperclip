@@ -137,11 +137,19 @@ export function featuresAnswer(packageAnswer: OsarhQueryAnswer | null, smsAnswer
   };
 }
 
+/** The answer when no academy data source is set: every value "unknown", never a guess. */
+export function unknownAcademyAnswer(question: AcademyInfoQuestion, academyId: string): Record<string, unknown> {
+  const empty: OsarhQueryAnswer = { columns: [], rows: [], rowCount: 0, truncated: false, maskedColumns: [], durationMs: 0 };
+  if (question === "status") return { question, academyId, ...statusAnswer(empty) };
+  if (question === "subscription") return { question, academyId, ...subscriptionAnswer(empty) };
+  return { question, academyId, ...featuresAnswer(null, null) };
+}
+
 export async function answerAcademyQuestion(
   queries: OsarhQueryService,
-  input: { companyId: string; actor: OsarhQueryActor; academyId: string; question: AcademyInfoQuestion; tool: string },
+  input: { companyId: string; databaseId: string; actor: OsarhQueryActor; academyId: string; question: AcademyInfoQuestion; tool: string },
 ): Promise<Record<string, unknown>> {
-  const common = { companyId: input.companyId, actor: input.actor, academyId: input.academyId, tool: input.tool, question: input.question, maxQueriesPerRun: 20 };
+  const common = { companyId: input.companyId, databaseId: input.databaseId, actor: input.actor, academyId: input.academyId, tool: input.tool, question: input.question, maxQueriesPerRun: 20 };
   const academyParam = [Number(input.academyId)];
   if (input.question === "status") {
     const answer = await queries.run({ ...common, scope: "central", sql: ACADEMY_INFO_SQL.status, params: academyParam, unmaskedColumns: ["domain"] });

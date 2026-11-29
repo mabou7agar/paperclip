@@ -52,6 +52,11 @@ export function tenantDatabaseName(uuid: unknown, pattern: string): string | nul
   return name && new RegExp(pattern).test(name) ? name : null;
 }
 
+/** The sidecar holds nothing, or not this database: a restart or a push it has not seen yet. */
+function isMissingInSidecar(error: unknown): boolean {
+  return error instanceof OsarhDbSidecarError && (error.code === "unconfigured" || error.code === "database_unknown");
+}
+
 export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectionService; now?: () => number }) {
   const { connections } = deps;
   const now = deps.now ?? Date.now;
@@ -67,7 +72,7 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
 
   async function audit(input: {
     companyId: string;
-    connectionId: string;
+    databaseId: string;
     actor: OsarhQueryActor;
     tool: string;
     question?: string;
@@ -89,7 +94,7 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
       issueId: input.actor.issueId ?? null,
       action: OSARH_DB_QUERY_ACTION,
       entityType: "database_connection",
-      entityId: input.connectionId,
+      entityId: input.databaseId,
       // Never result data, parameters or the SQL text: only what identifies the query.
       details: {
         tool: input.tool,
@@ -106,11 +111,12 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
     });
   }
 
-  async function execute(companyId: string, input: { database: string; sql: string; params: Array<string | number | boolean | null>; isOther: (name: string) => boolean }) {
-    const connection = await connections.readyConnection(companyId);
+  async function execute(companyId: string, databaseId: string, input: { database: string; sql: string; params: Array<string | number | boolean | null>; isOther: (name: string) => boolean }) {
+    const connection = await connections.readyDatabase(companyId, databaseId);
     const config = connections.config(connection);
     const checked = assertReadOnlyScopedSql(input.sql, { database: input.database, isOtherDatabase: input.isOther });
     const request = {
+      databaseId: connection.id,
       database: input.database,
       sql: boundedSql(checked, config.maxRows),
       params: input.params,
@@ -120,8 +126,8 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
     try {
       return { connection, result: await connections.sidecar.query(request) };
     } catch (error) {
-      // The sidecar keeps the connection in memory only; after its restart push it again once.
-      if (error instanceof OsarhDbSidecarError && error.code === "unconfigured" && (await connections.repush(companyId)))
+      // The sidecar keeps servers and databases in memory only; after its restart push them again once.
+      if (isMissingInSidecar(error) && (await connections.repush()))
         return { connection, result: await connections.sidecar.query(request) };
       throw error;
     }
@@ -139,6 +145,7 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
    */
   async function run(input: {
     companyId: string;
+    databaseId: string;
     actor: OsarhQueryActor;
     academyId: string;
     scope: "tenant" | "central";
@@ -150,15 +157,15 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
     unmaskedColumns?: readonly string[];
   }): Promise<OsarhQueryAnswer> {
     const academyId = normalizeAcademyId(input.academyId);
-    const connection = await connections.readyConnection(input.companyId);
+    const connection = await connections.readyDatabase(input.companyId, input.databaseId);
     const config = connections.config(connection);
     const used = await queriesInRun(input.companyId, input.actor.runId);
     if (used >= (input.maxQueriesPerRun ?? DEFAULT_QUERIES_PER_RUN))
       throw new OsarhQueryError("query_budget_exhausted", "This run has used its database query budget.");
-    const database = input.scope === "central" ? config.centralDatabase : await resolveTenantDatabase(input.companyId, input.actor, academyId);
-    const base = { companyId: input.companyId, connectionId: connection.id, actor: input.actor, tool: input.tool, question: input.question, academyId, database, sql: input.sql };
+    const database = input.scope === "central" ? config.centralDatabase : await resolveTenantDatabase(input.companyId, connection.id, input.actor, academyId);
+    const base = { companyId: input.companyId, databaseId: connection.id, actor: input.actor, tool: input.tool, question: input.question, academyId, database, sql: input.sql };
     try {
-      const { result } = await execute(input.companyId, { database, sql: input.sql, params: input.params ?? [], isOther: otherDatabaseCheck(config) });
+      const { result } = await execute(input.companyId, connection.id, { database, sql: input.sql, params: input.params ?? [], isOther: otherDatabaseCheck(config) });
       const masked = maskResult(result, input.unmaskedColumns);
       await audit({ ...base, ok: true, rowCount: result.rowCount, truncated: result.truncated, durationMs: result.durationMs });
       return { columns: masked.columns, rows: masked.rows, rowCount: result.rowCount, truncated: result.truncated, maskedColumns: masked.maskedColumns, durationMs: result.durationMs };
@@ -172,18 +179,18 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
   }
 
   /** academy id -> websites.uuid -> tenant database name (must match the configured pattern). */
-  async function resolveTenantDatabase(companyId: string, actor: OsarhQueryActor, academyIdInput: string): Promise<string> {
+  async function resolveTenantDatabase(companyId: string, databaseId: string, actor: OsarhQueryActor, academyIdInput: string): Promise<string> {
     const academyId = normalizeAcademyId(academyIdInput);
-    const key = `${companyId}:${academyId}`;
+    const key = `${companyId}:${databaseId}:${academyId}`;
     const cached = tenantCache.get(key);
     if (cached && now() - cached.at < 10 * 60_000) return cached.database;
-    const connection = await connections.readyConnection(companyId);
+    const connection = await connections.readyDatabase(companyId, databaseId);
     const config = connections.config(connection);
     const sql = "SELECT uuid FROM websites WHERE id = ? AND deleted_at IS NULL";
-    const base = { companyId, connectionId: connection.id, actor, tool: "tenant_resolution", academyId, database: config.centralDatabase, sql };
+    const base = { companyId, databaseId: connection.id, actor, tool: "tenant_resolution", academyId, database: config.centralDatabase, sql };
     let uuid: unknown = null;
     try {
-      const { result } = await execute(companyId, { database: config.centralDatabase, sql, params: [Number(academyId)], isOther: otherDatabaseCheck(config) });
+      const { result } = await execute(companyId, connection.id, { database: config.centralDatabase, sql, params: [Number(academyId)], isOther: otherDatabaseCheck(config) });
       uuid = result.rows[0]?.[0] ?? null;
       await audit({ ...base, ok: true, rowCount: result.rowCount, durationMs: result.durationMs });
     } catch (error) {
@@ -196,16 +203,16 @@ export function osarhQueryService(db: Db, deps: { connections: DatabaseConnectio
     return database;
   }
 
-  async function schema(input: { companyId: string; actor: OsarhQueryActor; academyId?: string | null; scope: "tenant" | "central" }) {
-    const connection = await connections.readyConnection(input.companyId);
+  async function schema(input: { companyId: string; databaseId: string; actor: OsarhQueryActor; academyId?: string | null; scope: "tenant" | "central" }) {
+    const connection = await connections.readyDatabase(input.companyId, input.databaseId);
     const config = connections.config(connection);
     if (input.scope === "tenant" && !input.academyId) throw unprocessable("A tenant schema needs an academy id");
-    const database = input.scope === "central" ? config.centralDatabase : await resolveTenantDatabase(input.companyId, input.actor, input.academyId!);
+    const database = input.scope === "central" ? config.centralDatabase : await resolveTenantDatabase(input.companyId, connection.id, input.actor, input.academyId!);
     try {
-      return await connections.sidecar.schema(database);
+      return await connections.sidecar.schema(connection.id, database);
     } catch (error) {
-      if (error instanceof OsarhDbSidecarError && error.code === "unconfigured" && (await connections.repush(input.companyId)))
-        return connections.sidecar.schema(database);
+      if (isMissingInSidecar(error) && (await connections.repush()))
+        return connections.sidecar.schema(connection.id, database);
       if (error instanceof OsarhDbSidecarError) throw new OsarhQueryError(error.code, maskValue(error.message));
       throw error;
     }

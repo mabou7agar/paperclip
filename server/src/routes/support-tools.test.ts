@@ -13,8 +13,12 @@ vi.mock("../services/osarh-db/support-tools.js", async (importOriginal) => ({
 }));
 
 const { supportToolRoutes } = await import("./support-tools.js");
+const { pickStaffDatabase } = await import("../services/osarh-db/connections.js");
 
 const COMPANY = "11111111-1111-4111-8111-111111111111";
+const SOURCE = "22222222-2222-4222-8222-222222222222";
+const OSARH = { id: "33333333-3333-4333-8333-333333333333", name: "OSARH" };
+const REPORTING = { id: "44444444-4444-4444-8444-444444444444", name: "Reporting" };
 const agentActor = { type: "agent", agentId: "a-1", companyId: COMPANY, runId: "r-1", source: "agent_jwt" } as unknown as Request["actor"];
 
 function context(overrides: Partial<SupportToolContext> = {}): SupportToolContext {
@@ -33,13 +37,19 @@ function context(overrides: Partial<SupportToolContext> = {}): SupportToolContex
 function fixture() {
   const queries = { run: vi.fn(), schema: vi.fn(), resolveTenantDatabase: vi.fn(), queriesInRun: vi.fn() };
   const customerRequests = { file: vi.fn().mockResolvedValue({ reference: "OSA-700", issueId: "i-700", replayed: false }) };
-  const connections = { get: vi.fn().mockResolvedValue({ staffAgentIds: [] }) };
+  const allowed: Array<{ id: string; name: string }> = [];
+  const connections = {
+    academyDataSourceId: vi.fn().mockResolvedValue(SOURCE),
+    staffDatabases: vi.fn(async () => allowed),
+    // The real allow-list rule, over the databases this agent is allowed on.
+    resolveStaffDatabase: vi.fn(async (_company: string, _agent: string, name: unknown) => pickStaffDatabase(allowed, name)),
+  };
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => { req.actor = agentActor; next(); });
   app.use("/api", supportToolRoutes({} as Db, { connections: connections as never, queries: queries as never, customerRequests: customerRequests as never }));
   app.use(errorHandler);
-  return { app, queries, customerRequests, connections };
+  return { app, queries, customerRequests, connections, allowed };
 }
 
 const call = (name: string, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
@@ -64,8 +74,22 @@ describe("customer tools", () => {
     f.queries.run.mockResolvedValue({ columns: ["academy_status", "academy_deleted", "domain", "is_default", "domain_status"], rows: [[1, 0, "test.example.com", 1, 1]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 2 });
     const res = await request(f.app).post("/api/mcp/customer-tools").send(call("academy_info", { question: "status", academyId: "999" }));
     expect(res.body.result.structuredContent).toMatchObject({ question: "status", academyId: "48", academy: "active" });
-    expect(f.queries.run).toHaveBeenCalledWith(expect.objectContaining({ academyId: "48", scope: "central", tool: "academy_info", question: "status" }));
+    expect(f.queries.run).toHaveBeenCalledWith(expect.objectContaining({ academyId: "48", databaseId: SOURCE, scope: "central", tool: "academy_info", question: "status" }));
     expect(f.queries.run.mock.calls.every(([input]) => input.academyId === "48")).toBe(true);
+  });
+
+  it("reads only the academy data source, and answers unknown when none is set", async () => {
+    const f = fixture();
+    f.queries.run.mockResolvedValue({ columns: [], rows: [], rowCount: 0, truncated: false, maskedColumns: [], durationMs: 1 });
+    await request(f.app).post("/api/mcp/customer-tools").send(call("academy_info", { question: "features", database: "Reporting" }));
+    expect(f.queries.run.mock.calls.length).toBeGreaterThan(0);
+    expect(f.queries.run.mock.calls.every(([input]) => input.databaseId === SOURCE)).toBe(true);
+    expect(f.connections.resolveStaffDatabase).not.toHaveBeenCalled();
+    f.queries.run.mockClear();
+    f.connections.academyDataSourceId.mockResolvedValue(null);
+    const unset = await request(f.app).post("/api/mcp/customer-tools").send(call("academy_info", { question: "subscription" }));
+    expect(unset.body.result.structuredContent).toMatchObject({ question: "subscription", academyId: "48", plan: "unknown", status: "unknown" });
+    expect(f.queries.run).not.toHaveBeenCalled();
   });
 
   it("refuses academy_info when no academy is linked to the conversation", async () => {
@@ -87,9 +111,12 @@ describe("customer tools", () => {
 });
 
 describe("staff database tools", () => {
-  it("are hidden from a restricted agent even when listed", async () => {
+  const staff = () => context({ restricted: false, allowedTools: [], issue: { ...context().issue, sourceTrust: null } });
+  const rows = { columns: ["id"], rows: [[1]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 3 };
+
+  it("are hidden from a restricted agent even when allowed", async () => {
     const f = fixture();
-    f.connections.get.mockResolvedValue({ staffAgentIds: ["a-1"] });
+    f.allowed.push(OSARH);
     const res = await request(f.app).post("/api/mcp/database-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expect(res.body.result.tools).toEqual([]);
     const refused = await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_query", { academyId: "48", sql: "SELECT 1" }));
@@ -97,13 +124,45 @@ describe("staff database tools", () => {
     expect(f.queries.run).not.toHaveBeenCalled();
   });
 
-  it("run guarded tenant queries for a listed staff agent in a staff task", async () => {
+  it("are hidden from a staff agent allowed on no database", async () => {
     const f = fixture();
-    contextRef.value = context({ restricted: false, allowedTools: [], issue: { ...context().issue, sourceTrust: null } });
-    f.connections.get.mockResolvedValue({ staffAgentIds: ["a-1"] });
-    f.queries.run.mockResolvedValue({ columns: ["id"], rows: [[1]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 3 });
+    contextRef.value = staff();
+    const res = await request(f.app).post("/api/mcp/database-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(res.body.result.tools).toEqual([]);
+    const refused = await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_query", { academyId: "48", sql: "SELECT 1" }));
+    expect(refused.body.result.isError).toBe(true);
+    expect(f.queries.run).not.toHaveBeenCalled();
+  });
+
+  it("use the only allowed database without a database argument", async () => {
+    const f = fixture();
+    contextRef.value = staff();
+    f.allowed.push(OSARH);
+    const list = await request(f.app).post("/api/mcp/database-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(list.body.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["osarh_db_query", "osarh_db_schema", "academy_info"]);
+    expect(list.body.result.tools[0].inputSchema.properties.database).toBeUndefined();
+    f.queries.run.mockResolvedValue(rows);
     const res = await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_query", { academyId: "48", sql: "SELECT id FROM users LIMIT 1" }));
     expect(res.body.result.structuredContent).toMatchObject({ columns: ["id"], rowCount: 1 });
-    expect(f.queries.run).toHaveBeenCalledWith(expect.objectContaining({ academyId: "48", scope: "tenant", tool: "osarh_db_query" }));
+    expect(f.queries.run).toHaveBeenCalledWith(expect.objectContaining({ academyId: "48", databaseId: OSARH.id, scope: "tenant", tool: "osarh_db_query" }));
+  });
+
+  it("take a database argument when allowed on more than one, and refuse others", async () => {
+    const f = fixture();
+    contextRef.value = staff();
+    f.allowed.push(OSARH, REPORTING);
+    const list = await request(f.app).post("/api/mcp/database-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(list.body.result.tools[0].inputSchema.properties.database).toEqual({ type: "string", enum: ["OSARH", "Reporting"] });
+    f.queries.run.mockResolvedValue(rows);
+    f.queries.schema.mockResolvedValue({ database: "osarh_platform", tables: [], truncated: false });
+    await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_query", { academyId: "48", sql: "SELECT 1", database: "reporting" }));
+    expect(f.queries.run).toHaveBeenLastCalledWith(expect.objectContaining({ databaseId: REPORTING.id }));
+    await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_schema", { scope: "central", database: "OSARH" }));
+    expect(f.queries.schema).toHaveBeenLastCalledWith(expect.objectContaining({ databaseId: OSARH.id, scope: "central" }));
+    const unnamed = await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_query", { academyId: "48", sql: "SELECT 1" }));
+    expect(unnamed.body.result).toMatchObject({ isError: true, content: [{ text: "Name the database to use: OSARH, Reporting." }] });
+    const other = await request(f.app).post("/api/mcp/database-tools").send(call("osarh_db_query", { academyId: "48", sql: "SELECT 1", database: "Billing" }));
+    expect(other.body.result).toMatchObject({ isError: true, content: [{ text: "You are not allowed to query that database." }] });
+    expect(f.queries.run).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,8 +1,15 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
 import type { Db } from "@paperclipai/db";
 import { validate } from "../middleware/validate.js";
-import { pinHostKeySchema, saveDatabaseConnectionSchema } from "../services/osarh-db/schemas.js";
-export { pinHostKeySchema, saveDatabaseConnectionSchema };
+import {
+  academyDataSourceSchema,
+  createDatabaseConnectionSchema,
+  createServerSchema,
+  pinHostKeySchema,
+  updateDatabaseConnectionSchema,
+  updateServerSchema,
+} from "../services/osarh-db/schemas.js";
+export { academyDataSourceSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema };
 import { assertBoard } from "./authz.js";
 import { connectionManagementGuard, connectionRequestUserId } from "./connection-management-authz.js";
 import type { DatabaseConnectionService } from "../services/osarh-db/connections.js";
@@ -10,49 +17,77 @@ import { verifyOsarhDbSignature, OSARH_DB_SIGNATURE_HEADER, OSARH_DB_TIMESTAMP_H
 import { optionalOsarhDbSidecarConfig } from "../services/osarh-db/sidecar-config.js";
 import { logger } from "../middleware/logger.js";
 
+type RouteConnections = Pick<DatabaseConnectionService,
+  "list" | "create" | "update" | "remove" | "test" | "setAcademyDataSource"> & {
+  servers: Pick<DatabaseConnectionService["servers"], "list" | "create" | "update" | "remove" | "test" | "pinHostKey" | "unpinHostKey" | "generateKey">;
+};
+
 /**
- * Company settings > Database connections. People only (board sessions), and
- * only those who may manage the company's connections. Responses never carry
- * a secret value: saved secrets show as "saved", a generated key shows only
- * its public half.
+ * Company settings > Connections > Servers and Databases. People only (board
+ * sessions), and only those who may manage the company's connections.
+ * Responses never carry a secret value: a saved secret shows as "saved", a
+ * generated key shows only its public half.
  */
-export function databaseConnectionRoutes(db: Db, options: { connections: DatabaseConnectionService }) {
+export function databaseConnectionRoutes(db: Db, options: { connections: RouteConnections }) {
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "tool");
   const peopleOnly = (req: Request, _res: Response, next: NextFunction) => { assertBoard(req); next(); };
+  const noStore = (_req: Request, res: Response, next: NextFunction) => { res.set("Cache-Control", "no-store"); next(); };
   const { connections } = options;
+  const { servers } = connections;
   const companyId = (req: Request) => String(req.params.companyId);
+  const serverId = (req: Request) => String(req.params.serverId);
+  const databaseId = (req: Request) => String(req.params.databaseId);
   const userId = (req: Request) => connectionRequestUserId(req) ?? null;
+  const read = (operation: string) => [noStore, peopleOnly, managementGuard("connections:read", operation)];
+  const configure = (operation: string) => [noStore, peopleOnly, managementGuard("connections:configure", operation)];
 
-  router.get("/companies/:companyId/database-connections", peopleOnly, managementGuard("connections:read", "GET /companies/:companyId/database-connections"), async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    const connection = await connections.get(companyId(req));
-    res.json({ connections: connection ? [connection] : [], sidecarConfigured: optionalOsarhDbSidecarConfig() !== null });
+  // Servers
+  router.get("/companies/:companyId/database-servers", ...read("GET /companies/:companyId/database-servers"), async (req, res) => {
+    res.json({ servers: await servers.list(companyId(req)), sidecarConfigured: optionalOsarhDbSidecarConfig() !== null });
+  });
+  router.post("/companies/:companyId/database-servers", ...configure("POST /companies/:companyId/database-servers"), validate(createServerSchema), async (req, res) => {
+    res.status(201).json(await servers.create(companyId(req), req.body, userId(req)));
+  });
+  router.patch("/companies/:companyId/database-servers/:serverId", ...configure("PATCH /companies/:companyId/database-servers/:serverId"), validate(updateServerSchema), async (req, res) => {
+    res.json(await servers.update(companyId(req), serverId(req), req.body, userId(req)));
+  });
+  router.delete("/companies/:companyId/database-servers/:serverId", ...configure("DELETE /companies/:companyId/database-servers/:serverId"), async (req, res) => {
+    res.json(await servers.remove(companyId(req), serverId(req), userId(req)));
+  });
+  router.post("/companies/:companyId/database-servers/:serverId/test", ...configure("POST /companies/:companyId/database-servers/:serverId/test"), async (req, res) => {
+    res.json(await servers.test(companyId(req), serverId(req), userId(req)));
+  });
+  router.post("/companies/:companyId/database-servers/:serverId/generate-key", ...configure("POST /companies/:companyId/database-servers/:serverId/generate-key"), async (req, res) => {
+    res.json(await servers.generateKey(companyId(req), serverId(req), userId(req)));
+  });
+  router.post("/companies/:companyId/database-servers/:serverId/pin-host-key", ...configure("POST /companies/:companyId/database-servers/:serverId/pin-host-key"), validate(pinHostKeySchema), async (req, res) => {
+    res.json(await servers.pinHostKey(companyId(req), serverId(req), req.body.fingerprint, userId(req)));
+  });
+  router.delete("/companies/:companyId/database-servers/:serverId/pin-host-key", ...configure("DELETE /companies/:companyId/database-servers/:serverId/pin-host-key"), async (req, res) => {
+    res.json(await servers.unpinHostKey(companyId(req), serverId(req), userId(req)));
   });
 
-  router.put("/companies/:companyId/database-connections/osarh", peopleOnly, managementGuard("connections:configure", "PUT /companies/:companyId/database-connections/osarh"), validate(saveDatabaseConnectionSchema), async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    res.json(await connections.save(companyId(req), req.body, userId(req)));
+  // Databases
+  router.get("/companies/:companyId/database-connections", ...read("GET /companies/:companyId/database-connections"), async (req, res) => {
+    res.json({ ...(await connections.list(companyId(req))), sidecarConfigured: optionalOsarhDbSidecarConfig() !== null });
+  });
+  router.post("/companies/:companyId/database-connections", ...configure("POST /companies/:companyId/database-connections"), validate(createDatabaseConnectionSchema), async (req, res) => {
+    res.status(201).json(await connections.create(companyId(req), req.body, userId(req)));
+  });
+  router.patch("/companies/:companyId/database-connections/:databaseId", ...configure("PATCH /companies/:companyId/database-connections/:databaseId"), validate(updateDatabaseConnectionSchema), async (req, res) => {
+    res.json(await connections.update(companyId(req), databaseId(req), req.body, userId(req)));
+  });
+  router.delete("/companies/:companyId/database-connections/:databaseId", ...configure("DELETE /companies/:companyId/database-connections/:databaseId"), async (req, res) => {
+    res.json(await connections.remove(companyId(req), databaseId(req), userId(req)));
+  });
+  router.post("/companies/:companyId/database-connections/:databaseId/test", ...configure("POST /companies/:companyId/database-connections/:databaseId/test"), async (req, res) => {
+    res.json(await connections.test(companyId(req), databaseId(req), userId(req)));
   });
 
-  router.post("/companies/:companyId/database-connections/osarh/test", peopleOnly, managementGuard("connections:configure", "POST /companies/:companyId/database-connections/osarh/test"), async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    res.json(await connections.test(companyId(req), userId(req)));
-  });
-
-  router.post("/companies/:companyId/database-connections/osarh/pin-host-key", peopleOnly, managementGuard("connections:configure", "POST /companies/:companyId/database-connections/osarh/pin-host-key"), validate(pinHostKeySchema), async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    res.json(await connections.pinHostKey(companyId(req), req.body.fingerprint, userId(req)));
-  });
-
-  router.delete("/companies/:companyId/database-connections/osarh/pin-host-key", peopleOnly, managementGuard("connections:configure", "DELETE /companies/:companyId/database-connections/osarh/pin-host-key"), async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    res.json(await connections.unpinHostKey(companyId(req), userId(req)));
-  });
-
-  router.delete("/companies/:companyId/database-connections/osarh", peopleOnly, managementGuard("connections:configure", "DELETE /companies/:companyId/database-connections/osarh"), async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    res.json(await connections.remove(companyId(req), userId(req)));
+  // Academy data source: the one database the customer tools read.
+  router.put("/companies/:companyId/academy-data-source", ...configure("PUT /companies/:companyId/academy-data-source"), validate(academyDataSourceSchema), async (req, res) => {
+    res.json(await connections.setAcademyDataSource(companyId(req), req.body.databaseId, userId(req)));
   });
 
   return router;
@@ -61,8 +96,8 @@ export function databaseConnectionRoutes(db: Db, options: { connections: Databas
 export const OSARH_DB_CONFIG_REQUEST_PATH = "/api/osarh-db-sidecar/config-request";
 
 /**
- * The database sidecar asks for its connection after a restart. Signed with
- * the sidecar secret; the answer is a push to the sidecar, never a body.
+ * The database sidecar asks for its servers and databases after a restart.
+ * Signed with the sidecar secret; the answer is a push to the sidecar, never a body.
  */
 export function osarhDbSidecarCallbackRoutes(options: {
   connections: Pick<DatabaseConnectionService, "pushAll">;
@@ -97,7 +132,7 @@ export function osarhDbSidecarCallbackRoutes(options: {
     lastPushAt = now;
     res.status(202).json({ accepted: true });
     void options.connections.pushAll("sidecar_request").catch((error: unknown) => {
-      logger.warn({ err: error instanceof Error ? error.name : "error" }, "database connection push after the sidecar's request failed");
+      logger.warn({ err: error instanceof Error ? error.name : "error" }, "servers and databases push after the sidecar's request failed");
     });
   });
   return router;

@@ -846,7 +846,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           token: authToken, connectionId: "paperclip-project-tools" });
       }
       // Restricted (customer) agents get only their customer tools; staff an
-      // admin listed on the database connection also get the database tools.
+      // admin allowed on one of the company's databases also get the database tools.
       const supportMcpServers = authToken && configuredPaperclipApiBaseUrl() && issueRef
         ? await paperclipSupportMcpServers(db, { agent, authToken, apiBaseUrl: paperclipApiBaseUrl() })
         : { restricted: isRestrictedCustomerAgent(agent), servers: [] };

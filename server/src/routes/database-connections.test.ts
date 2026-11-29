@@ -14,24 +14,43 @@ vi.mock("./connection-management-authz.js", async (importOriginal) => ({
 const { databaseConnectionRoutes, osarhDbSidecarCallbackRoutes } = await import("./database-connections.js");
 
 const COMPANY = "11111111-1111-4111-8111-111111111111";
+const SERVER = "22222222-2222-4222-8222-222222222222";
+const DATABASE = "33333333-3333-4333-8333-333333333333";
 const PASSWORD = "mysql-password-never-returned";
 const PRIVATE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----";
-const view = {
-  id: "c-1", companyId: COMPANY, provider: "osarh_mysql", name: "OSARH", ssh: { host: "jump", port: 22, username: "t" }, mysql: { host: "db", port: 3306, user: "ro" },
+const FINGERPRINT = `SHA256:${"A".repeat(43)}`;
+const serverView = {
+  id: SERVER, companyId: COMPANY, name: "Bastion", host: "jump.example.com", port: 22, username: "tunnel", viaServerId: null, notes: null, enabled: true,
+  privateKey: { saved: true, publicKey: "ssh-ed25519 AAAA paperclip-database-tunnel", fingerprint: null },
+  hostKey: { pinnedFingerprint: null, pinnedAt: null, observedFingerprint: null, needsConfirmation: false },
+  status: "draft", revision: 1, lastTest: { at: null, status: null, message: null }, usedBy: { databases: 0, servers: 0 }, updatedAt: "2026-11-29T00:00:00Z",
+};
+const databaseView = {
+  id: DATABASE, companyId: COMPANY, provider: "osarh_mysql", engine: "mysql", name: "OSARH", serverId: SERVER, host: "10.0.0.5", port: 3306, user: "ro",
   centralDatabase: "osarh_platform", tenantDatabasePattern: "^x$", statementTimeoutMs: 5000, maxRows: 50, staffAgentIds: [],
-  sshPrivateKey: { saved: true, publicKey: "ssh-ed25519 AAAA paperclip-database-tunnel", fingerprint: null }, mysqlPassword: { saved: true },
-  hostKey: { pinnedFingerprint: null, pinnedAt: null, observedFingerprint: null, needsConfirmation: false }, status: "draft", revision: 2,
+  password: { saved: true }, enabled: true, academyDataSource: false, status: "draft", revision: 2,
   lastTest: { at: null, status: null, message: null }, updatedAt: "2026-11-29T00:00:00Z",
 };
 
 function fixture(actor: Request["actor"]) {
-  const connections = {
-    get: vi.fn().mockResolvedValue(view),
-    save: vi.fn().mockResolvedValue(view),
-    test: vi.fn().mockResolvedValue({ ok: true, code: "host_key_needs_confirmation", message: "Connected.", hostKeyFingerprint: `SHA256:${"A".repeat(43)}`, needsPin: true, serverVersion: "8.0" }),
-    pinHostKey: vi.fn().mockResolvedValue(view),
-    unpinHostKey: vi.fn().mockResolvedValue(view),
+  const servers = {
+    list: vi.fn().mockResolvedValue([serverView]),
+    create: vi.fn().mockResolvedValue(serverView),
+    update: vi.fn().mockResolvedValue(serverView),
     remove: vi.fn().mockResolvedValue({ removed: true }),
+    test: vi.fn().mockResolvedValue({ ok: true, code: "host_key_needs_confirmation", message: "Signed in.", hostKeyFingerprint: FINGERPRINT, needsPin: true, failedServerId: null }),
+    pinHostKey: vi.fn().mockResolvedValue(serverView),
+    unpinHostKey: vi.fn().mockResolvedValue(serverView),
+    generateKey: vi.fn().mockResolvedValue(serverView),
+  };
+  const connections = {
+    servers,
+    list: vi.fn().mockResolvedValue({ databases: [databaseView], academyDataSourceId: null }),
+    create: vi.fn().mockResolvedValue(databaseView),
+    update: vi.fn().mockResolvedValue(databaseView),
+    remove: vi.fn().mockResolvedValue({ removed: true }),
+    test: vi.fn().mockResolvedValue({ ok: true, code: "ok", message: "Connected.", serverVersion: "8.0", databaseCount: 3, failedServerId: null }),
+    setAcademyDataSource: vi.fn().mockImplementation(async (_c: string, databaseId: string | null) => ({ academyDataSourceId: databaseId })),
     pushAll: vi.fn().mockResolvedValue(1),
   };
   const app = express();
@@ -40,43 +59,101 @@ function fixture(actor: Request["actor"]) {
   app.use("/api", databaseConnectionRoutes({} as Db, { connections: connections as never }));
   app.use(osarhDbSidecarCallbackRoutes({ connections, configSource: () => ({ secret: "s".repeat(40) }) }));
   app.use(errorHandler);
-  return { app, connections };
+  return { app, connections, servers };
 }
 
 const manager: Request["actor"] = { type: "board", source: "session", userId: "manager", companyIds: [COMPANY] };
 const agent = { type: "agent", agentId: "agent-a", companyId: COMPANY, source: "agent_key" } as unknown as Request["actor"];
 
-describe("database connection routes", () => {
-  it("saves secrets without ever returning them", async () => {
+describe("server routes", () => {
+  it("save a server's key without ever returning it", async () => {
     const f = fixture(manager);
-    const res = await request(f.app).put(`/api/companies/${COMPANY}/database-connections/osarh`).send({
-      ssh: { host: "jump.example.com", username: "tunnel" }, mysql: { host: "10.0.0.5", user: "ro" }, mysqlPassword: PASSWORD, sshPrivateKey: PRIVATE_KEY,
-    });
-    expect(res.status).toBe(200);
+    const created = await request(f.app).post(`/api/companies/${COMPANY}/database-servers`).send({ name: "Bastion", host: "jump.example.com", username: "tunnel", privateKey: PRIVATE_KEY });
+    expect(created.status).toBe(201);
+    expect(created.headers["cache-control"]).toBe("no-store");
+    expect(JSON.stringify(created.body)).not.toContain("PRIVATE KEY");
+    expect(f.servers.create).toHaveBeenCalledWith(COMPANY, expect.objectContaining({ privateKey: PRIVATE_KEY }), "manager");
+    const list = await request(f.app).get(`/api/companies/${COMPANY}/database-servers`);
+    expect(list.body.servers).toHaveLength(1);
+    expect(JSON.stringify(list.body)).not.toContain("PRIVATE KEY");
+    const generated = await request(f.app).post(`/api/companies/${COMPANY}/database-servers/${SERVER}/generate-key`);
+    expect(generated.body.privateKey).toEqual(serverView.privateKey);
+    expect(f.servers.generateKey).toHaveBeenCalledWith(COMPANY, SERVER, "manager");
+  });
+
+  it("pass the jump server, test, pin and remove through to the service", async () => {
+    const f = fixture(manager);
+    await request(f.app).patch(`/api/companies/${COMPANY}/database-servers/${SERVER}`).send({ viaServerId: "44444444-4444-4444-8444-444444444444" });
+    expect(f.servers.update).toHaveBeenCalledWith(COMPANY, SERVER, { viaServerId: "44444444-4444-4444-8444-444444444444" }, "manager");
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-servers/${SERVER}/test`)).body.hostKeyFingerprint).toBe(FINGERPRINT);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-servers/${SERVER}/pin-host-key`).send({ fingerprint: "md5:aa" })).status).toBe(400);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-servers/${SERVER}/pin-host-key`).send({ fingerprint: FINGERPRINT })).status).toBe(200);
+    expect(f.servers.pinHostKey).toHaveBeenCalledWith(COMPANY, SERVER, FINGERPRINT, "manager");
+    expect((await request(f.app).delete(`/api/companies/${COMPANY}/database-servers/${SERVER}`)).body).toEqual({ removed: true });
+  });
+
+  it("show a refused removal of a server in use as a conflict", async () => {
+    const f = fixture(manager);
+    const { conflict } = await import("../errors.js");
+    f.servers.remove.mockRejectedValue(conflict("A database is still reached through this server; move or remove it first"));
+    const res = await request(f.app).delete(`/api/companies/${COMPANY}/database-servers/${SERVER}`);
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/still reached through this server/);
+  });
+
+  it("refuse unknown fields and a server without a host", async () => {
+    const f = fixture(manager);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-servers`).send({ username: "t" })).status).toBe(400);
+    expect((await request(f.app).patch(`/api/companies/${COMPANY}/database-servers/${SERVER}`).send({ sshHost: "x" })).status).toBe(400);
+    expect(f.servers.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("database routes", () => {
+  it("save passwords without ever returning them", async () => {
+    const f = fixture(manager);
+    const res = await request(f.app).post(`/api/companies/${COMPANY}/database-connections`).send({ name: "OSARH", serverId: SERVER, host: "10.0.0.5", user: "ro", password: PASSWORD });
+    expect(res.status).toBe(201);
     expect(res.headers["cache-control"]).toBe("no-store");
     expect(JSON.stringify(res.body)).not.toContain(PASSWORD);
-    expect(JSON.stringify(res.body)).not.toContain("PRIVATE KEY");
-    expect(res.body.mysqlPassword).toEqual({ saved: true });
-    expect(f.connections.save).toHaveBeenCalledWith(COMPANY, expect.objectContaining({ mysqlPassword: PASSWORD }), "manager");
+    expect(res.body.password).toEqual({ saved: true });
+    expect(f.connections.create).toHaveBeenCalledWith(COMPANY, expect.objectContaining({ password: PASSWORD, serverId: SERVER }), "manager");
     const list = await request(f.app).get(`/api/companies/${COMPANY}/database-connections`);
+    expect(list.body).toMatchObject({ academyDataSourceId: null, databases: [{ id: DATABASE }] });
     expect(JSON.stringify(list.body)).not.toContain(PASSWORD);
+    const updated = await request(f.app).patch(`/api/companies/${COMPANY}/database-connections/${DATABASE}`).send({ password: PASSWORD, serverId: null });
+    expect(JSON.stringify(updated.body)).not.toContain(PASSWORD);
+    expect(f.connections.update).toHaveBeenCalledWith(COMPANY, DATABASE, { password: PASSWORD, serverId: null }, "manager");
   });
 
+  it("test a database and choose the academy data source", async () => {
+    const f = fixture(manager);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-connections/${DATABASE}/test`)).body).toMatchObject({ ok: true, databaseCount: 3 });
+    const set = await request(f.app).put(`/api/companies/${COMPANY}/academy-data-source`).send({ databaseId: DATABASE });
+    expect(set.body).toEqual({ academyDataSourceId: DATABASE });
+    const unset = await request(f.app).put(`/api/companies/${COMPANY}/academy-data-source`).send({ databaseId: null });
+    expect(unset.body).toEqual({ academyDataSourceId: null });
+    expect((await request(f.app).put(`/api/companies/${COMPANY}/academy-data-source`).send({ databaseId: "not-a-uuid" })).status).toBe(400);
+  });
+
+  it("refuse unknown fields", async () => {
+    const f = fixture(manager);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-connections`).send({ host: "db", user: "ro", mysqlPassword: "x" })).status).toBe(400);
+    expect((await request(f.app).patch(`/api/companies/${COMPANY}/database-connections/${DATABASE}`).send({ ssh: { host: "x" } })).status).toBe(400);
+    expect(f.connections.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("access", () => {
   it("is people only", async () => {
     const f = fixture(agent);
+    expect((await request(f.app).get(`/api/companies/${COMPANY}/database-servers`)).status).toBe(403);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-servers`).send({ host: "h", username: "u" })).status).toBe(403);
     expect((await request(f.app).get(`/api/companies/${COMPANY}/database-connections`)).status).toBe(403);
-    expect((await request(f.app).put(`/api/companies/${COMPANY}/database-connections/osarh`).send({ mysqlPassword: "x" })).status).toBe(403);
-    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-connections/osarh/test`)).status).toBe(403);
-    expect(f.connections.save).not.toHaveBeenCalled();
-  });
-
-  it("refuses unknown fields and a malformed host key pin", async () => {
-    const f = fixture(manager);
-    expect((await request(f.app).put(`/api/companies/${COMPANY}/database-connections/osarh`).send({ password: "x" })).status).toBe(400);
-    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-connections/osarh/pin-host-key`).send({ fingerprint: "md5:aa" })).status).toBe(400);
-    const pinned = await request(f.app).post(`/api/companies/${COMPANY}/database-connections/osarh/pin-host-key`).send({ fingerprint: `SHA256:${"A".repeat(43)}` });
-    expect(pinned.status).toBe(200);
-    expect(f.connections.pinHostKey).toHaveBeenCalledWith(COMPANY, `SHA256:${"A".repeat(43)}`, "manager");
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/database-connections/${DATABASE}/test`)).status).toBe(403);
+    expect((await request(f.app).put(`/api/companies/${COMPANY}/academy-data-source`).send({ databaseId: null })).status).toBe(403);
+    expect(f.servers.create).not.toHaveBeenCalled();
+    expect(f.connections.setAcademyDataSource).not.toHaveBeenCalled();
   });
 
   it("accepts the sidecar's config request only when signed", async () => {
