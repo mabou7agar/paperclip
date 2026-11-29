@@ -650,6 +650,14 @@ function Settings({
               }
             />
           )}
+          {endpoint.provider !== "imessage-photon" && endpoint.provider !== "agentmail" && (
+            <QuietChatSetting
+              key={`${endpoint.id}:${endpoint.setup?.quietChatCloseMinutes ?? 30}`}
+              minutes={endpoint.setup?.quietChatCloseMinutes ?? 30}
+              pending={updateEndpoint.isPending}
+              onSave={(quietChatCloseMinutes) => updateEndpoint.mutate({ quietChatCloseMinutes })}
+            />
+          )}
         </div>
       )}
       {endpoint.provider === "slack" && <ChatCommunicationInstructions
@@ -662,6 +670,60 @@ function Settings({
       />}
       {endpoint.provider === "slack" && <SlackSetupAdvanced label="Slack tools"><SlackToolsSettings companyId={endpoint.companyId} endpointId={endpointId} /></SlackSetupAdvanced>}
     </section>
+  );
+}
+
+/**
+ * "Close quiet chats after": a chat whose agent had the last word closes
+ * silently after this many minutes without activity; the next message starts
+ * a new conversation. Nothing is sent to the chat. 0 (Off) keeps chats open.
+ */
+function QuietChatSetting({
+  minutes,
+  pending,
+  onSave,
+}: {
+  minutes: number;
+  pending: boolean;
+  onSave: (minutes: number | null) => void;
+}) {
+  const enabled = minutes > 0;
+  const [draft, setDraft] = useState(String(enabled ? minutes : 30));
+  const parsed = Number(draft);
+  const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= 10080;
+  return (
+    <div className="flex flex-wrap items-center gap-3 py-3">
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-medium">Close quiet chats after</p>
+        <p className="text-xs text-muted-foreground">
+          When the agent had the last word and nothing happens for this long, the chat closes quietly. Nothing is sent to the chat; the next message starts a new conversation.
+        </p>
+      </div>
+      {enabled && (
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="number"
+            min={1}
+            max={10080}
+            inputMode="numeric"
+            aria-label="Minutes before a quiet chat closes"
+            className="h-8 w-20 rounded-md border border-input bg-background px-2 text-sm"
+            value={draft}
+            disabled={pending}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={() => { if (valid && parsed !== minutes) onSave(parsed); }}
+            onKeyDown={(event) => { if (event.key === "Enter" && valid && parsed !== minutes) onSave(parsed); }}
+          />
+          minutes
+        </label>
+      )}
+      <ToggleSwitch
+        aria-label="Close quiet chats"
+        checked={enabled}
+        disabled={pending}
+        onCheckedChange={(checked) => onSave(checked ? (valid ? parsed : 30) : null)}
+      />
+    </div>
   );
 }
 

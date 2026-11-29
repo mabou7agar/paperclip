@@ -62,6 +62,7 @@ import {
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { jiraStatusSyncService, JIRA_SWEEP_INTERVAL_MS } from "./services/jira-status-sync.js";
+import { chatQuietCloseService, QUIET_CHAT_SWEEP_INTERVAL_MS } from "./services/chat-channels/quiet-close.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
@@ -1485,6 +1486,22 @@ async function startServerWithDatabaseTeardown(
     jiraStatusWorker.wake();
   });
   server.on("close", unsubscribeJiraStatus);
+  // Quiet chats close silently once the agent had the last word and nothing
+  // happened for the channel's minutes. One bounded batch per sweep, guarded
+  // by a transaction advisory lock so only one process sweeps at a time.
+  const chatQuietClose = chatQuietCloseService(db as any);
+  let chatQuietCloseNextSweepAt = Date.now() + QUIET_CHAT_SWEEP_INTERVAL_MS;
+  deliveryWork.register(DELIVERY_QUEUES.chatQuietClose, {
+    retryMs: QUIET_CHAT_SWEEP_INTERVAL_MS,
+    run: async (signal) => {
+      chatQuietCloseNextSweepAt = Date.now() + QUIET_CHAT_SWEEP_INTERVAL_MS;
+      const result = await chatQuietClose.sweep(signal);
+      if (result.closed > 0 || result.failed > 0) logger.info(result, "Quiet chat sweep closed chats");
+    },
+    hasPending: async () => false,
+    nextRunAt: () => chatQuietCloseNextSweepAt,
+    nextRunAtOnError: () => Date.now() + QUIET_CHAT_SWEEP_INTERVAL_MS,
+  });
   const cleanupInspectionRuntime = environmentRuntimeService(db as any, { pluginWorkerManager });
   const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   const historicalCleanup = historicalCleanupVerificationService(db as any, {

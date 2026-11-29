@@ -1,3 +1,4 @@
+import { quietChatCloseMinutes } from "./quiet-close.js";
 import { isRestrictedCustomerAgent } from "../restricted-agents.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { whatsAppCustomerRateLimit, whatsAppUnknownSenderPolicy } from "./whatsapp/customers.js";
@@ -187,6 +188,7 @@ function providerSetupState(
               whatsAppCustomerRateLimit: whatsAppCustomerRateLimit(endpoint.setup),
             }
           : {}),
+        quietChatCloseMinutes: quietChatCloseMinutes(endpoint.setup) ?? 0,
         ...(endpoint.provider === "whatsapp" || endpoint.provider === "telegram"
           ? {
               answerClientGroups: endpoint.setup?.answerClientGroups !== false,
@@ -516,6 +518,9 @@ function providerSetupState(
           }
           values.setup = { ...(values.setup ?? existing.endpoint.setup), [field]: value };
         }
+        // Stored on the channel; unset means the default, 0 means off.
+        if (input.quietChatCloseMinutes !== undefined)
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), quietChatCloseMinutes: input.quietChatCloseMinutes ?? 0 };
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
