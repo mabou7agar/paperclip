@@ -1,4 +1,4 @@
-import { pinHostKeySchema, saveDatabaseConnectionSchema } from "../services/osarh-db/schemas.js";
+import { academyDataSourceSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema } from "../services/osarh-db/schemas.js";
 import { monitoringPolicySchema } from "@paperclipai/shared";
 import { quotaRecoveryRequestSchema, usageHealthPolicySchema, usageHealthQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -2809,106 +2809,125 @@ registry.registerPath({
   responses: { 200: r.ok(whatsAppKnownPeopleResponseSchema), 400: r.badRequest, ...whatsAppErrorResponses },
 });
 
+const lastTestSchema = z.object({ at: z.string().nullable(), status: z.string().nullable(), message: z.string().nullable() });
+const databaseServerViewSchema = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  name: z.string(),
+  host: z.string(),
+  port: z.number().int(),
+  username: z.string(),
+  viaServerId: z.string().uuid().nullable(),
+  notes: z.string().nullable(),
+  enabled: z.boolean(),
+  privateKey: z.object({ saved: z.boolean(), publicKey: z.string().nullable(), fingerprint: z.string().nullable() }),
+  hostKey: z.object({ pinnedFingerprint: z.string().nullable(), pinnedAt: z.string().nullable(), observedFingerprint: z.string().nullable(), needsConfirmation: z.boolean() }),
+  status: z.enum(["draft", "ready", "error"]),
+  revision: z.number().int(),
+  lastTest: lastTestSchema,
+  usedBy: z.object({ databases: z.number().int(), servers: z.number().int() }),
+  updatedAt: z.string(),
+});
 const databaseConnectionViewSchema = z.object({
   id: z.string().uuid(),
   companyId: z.string().uuid(),
   provider: z.literal("osarh_mysql"),
+  engine: z.enum(["mysql"]),
   name: z.string(),
-  ssh: z.object({ host: z.string(), port: z.number().int(), username: z.string() }),
-  mysql: z.object({ host: z.string(), port: z.number().int(), user: z.string() }),
+  serverId: z.string().uuid().nullable(),
+  host: z.string(),
+  port: z.number().int(),
+  user: z.string(),
   centralDatabase: z.string(),
   tenantDatabasePattern: z.string(),
   statementTimeoutMs: z.number().int(),
   maxRows: z.number().int(),
   staffAgentIds: z.array(z.string().uuid()),
-  sshPrivateKey: z.object({ saved: z.boolean(), publicKey: z.string().nullable(), fingerprint: z.string().nullable() }),
-  mysqlPassword: z.object({ saved: z.boolean() }),
-  hostKey: z.object({ pinnedFingerprint: z.string().nullable(), pinnedAt: z.string().nullable(), observedFingerprint: z.string().nullable(), needsConfirmation: z.boolean() }),
+  password: z.object({ saved: z.boolean() }),
+  enabled: z.boolean(),
+  academyDataSource: z.boolean(),
   status: z.enum(["draft", "ready", "error"]),
   revision: z.number().int(),
-  lastTest: z.object({ at: z.string().nullable(), status: z.string().nullable(), message: z.string().nullable() }),
+  lastTest: lastTestSchema,
   updatedAt: z.string(),
 });
-const databaseConnectionParams = z.object({ companyId: z.string().uuid() });
-const databaseConnectionNote = "Requires connection-management access; people only. Secret values (the SSH private key, the MySQL password) are stored encrypted as company secrets and never returned: a saved secret shows as saved, a generated key only by its public half.";
+const databaseCompanyParams = z.object({ companyId: z.string().uuid() });
+const databaseServerParams = z.object({ companyId: z.string().uuid(), serverId: z.string().uuid() });
+const databaseConnectionParams = z.object({ companyId: z.string().uuid(), databaseId: z.string().uuid() });
+const databaseConnectionNote = "Requires connection-management access; people only. Secret values (a server's SSH private key, a database password) are stored encrypted as company secrets and never returned: a saved secret shows as saved, a generated key only by its public half.";
+const serverTestResultSchema = z.object({ ok: z.boolean(), code: z.string(), message: z.string(), hostKeyFingerprint: z.string().nullable(), needsPin: z.boolean(), failedServerId: z.string().uuid().nullable() });
+const databaseTestResultSchema = z.object({ ok: z.boolean(), code: z.string(), message: z.string(), serverVersion: z.string().nullable(), databaseCount: z.number().int().nullable(), failedServerId: z.string().uuid().nullable() });
 
-registry.registerPath({
-  "x-paperclip-transport": "rest",
-  "x-paperclip-connection-management": "connections:read",
-  method: "get",
-  path: "/api/companies/{companyId}/database-connections",
-  tags: ["database-connections"],
-  summary: "List the company's read-only database connections",
-  description: databaseConnectionNote,
-  request: { params: databaseConnectionParams },
-  responses: { 200: r.ok(z.object({ connections: z.array(databaseConnectionViewSchema), sidecarConfigured: z.boolean() })), 401: r.unauthorized, 403: r.forbidden },
-});
+const databaseRoutes: Array<{
+  method: "get" | "post" | "patch" | "put" | "delete";
+  path: string;
+  action: "connections:read" | "connections:configure";
+  summary: string;
+  description?: string;
+  params: z.ZodTypeAny;
+  body?: z.ZodTypeAny;
+  ok: z.ZodTypeAny;
+  status?: 200 | 201;
+  errors: Record<number, unknown>;
+}> = [
+  { method: "get", path: "/api/companies/{companyId}/database-servers", action: "connections:read", summary: "List the company's servers used to reach external databases",
+    params: databaseCompanyParams, ok: z.object({ servers: z.array(databaseServerViewSchema), sidecarConfigured: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers", action: "connections:configure", summary: "Add a server",
+    description: "generateKey creates an ed25519 key pair (only the public half is returned); paste privateKey to use an existing key. viaServerId reaches the server through one other server (one jump; loops are refused).",
+    params: databaseCompanyParams, body: createServerSchema, ok: databaseServerViewSchema, status: 201, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable } },
+  { method: "patch", path: "/api/companies/{companyId}/database-servers/{serverId}", action: "connections:configure", summary: "Change a server",
+    description: "Changing the host, port or jump server clears the pinned host key.",
+    params: databaseServerParams, body: updateServerSchema, ok: databaseServerViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/database-servers/{serverId}", action: "connections:configure", summary: "Remove a server and its key",
+    description: "Refused while a database or another server is reached through it.",
+    params: databaseServerParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers/{serverId}/test", action: "connections:configure", summary: "Test a server (SSH handshake and authentication only)",
+    description: "Without a pinned host key, the key the server presented is shown for an admin to confirm; databases behind it stay refused until it is pinned. A jump server must already be pinned.",
+    params: databaseServerParams, ok: serverTestResultSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers/{serverId}/generate-key", action: "connections:configure", summary: "Generate a new SSH key pair for a server",
+    description: "Replaces any saved key; only the public half is returned.",
+    params: databaseServerParams, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers/{serverId}/pin-host-key", action: "connections:configure", summary: "Pin the host key the last test showed",
+    description: "A later different key fails closed until an admin pins again.",
+    params: databaseServerParams, body: pinHostKeySchema, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/database-servers/{serverId}/pin-host-key", action: "connections:configure", summary: "Remove a server's pinned host key (databases behind it stop until a new key is pinned)",
+    params: databaseServerParams, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+  { method: "get", path: "/api/companies/{companyId}/database-connections", action: "connections:read", summary: "List the company's read-only databases and its academy data source",
+    params: databaseCompanyParams, ok: z.object({ databases: z.array(databaseConnectionViewSchema), academyDataSourceId: z.string().uuid().nullable(), sidecarConfigured: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "post", path: "/api/companies/{companyId}/database-connections", action: "connections:configure", summary: "Add a database",
+    description: "serverId reaches it through one of the company's servers; null connects directly. host and port are as seen from that server.",
+    params: databaseCompanyParams, body: createDatabaseConnectionSchema, ok: databaseConnectionViewSchema, status: 201, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable } },
+  { method: "patch", path: "/api/companies/{companyId}/database-connections/{databaseId}", action: "connections:configure", summary: "Change a database",
+    params: databaseConnectionParams, body: updateDatabaseConnectionSchema, ok: databaseConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/database-connections/{databaseId}", action: "connections:configure", summary: "Remove a database and its password",
+    description: "Refused while it is the academy data source.",
+    params: databaseConnectionParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } },
+  { method: "post", path: "/api/companies/{companyId}/database-connections/{databaseId}/test", action: "connections:configure", summary: "Test a database (connect through its server, SELECT 1, count databases)",
+    params: databaseConnectionParams, ok: databaseTestResultSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
+  { method: "put", path: "/api/companies/{companyId}/academy-data-source", action: "connections:configure", summary: "Choose the database the customer tools read (null unsets it)",
+    description: "With no academy data source, customer tools answer \"unknown\".",
+    params: databaseCompanyParams, body: academyDataSourceSchema, ok: z.object({ academyDataSourceId: z.string().uuid().nullable() }), errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+];
 
-registry.registerPath({
-  "x-paperclip-transport": "rest",
-  "x-paperclip-connection-management": "connections:configure",
-  method: "put",
-  path: "/api/companies/{companyId}/database-connections/osarh",
-  tags: ["database-connections"],
-  summary: "Create or update the OSARH database connection",
-  description: `${databaseConnectionNote} generateSshKey creates an ed25519 key pair; paste sshPrivateKey to use an existing key. Changing the jump host clears the pinned host key.`,
-  request: { params: databaseConnectionParams, body: jsonBody(saveDatabaseConnectionSchema) },
-  responses: { 200: r.ok(databaseConnectionViewSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable },
-});
-
-registry.registerPath({
-  "x-paperclip-transport": "rest",
-  "x-paperclip-connection-management": "connections:configure",
-  method: "post",
-  path: "/api/companies/{companyId}/database-connections/osarh/test",
-  tags: ["database-connections"],
-  summary: "Test the connection through the database service",
-  description: `${databaseConnectionNote} Without a pinned jump host key, the key the host presented is shown for an admin to confirm; queries stay refused until it is pinned.`,
-  request: { params: databaseConnectionParams },
-  responses: { 200: r.ok(z.object({ ok: z.boolean(), code: z.string(), message: z.string(), hostKeyFingerprint: z.string().nullable(), needsPin: z.boolean(), serverVersion: z.string().nullable() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
-});
-
-registry.registerPath({
-  "x-paperclip-transport": "rest",
-  "x-paperclip-connection-management": "connections:configure",
-  method: "post",
-  path: "/api/companies/{companyId}/database-connections/osarh/pin-host-key",
-  tags: ["database-connections"],
-  summary: "Pin the jump host key the last test showed",
-  description: `${databaseConnectionNote} A later different key fails closed until an admin pins again.`,
-  request: { params: databaseConnectionParams, body: jsonBody(pinHostKeySchema) },
-  responses: { 200: r.ok(databaseConnectionViewSchema), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
-});
-
-registry.registerPath({
-  "x-paperclip-transport": "rest",
-  "x-paperclip-connection-management": "connections:configure",
-  method: "delete",
-  path: "/api/companies/{companyId}/database-connections/osarh/pin-host-key",
-  tags: ["database-connections"],
-  summary: "Remove the pinned jump host key (queries stop until a new key is pinned)",
-  description: databaseConnectionNote,
-  request: { params: databaseConnectionParams },
-  responses: { 200: r.ok(databaseConnectionViewSchema), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
-});
-
-registry.registerPath({
-  "x-paperclip-transport": "rest",
-  "x-paperclip-connection-management": "connections:configure",
-  method: "delete",
-  path: "/api/companies/{companyId}/database-connections/osarh",
-  tags: ["database-connections"],
-  summary: "Remove the OSARH database connection and its secrets",
-  description: databaseConnectionNote,
-  request: { params: databaseConnectionParams },
-  responses: { 200: r.ok(z.object({ removed: z.boolean() })), 401: r.unauthorized, 403: r.forbidden },
-});
+for (const route of databaseRoutes) {
+  registry.registerPath({
+    "x-paperclip-transport": "rest",
+    "x-paperclip-connection-management": route.action,
+    method: route.method,
+    path: route.path,
+    tags: ["database-connections"],
+    summary: route.summary,
+    description: route.description ? `${databaseConnectionNote} ${route.description}` : databaseConnectionNote,
+    request: { params: route.params as never, ...(route.body ? { body: jsonBody(route.body as never) } : {}) },
+    responses: { [route.status ?? 200]: r.ok(route.ok as never), ...route.errors } as never,
+  });
+}
 
 registry.registerPath({
   method: "post",
   path: "/api/osarh-db-sidecar/config-request",
   tags: ["database-connections"],
-  summary: "The database sidecar asks Paperclip to push its connection again",
+  summary: "The database sidecar asks Paperclip to push its servers and databases again",
   description: "Signed with the sidecar's shared secret (x-osarh-db-sidecar-signature, v1 HMAC-SHA256, five-minute window). The answer is a push to the sidecar; the response carries no data.",
   request: { body: jsonBody(z.object({ reason: z.string().max(64).optional() })) },
   responses: { 202: r.ok(z.object({ accepted: z.boolean(), throttled: z.boolean().optional() })), 401: r.unauthorized },
@@ -11565,7 +11584,7 @@ registerCurrentRoute({
   method: "post",
   path: "/api/mcp/database-tools",
   tags: ["projects"],
-  summary: "Read-only OSARH database tools for staff agents an admin listed on the company's database connection",
+  summary: "Read-only OSARH database tools for staff agents an admin allowed on one of the company's databases",
   description: "Run-token only. Never offered to restricted agents or in customer-sourced tasks. Queries are guarded, capped, masked and audited.",
   body: z.object({
     jsonrpc: z.literal("2.0"),

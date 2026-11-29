@@ -1,15 +1,36 @@
 import { osarhDbSidecarConfig, type OsarhDbSidecarConfig } from "./sidecar-config.js";
 import { osarhDbSignedHeaders } from "./signature.js";
 
-/** The connection as pushed to the sidecar's memory. Secrets travel only on the internal network. */
-export interface OsarhDbSidecarPush {
-  connectionId: string;
-  revision: string;
-  ssh: { host: string; port: number; username: string; privateKey: string; hostKeyFingerprint: string | null };
-  mysql: { host: string; port: number; user: string; password: string };
+/** One server as pushed to the sidecar's memory. Secrets travel only on the internal network. */
+export interface OsarhDbSidecarServer {
+  id: string;
+  host: string;
+  port: number;
+  username: string;
+  privateKey: string;
+  hostKeyFingerprint: string | null;
+  viaServerId: string | null;
+}
+
+/** One database as pushed to the sidecar's memory; reached through `serverId`, or directly when null. */
+export interface OsarhDbSidecarDatabase {
+  id: string;
+  engine: "mysql";
+  serverId: string | null;
+  host: string;
+  port: number;
+  user: string;
+  password: string;
   centralDatabase: string;
   tenantDatabasePattern: string;
   limits: { statementTimeoutMs: number; maxRows: number };
+}
+
+/** The full set the sidecar should hold. A push older than the one it holds is ignored. */
+export interface OsarhDbSidecarPush {
+  version: number;
+  servers: OsarhDbSidecarServer[];
+  databases: OsarhDbSidecarDatabase[];
 }
 
 export type OsarhDbCell = string | number | boolean | null;
@@ -22,11 +43,16 @@ export interface OsarhDbQueryResult {
   durationMs: number;
 }
 
-export interface OsarhDbTestResult {
+export interface OsarhDbServerTestResult {
   ok: true;
   hostKeyFingerprint: string | null;
   pinned: boolean;
+}
+
+export interface OsarhDbDatabaseTestResult {
+  ok: true;
   serverVersion: string;
+  databaseCount: number | null;
 }
 
 export interface OsarhDbSchema {
@@ -40,6 +66,8 @@ export class OsarhDbSidecarError extends Error {
     readonly code: string,
     message: string,
     readonly status?: number,
+    /** The server (hop) that failed, when the sidecar named one. */
+    readonly serverId?: string,
   ) {
     super(message);
     this.name = "OsarhDbSidecarError";
@@ -47,6 +75,7 @@ export class OsarhDbSidecarError extends Error {
 }
 
 const SAFE_CODE = /^[a-z_]{1,64}$/;
+const SAFE_ID = /^[A-Za-z0-9-]{8,64}$/;
 const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 function cell(value: unknown): OsarhDbCell {
@@ -85,37 +114,55 @@ export class OsarhDbSidecarClient {
     if (!response.ok) {
       const code = typeof value?.error === "string" && SAFE_CODE.test(value.error) ? value.error : "failed";
       const message = typeof value?.message === "string" && value.message.length <= 300 ? value.message : "The database request failed";
-      throw new OsarhDbSidecarError(code, message, response.status);
+      const serverId = typeof value?.serverId === "string" && SAFE_ID.test(value.serverId) ? value.serverId : undefined;
+      throw new OsarhDbSidecarError(code, message, response.status, serverId);
     }
     if (!value || typeof value !== "object") throw new OsarhDbSidecarError("invalid_response", "The database service returned an invalid response");
     return value;
   }
 
-  async health(): Promise<{ configured: boolean; revision: string | null; pinned: boolean }> {
+  async health(): Promise<{ configured: boolean; version: number | null; servers: number; databases: number }> {
     const body = await this.request("GET", "/health");
-    return { configured: body.configured === true, revision: typeof body.revision === "string" ? body.revision : null, pinned: body.pinned === true };
+    return {
+      configured: body.configured === true,
+      version: typeof body.version === "number" ? body.version : null,
+      servers: Number(body.servers) || 0,
+      databases: Number(body.databases) || 0,
+    };
   }
 
-  async pushConfig(config: OsarhDbSidecarPush): Promise<{ revision: string; pinned: boolean }> {
+  /** Replace the sidecar's full set. `applied` is false when the sidecar already holds a newer version. */
+  async pushConfig(config: OsarhDbSidecarPush): Promise<{ applied: boolean; version: number | null }> {
     const body = await this.request("POST", "/config", config);
-    return { revision: String(body.revision ?? ""), pinned: body.pinned === true };
+    return { applied: body.applied !== false, version: typeof body.version === "number" ? body.version : null };
   }
 
   async clearConfig(): Promise<void> {
     await this.request("DELETE", "/config");
   }
 
-  async test(): Promise<OsarhDbTestResult> {
-    const body = await this.request("POST", "/test", undefined, 30_000);
+  /** SSH handshake and authentication with one server; reports the key it presented. */
+  async testServer(serverId: string): Promise<OsarhDbServerTestResult> {
+    const body = await this.request("POST", `/servers/${encodeURIComponent(serverId)}/test`, undefined, 30_000);
     return {
       ok: true,
       hostKeyFingerprint: typeof body.hostKeyFingerprint === "string" && FINGERPRINT.test(body.hostKeyFingerprint) ? body.hostKeyFingerprint : null,
       pinned: body.pinned === true,
-      serverVersion: typeof body.serverVersion === "string" ? body.serverVersion.slice(0, 64) : "",
     };
   }
 
-  async query(input: { database: string; sql: string; params?: Array<string | number | boolean | null>; timeoutMs: number; maxRows: number }): Promise<OsarhDbQueryResult> {
+  /** Connect to one database (through its server), SELECT 1 and count the databases it knows. */
+  async testDatabase(databaseId: string): Promise<OsarhDbDatabaseTestResult> {
+    const body = await this.request("POST", `/databases/${encodeURIComponent(databaseId)}/test`, undefined, 30_000);
+    const count = Number(body.databaseCount);
+    return {
+      ok: true,
+      serverVersion: typeof body.serverVersion === "string" ? body.serverVersion.slice(0, 64) : "",
+      databaseCount: Number.isInteger(count) && count >= 0 ? count : null,
+    };
+  }
+
+  async query(input: { databaseId: string; database: string; sql: string; params?: Array<string | number | boolean | null>; timeoutMs: number; maxRows: number }): Promise<OsarhDbQueryResult> {
     const body = await this.request("POST", "/query", input, input.timeoutMs + 15_000);
     const columns = Array.isArray(body.columns) ? body.columns.map((c) => String(c)) : [];
     const rows = Array.isArray(body.rows)
@@ -124,13 +171,13 @@ export class OsarhDbSidecarClient {
     return { columns, rows, rowCount: rows.length, truncated: body.truncated === true, durationMs: Number(body.durationMs) || 0 };
   }
 
-  async databases(pattern: string): Promise<string[]> {
-    const body = await this.request("GET", `/databases?pattern=${encodeURIComponent(pattern)}`);
+  async databases(databaseId: string, pattern: string): Promise<string[]> {
+    const body = await this.request("GET", `/databases?databaseId=${encodeURIComponent(databaseId)}&pattern=${encodeURIComponent(pattern)}`);
     return Array.isArray(body.databases) ? body.databases.filter((d): d is string => typeof d === "string") : [];
   }
 
-  async schema(database: string): Promise<OsarhDbSchema> {
-    const body = await this.request("GET", `/schema?database=${encodeURIComponent(database)}`);
+  async schema(databaseId: string, database: string): Promise<OsarhDbSchema> {
+    const body = await this.request("GET", `/schema?databaseId=${encodeURIComponent(databaseId)}&database=${encodeURIComponent(database)}`);
     const tables = Array.isArray(body.tables) ? (body.tables as OsarhDbSchema["tables"]) : [];
     return { database, tables, truncated: body.truncated === true };
   }

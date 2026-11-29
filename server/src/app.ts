@@ -651,8 +651,8 @@ export async function createApp(
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
   });
   app.use(chatWebhookRoutes(chatChannels));
-  // Read-only OSARH database: connection settings (encrypted secrets), the
-  // database sidecar's signed "push my connection again" callback, and the
+  // Read-only OSARH databases: server and database settings (encrypted
+  // secrets), the database sidecar's signed "push again" callback, and the
   // customer and staff tools agents reach over MCP.
   const databaseConnections = databaseConnectionService(db);
   const osarhQueries = osarhQueryService(db, { connections: databaseConnections });

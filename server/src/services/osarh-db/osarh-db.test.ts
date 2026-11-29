@@ -5,7 +5,9 @@ import { maskResult, maskValue } from "./result-masker.js";
 import { generateEd25519SshKey, inspectSshPrivateKey, sshPublicKeyFingerprint } from "./ssh-keys.js";
 import { normalizeAcademyId, sqlFingerprint, tenantDatabaseName, OsarhQueryError } from "./queries.js";
 import { featuresAnswer, statusAnswer, subscriptionAnswer, ACADEMY_INFO_SQL } from "./academy-info.js";
-import { DEFAULT_TENANT_DATABASE_PATTERN, normalizeConnectionConfig, testFailureMessage, toDatabaseConnectionView } from "./connections.js";
+import { DEFAULT_TENANT_DATABASE_PATTERN, normalizeDatabaseSettings, serverChainProblem, testFailureMessage, toDatabaseConnectionView } from "./connections.js";
+import { assertServerRoute, toServerView } from "./servers.js";
+import { unknownAcademyAnswer } from "./academy-info.js";
 import { OsarhDbSidecarClient, OsarhDbSidecarError } from "./sidecar-client.js";
 import { OSARH_DB_SIGNATURE_HEADER, OSARH_DB_TIMESTAMP_HEADER, verifyOsarhDbSignature } from "./signature.js";
 import { parseOsarhDbSidecarConfig } from "./sidecar-config.js";
@@ -15,6 +17,8 @@ const OTHER = "fedcba9876543210fedcba9876543210";
 const tenantPattern = new RegExp(DEFAULT_TENANT_DATABASE_PATTERN);
 const isOther = (name: string) => name === "osarh_platform" || tenantPattern.test(name);
 const check = (sql: string, database = TENANT) => assertReadOnlyScopedSql(sql, { database, isOtherDatabase: isOther });
+const SERVER = "55555555-5555-4555-8555-555555555555";
+const STAFF = "66666666-6666-4666-8666-666666666666";
 
 describe("read-only SQL guard", () => {
   it("keeps queries inside their database and away from server schemas", () => {
@@ -151,37 +155,94 @@ describe("SSH keys", () => {
   });
 });
 
-describe("database connection settings", () => {
+describe("database settings", () => {
   it("validates settings and keeps limits within the caps", () => {
-    const config = normalizeConnectionConfig({ ssh: { host: "jump.example.com", username: "tunnel" }, mysql: { host: "10.0.0.5", user: "readonly" } }, null);
-    expect(config).toMatchObject({ ssh: { port: 22 }, mysql: { port: 3306 }, centralDatabase: "osarh_platform", statementTimeoutMs: 5000, maxRows: 50 });
-    expect(() => normalizeConnectionConfig({ ...config, statementTimeoutMs: 60_000 }, null)).toThrow();
-    expect(() => normalizeConnectionConfig({ ...config, maxRows: 500 }, null)).toThrow();
-    expect(() => normalizeConnectionConfig({ ...config, tenantDatabasePattern: "osarh_.*" }, null)).toThrow();
-    expect(() => normalizeConnectionConfig({ ssh: { host: "bad host" } }, config)).toThrow();
+    const config = normalizeDatabaseSettings({ host: "10.0.0.5", user: "readonly" }, null);
+    expect(config).toMatchObject({ connection: { host: "10.0.0.5", port: 3306, user: "readonly" }, centralDatabase: "osarh_platform", statementTimeoutMs: 5000, maxRows: 50 });
+    expect(() => normalizeDatabaseSettings({ statementTimeoutMs: 60_000 }, config)).toThrow();
+    expect(() => normalizeDatabaseSettings({ maxRows: 500 }, config)).toThrow();
+    expect(() => normalizeDatabaseSettings({ tenantDatabasePattern: "osarh_.*" }, config)).toThrow();
+    expect(() => normalizeDatabaseSettings({ host: "bad host" }, config)).toThrow();
+    expect(normalizeDatabaseSettings({ staffAgentIds: [STAFF, STAFF] }, config).staffAgentIds).toEqual([STAFF]);
   });
 
-  it("never puts a secret in the view", () => {
+  it("never puts a secret in the database view", () => {
     const view = toDatabaseConnectionView({
-      id: "11111111-1111-4111-8111-111111111111", companyId: "22222222-2222-4222-8222-222222222222", provider: "osarh_mysql", name: "OSARH",
-      config: normalizeConnectionConfig({ ssh: { host: "jump.example.com", username: "tunnel" }, mysql: { host: "db", user: "ro" } }, null),
-      sshPrivateKeySecretId: "33333333-3333-4333-8333-333333333333", mysqlPasswordSecretId: "44444444-4444-4444-8444-444444444444",
-      sshPublicKey: "ssh-ed25519 AAAA paperclip-database-tunnel", sshHostKeyFingerprint: null, sshHostKeyPinnedAt: null, sshHostKeyPinnedByUserId: null,
-      observedHostKeyFingerprint: `SHA256:${"A".repeat(43)}`, status: "draft", revision: 2, lastTestAt: null, lastTestStatus: null, lastTestMessage: null,
+      id: "11111111-1111-4111-8111-111111111111", companyId: "22222222-2222-4222-8222-222222222222", provider: "osarh_mysql", engine: "mysql", name: "OSARH",
+      config: normalizeDatabaseSettings({ host: "db", user: "ro" }, null), serverId: SERVER, passwordSecretId: "44444444-4444-4444-8444-444444444444",
+      enabled: true, status: "draft", revision: 2, lastTestAt: null, lastTestStatus: null, lastTestMessage: null,
       createdByUserId: "u", createdAt: new Date(), updatedAt: new Date(),
-    }, { sshKeySaved: true, passwordSaved: true });
-    const json = JSON.stringify(view);
-    expect(json).not.toContain("33333333-3333");
-    expect(json).not.toContain("44444444-4444");
-    expect(view.mysqlPassword).toEqual({ saved: true });
+    }, { passwordSaved: true, academyDataSource: true });
+    expect(JSON.stringify(view)).not.toContain("44444444-4444");
+    expect(view.password).toEqual({ saved: true });
+    expect(view).toMatchObject({ serverId: SERVER, host: "db", port: 3306, user: "ro", academyDataSource: true });
+  });
+
+  it("never puts a secret in the server view and shows only the public key", () => {
+    const view = toServerView({
+      id: SERVER, companyId: "22222222-2222-4222-8222-222222222222", name: "Bastion", host: "jump.example.com", port: 22, username: "tunnel",
+      privateKeySecretId: "33333333-3333-4333-8333-333333333333", publicKey: "ssh-ed25519 AAAA paperclip-database-tunnel",
+      hostKeyFingerprint: null, hostKeyPinnedAt: null, hostKeyPinnedByUserId: null, observedHostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
+      viaServerId: null, notes: null, enabled: true, status: "draft", revision: 1, lastTestAt: null, lastTestStatus: null, lastTestMessage: null,
+      createdByUserId: "u", createdAt: new Date(), updatedAt: new Date(),
+    }, { keySaved: true, usedBy: { databases: 2, servers: 0 } });
+    expect(JSON.stringify(view)).not.toContain("33333333-3333");
+    expect(view.privateKey).toMatchObject({ saved: true, publicKey: "ssh-ed25519 AAAA paperclip-database-tunnel" });
     expect(view.hostKey.needsConfirmation).toBe(true);
+    expect(view.usedBy).toEqual({ databases: 2, servers: 0 });
   });
 
   it("explains failed tests with fixed wording, never driver text", () => {
-    expect(testFailureMessage(new OsarhDbSidecarError("host_key_mismatch", "raw detail 10.0.0.5"))).toEqual({
-      code: "host_key_mismatch", message: "The jump host's key changed since it was pinned. Check the server, then re-pin the key.",
+    expect(testFailureMessage(new OsarhDbSidecarError("host_key_mismatch", "raw detail 10.0.0.5", 409, SERVER))).toEqual({
+      code: "host_key_mismatch", message: "A server's key changed since it was pinned. Check the server, then re-pin its key.", serverId: SERVER,
     });
     expect(testFailureMessage(new Error("password=hunter2")).message).toBe("The connection test failed.");
+  });
+});
+
+describe("server routes (jumps)", () => {
+  const servers = [
+    { id: "a", name: "A", viaServerId: null },
+    { id: "b", name: "B", viaServerId: "a" },
+    { id: "c", name: "C", viaServerId: null },
+  ];
+
+  it("allows one jump through a directly reached server", () => {
+    expect(() => assertServerRoute("c", "a", servers)).not.toThrow();
+    expect(() => assertServerRoute(null, "a", servers)).not.toThrow();
+    expect(() => assertServerRoute("c", null, servers)).not.toThrow();
+  });
+
+  it("refuses itself, loops, chains of two jumps and unknown servers", () => {
+    expect(() => assertServerRoute("a", "a", servers)).toThrow(/itself/);
+    expect(() => assertServerRoute("a", "b", servers)).toThrow(/loop/);
+    expect(() => assertServerRoute("c", "b", servers)).toThrow(/only one jump/);
+    expect(() => assertServerRoute("a", "c", servers)).toThrow(/must be reached directly/);
+    expect(() => assertServerRoute("c", "zzz", servers)).toThrow(/not one of this company's servers/);
+  });
+
+  it("reports why a server chain cannot carry queries", () => {
+    const chain = [
+      { id: "j", name: "Jump", enabled: true, hostKeyFingerprint: "SHA256:x", viaServerId: null },
+      { id: "s", name: "Inner", enabled: true, hostKeyFingerprint: "SHA256:y", viaServerId: "j" },
+      { id: "u", name: "Unpinned", enabled: true, hostKeyFingerprint: null, viaServerId: null },
+      { id: "t", name: "Behind", enabled: true, hostKeyFingerprint: "SHA256:z", viaServerId: "u" },
+      { id: "d", name: "Off", enabled: false, hostKeyFingerprint: "SHA256:w", viaServerId: null },
+    ];
+    expect(serverChainProblem(null, chain)).toBeNull();
+    expect(serverChainProblem("s", chain)).toBeNull();
+    expect(serverChainProblem("u", chain)).toMatch(/Unpinned's key is not pinned/);
+    expect(serverChainProblem("t", chain)).toMatch(/Unpinned's key is not pinned/);
+    expect(serverChainProblem("d", chain)).toMatch(/Off is disabled/);
+    expect(serverChainProblem("missing", chain)).toMatch(/no longer exists/);
+  });
+});
+
+describe("academy answers without a data source", () => {
+  it("answers unknown for every question", () => {
+    expect(unknownAcademyAnswer("status", "48")).toMatchObject({ question: "status", academyId: "48", academy: "unknown", domains: [] });
+    expect(unknownAcademyAnswer("subscription", "48")).toMatchObject({ plan: "unknown", status: "unknown", endDate: "unknown" });
+    expect(unknownAcademyAnswer("features", "48")).toMatchObject({ modules: "unknown", sms: { enabled: "unknown", provider: "unknown" } });
   });
 });
 
@@ -193,14 +254,15 @@ describe("database sidecar client", () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const client = new OsarhDbSidecarClient(config, (async (url: string, init: RequestInit) => {
       calls.push({ url, init });
-      return new Response(JSON.stringify({ configured: true, revision: "3", pinned: false }), { status: 200 });
+      return new Response(JSON.stringify({ configured: true, applied: false, stale: true, version: 9 }), { status: 200 });
     }) as unknown as typeof fetch);
-    await client.pushConfig({
-      connectionId: "11111111-1111-4111-8111-111111111111", revision: "3",
-      ssh: { host: "jump", port: 22, username: "t", privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----\n", hostKeyFingerprint: null },
-      mysql: { host: "db", port: 3306, user: "ro", password: "pw" },
-      centralDatabase: "osarh_platform", tenantDatabasePattern: DEFAULT_TENANT_DATABASE_PATTERN, limits: { statementTimeoutMs: 5000, maxRows: 50 },
+    const pushed = await client.pushConfig({
+      version: 3,
+      servers: [{ id: SERVER, host: "jump", port: 22, username: "t", privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----\n", hostKeyFingerprint: null, viaServerId: null }],
+      databases: [{ id: "11111111-1111-4111-8111-111111111111", engine: "mysql", serverId: SERVER, host: "db", port: 3306, user: "ro", password: "pw",
+        centralDatabase: "osarh_platform", tenantDatabasePattern: DEFAULT_TENANT_DATABASE_PATTERN, limits: { statementTimeoutMs: 5000, maxRows: 50 } }],
     });
+    expect(pushed).toEqual({ applied: false, version: 9 });
     const headers = calls[0]!.init.headers as Record<string, string>;
     const body = String(calls[0]!.init.body);
     expect(calls[0]!.url).toBe("http://osarh-db-sidecar:8788/config");
@@ -212,7 +274,9 @@ describe("database sidecar client", () => {
 
   it("passes the sidecar's refusal codes through and never echoes fetch internals", async () => {
     const refused = new OsarhDbSidecarClient(config, (async () => new Response(JSON.stringify({ error: "unconfigured", message: "not configured" }), { status: 409 })) as unknown as typeof fetch);
-    await expect(refused.query({ database: "osarh_platform", sql: "SELECT 1", timeoutMs: 5000, maxRows: 50 })).rejects.toMatchObject({ code: "unconfigured", status: 409 });
+    await expect(refused.query({ databaseId: SERVER, database: "osarh_platform", sql: "SELECT 1", timeoutMs: 5000, maxRows: 50 })).rejects.toMatchObject({ code: "unconfigured", status: 409 });
+    const hop = new OsarhDbSidecarClient(config, (async () => new Response(JSON.stringify({ error: "host_key_mismatch", message: "m", serverId: SERVER }), { status: 409 })) as unknown as typeof fetch);
+    await expect(hop.testServer(SERVER)).rejects.toMatchObject({ code: "host_key_mismatch", serverId: SERVER });
     const down = new OsarhDbSidecarClient(config, (async () => { throw new Error("connect ECONNREFUSED http://osarh-db-sidecar:8788"); }) as unknown as typeof fetch);
     await expect(down.health()).rejects.toMatchObject({ code: "unavailable", message: "The database service did not answer" });
   });

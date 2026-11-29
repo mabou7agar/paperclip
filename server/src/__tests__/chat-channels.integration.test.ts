@@ -1452,7 +1452,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       .rejects.toMatchObject({ status: 422 });
   });
 
-  it("routes a client group's customers to a restricted customer agent and keeps database secrets out of responses and activity", async () => {
+  it("routes a client group's customers to a restricted customer agent, and keeps server and database secrets out of responses and activity", async () => {
     const fixture = await seedCompany();
     const { service } = createService(new FakeChatSdkRuntime());
     const endpoint = await service.create(fixture.companyId, { provider: "whatsapp", assignedAgentId: fixture.assignedAgentId, name: "WhatsApp" }, "owner-user");
@@ -1472,49 +1472,101 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect(endpointServingAgentIds(stored!)).toEqual([fixture.assignedAgentId, customerAgentId]);
 
     const password = `pw-${randomUUID()}`;
+    const jumpFingerprint = `SHA256:${"J".repeat(43)}`;
     const fingerprint = `SHA256:${"Q".repeat(43)}`;
-    const pushes: Array<{ ssh: { privateKey: string; hostKeyFingerprint: string | null }; mysql: { password: string }; revision: string }> = [];
+    type Push = {
+      version: number;
+      servers: Array<{ id: string; privateKey: string; hostKeyFingerprint: string | null; viaServerId: string | null }>;
+      databases: Array<{ id: string; serverId: string | null; password: string }>;
+    };
+    const pushes: Push[] = [];
+    const presented = new Map<string, string>();
     const sidecar = {
-      pushConfig: vi.fn(async (payload: (typeof pushes)[number]) => { pushes.push(payload); return { revision: payload.revision, pinned: Boolean(payload.ssh.hostKeyFingerprint) }; }),
-      test: vi.fn(async () => ({ ok: true as const, hostKeyFingerprint: fingerprint, pinned: false, serverVersion: "8.0.36" })),
+      pushConfig: vi.fn(async (payload: Push) => { pushes.push(payload); return { applied: true, version: payload.version }; }),
+      testServer: vi.fn(async (serverId: string) => ({ ok: true as const, hostKeyFingerprint: presented.get(serverId) ?? null, pinned: false })),
+      testDatabase: vi.fn(async () => ({ ok: true as const, serverVersion: "8.0.36", databaseCount: 3596 })),
       clearConfig: vi.fn(async () => undefined),
+      query: vi.fn(), schema: vi.fn(), databases: vi.fn(),
     };
     const connections = databaseConnectionService(db, { sidecar: sidecar as never });
-    const saved = await connections.save(fixture.companyId, {
-      ssh: { host: "jump.example.com", username: "tunnel" }, mysql: { host: "10.0.0.5", user: "readonly" }, mysqlPassword: password,
-    }, "owner-user");
-    const withKey = await connections.save(fixture.companyId, { generateSshKey: true }, "owner-user");
-    expect(withKey.sshPrivateKey).toMatchObject({ saved: true, publicKey: expect.stringMatching(/^ssh-ed25519 /) });
-    expect(withKey.mysqlPassword).toEqual({ saved: true });
-    for (const value of [saved, withKey, await connections.get(fixture.companyId)]) {
+    const { servers } = connections;
+
+    // Servers: a jump server and a server reached through it. Loops are refused.
+    const jump = await servers.create(fixture.companyId, { name: "Bastion", host: "bastion.example.com", username: "tunnel", generateKey: true }, "owner-user");
+    const inner = await servers.create(fixture.companyId, { name: "DB host", host: "10.0.0.2", username: "tunnel", viaServerId: jump.id, generateKey: true }, "owner-user");
+    expect(jump.privateKey).toMatchObject({ saved: true, publicKey: expect.stringMatching(/^ssh-ed25519 /) });
+    await expect(servers.update(fixture.companyId, jump.id, { viaServerId: inner.id }, "owner-user")).rejects.toMatchObject({ status: 422 });
+    await expect(servers.update(fixture.companyId, inner.id, { viaServerId: inner.id }, "owner-user")).rejects.toMatchObject({ status: 422 });
+
+    // Databases: two on the inner server, reached through the jump.
+    const osarh = await connections.create(fixture.companyId, { name: "OSARH", serverId: inner.id, host: "10.0.0.5", user: "readonly", password, staffAgentIds: [fixture.assignedAgentId] }, "owner-user");
+    const reporting = await connections.create(fixture.companyId, { name: "Reporting", serverId: inner.id, host: "10.0.0.6", user: "readonly", password }, "owner-user");
+    for (const value of [jump, inner, osarh, reporting, await connections.list(fixture.companyId), await servers.list(fixture.companyId)]) {
       expect(JSON.stringify(value)).not.toContain(password);
       expect(JSON.stringify(value)).not.toContain("PRIVATE KEY");
     }
-    // The decrypted secrets travel only to the sidecar push.
-    expect(pushes.at(-1)!.mysql.password).toBe(password);
-    expect(pushes.at(-1)!.ssh.privateKey).toContain("BEGIN OPENSSH PRIVATE KEY");
+    // The push carries every server and database; decrypted secrets travel only there.
+    const lastPush = () => pushes.at(-1)!;
+    const ours = (push: Push) => ({
+      servers: push.servers.filter((server) => [jump.id, inner.id].includes(server.id)),
+      databases: push.databases.filter((database) => [osarh.id, reporting.id].includes(database.id)),
+    });
+    expect(ours(lastPush()).servers).toHaveLength(2);
+    expect(ours(lastPush()).databases).toHaveLength(2);
+    expect(ours(lastPush()).databases.every((database) => database.serverId === inner.id && database.password === password)).toBe(true);
+    expect(lastPush().servers.find((server) => server.id === inner.id)!.viaServerId).toBe(jump.id);
+    expect(ours(lastPush()).servers.every((server) => server.privateKey.includes("BEGIN OPENSSH PRIVATE KEY"))).toBe(true);
+    expect(pushes.every((push, index) => index === 0 || push.version > pushes[index - 1]!.version)).toBe(true);
 
-    // No pin yet: a test shows the key; queries stay refused until an admin pins exactly that key.
-    const tested = await connections.test(fixture.companyId, "owner-user");
-    expect(tested).toMatchObject({ ok: true, needsPin: true, hostKeyFingerprint: fingerprint });
-    await expect(connections.readyConnection(fixture.companyId)).rejects.toMatchObject({ status: 422 });
-    await expect(connections.pinHostKey(fixture.companyId, `SHA256:${"Z".repeat(43)}`, "owner-user")).rejects.toMatchObject({ status: 422 });
-    const pinned = await connections.pinHostKey(fixture.companyId, fingerprint, "owner-user");
-    expect(pinned.hostKey.pinnedFingerprint).toBe(fingerprint);
-    expect(pushes.at(-1)!.ssh.hostKeyFingerprint).toBe(fingerprint);
-    await connections.test(fixture.companyId, "owner-user");
-    expect((await connections.readyConnection(fixture.companyId)).status).toBe("ready");
+    // A server in use cannot be removed.
+    await expect(servers.remove(fixture.companyId, inner.id, "owner-user")).rejects.toMatchObject({ status: 409 });
+    await expect(servers.remove(fixture.companyId, jump.id, "owner-user")).rejects.toMatchObject({ status: 409 });
 
-    const activity = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), eq(activityLog.entityType, "database_connection")));
+    // No pins yet: a test shows each key; queries stay refused until an admin pins exactly that key, at each hop.
+    presented.set(jump.id, jumpFingerprint);
+    presented.set(inner.id, fingerprint);
+    expect(await servers.test(fixture.companyId, jump.id, "owner-user")).toMatchObject({ ok: true, needsPin: true, hostKeyFingerprint: jumpFingerprint });
+    await expect(servers.pinHostKey(fixture.companyId, jump.id, `SHA256:${"Z".repeat(43)}`, "owner-user")).rejects.toMatchObject({ status: 422 });
+    await servers.pinHostKey(fixture.companyId, jump.id, jumpFingerprint, "owner-user");
+    await servers.test(fixture.companyId, inner.id, "owner-user");
+    expect((await connections.test(fixture.companyId, osarh.id, "owner-user")).ok).toBe(true);
+    await expect(connections.readyDatabase(fixture.companyId, osarh.id)).rejects.toMatchObject({ status: 422 });
+    const pinned = await servers.pinHostKey(fixture.companyId, inner.id, fingerprint, "owner-user");
+    expect(pinned).toMatchObject({ status: "ready", hostKey: { pinnedFingerprint: fingerprint } });
+    expect(lastPush().servers.find((server) => server.id === inner.id)!.hostKeyFingerprint).toBe(fingerprint);
+    expect(lastPush().servers.find((server) => server.id === jump.id)!.hostKeyFingerprint).toBe(jumpFingerprint);
+    expect((await connections.readyDatabase(fixture.companyId, osarh.id)).id).toBe(osarh.id);
+
+    // Staff tools respect each database's allow list.
+    await connections.test(fixture.companyId, reporting.id, "owner-user");
+    expect((await connections.staffDatabases(fixture.companyId, fixture.assignedAgentId)).map((database) => database.name)).toEqual(["OSARH"]);
+    expect((await connections.resolveStaffDatabase(fixture.companyId, fixture.assignedAgentId, undefined)).id).toBe(osarh.id);
+    await expect(connections.resolveStaffDatabase(fixture.companyId, fixture.assignedAgentId, "Reporting")).rejects.toMatchObject({ status: 422 });
+    expect(await connections.staffDatabases(fixture.companyId, fixture.replacementAgentId)).toEqual([]);
+
+    // The academy data source: unset until chosen, and a source cannot be removed.
+    expect(await connections.academyDataSourceId(fixture.companyId)).toBeNull();
+    await connections.setAcademyDataSource(fixture.companyId, osarh.id, "owner-user");
+    expect((await connections.list(fixture.companyId)).academyDataSourceId).toBe(osarh.id);
+    await expect(connections.remove(fixture.companyId, osarh.id, "owner-user")).rejects.toMatchObject({ status: 409 });
+
+    const activity = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), inArray(activityLog.entityType, ["database_connection", "database_server", "company"])));
     expect(activity.map((row) => row.action)).toEqual(expect.arrayContaining([
-      "database_connection.created", "database_connection.updated", "database_connection.tested", "database_connection.host_key_pinned",
+      "database_server.created", "database_server.tested", "database_server.host_key_pinned",
+      "database_connection.created", "database_connection.tested", "database_connection.academy_data_source_set",
     ]));
     expect(JSON.stringify(activity.map((row) => row.details))).not.toContain(password);
     expect(JSON.stringify(activity.map((row) => row.details))).not.toContain("PRIVATE KEY");
 
-    await connections.remove(fixture.companyId, "owner-user");
-    expect(await connections.get(fixture.companyId)).toBeNull();
-    expect(sidecar.clearConfig).toHaveBeenCalled();
+    // Removing in order: databases, then the inner server, then the jump server.
+    await connections.setAcademyDataSource(fixture.companyId, null, "owner-user");
+    await connections.remove(fixture.companyId, osarh.id, "owner-user");
+    await connections.remove(fixture.companyId, reporting.id, "owner-user");
+    await servers.remove(fixture.companyId, inner.id, "owner-user");
+    await servers.remove(fixture.companyId, jump.id, "owner-user");
+    expect((await connections.list(fixture.companyId)).databases).toEqual([]);
+    expect(await servers.list(fixture.companyId)).toEqual([]);
+    expect(ours(lastPush())).toEqual({ servers: [], databases: [] });
   });
 
   it("retries a colliding company fixture prefix and creates a distinct complete fixture", async () => {

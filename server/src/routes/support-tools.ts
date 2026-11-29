@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { assertCompanyAccess } from "./authz.js";
-import { answerAcademyQuestion, ACADEMY_INFO_QUESTIONS, type AcademyInfoQuestion } from "../services/osarh-db/academy-info.js";
+import { answerAcademyQuestion, unknownAcademyAnswer, ACADEMY_INFO_QUESTIONS, type AcademyInfoQuestion } from "../services/osarh-db/academy-info.js";
 import type { DatabaseConnectionService } from "../services/osarh-db/connections.js";
 import { CustomerRequestError, type customerRequestService } from "../services/osarh-db/customer-requests.js";
 import { OsarhQueryError, normalizeAcademyId, osarhToolErrorMessage, type OsarhQueryService } from "../services/osarh-db/queries.js";
@@ -62,19 +62,30 @@ export function customerToolsFor(context: SupportToolContext) {
   return [ACADEMY_INFO_TOOL, FILE_CUSTOMER_REQUEST_TOOL].filter((tool) => allowed.has(tool.name) && (CUSTOMER_TOOL_NAMES as readonly string[]).includes(tool.name));
 }
 
+/** Add the optional `database` argument (by name) when the agent may query more than one database. */
+function withDatabaseArgument<T extends { inputSchema: { properties: Record<string, unknown> } }>(tool: T, databaseNames: readonly string[]): T {
+  if (databaseNames.length < 2) return tool;
+  return {
+    ...tool,
+    description: `${(tool as unknown as { description: string }).description} You may query these databases: ${databaseNames.join(", ")}; pass database to choose one.`,
+    inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, database: { type: "string", enum: [...databaseNames] } } },
+  };
+}
+
 /**
- * Staff database tools: only for agents an admin listed on the database
- * connection, never for a restricted agent, and never in a customer-sourced
- * (low-trust) task.
+ * Staff database tools: only for agents an admin allowed on at least one
+ * ready database, never for a restricted agent, and never in a
+ * customer-sourced (low-trust) task. With more than one allowed database the
+ * tools take an optional `database` name.
  */
-export function staffDatabaseToolsFor(context: SupportToolContext, staffAgentIds: readonly string[]) {
-  if (context.restricted || !staffAgentIds.includes(context.agentId)) return [];
+export function staffDatabaseToolsFor(context: SupportToolContext, allowedDatabaseNames: readonly string[]) {
+  if (context.restricted || allowedDatabaseNames.length === 0) return [];
   if (isLowTrustSourcedIssue(context.issue)) return [];
-  return [OSARH_DB_QUERY_TOOL, OSARH_DB_SCHEMA_TOOL, STAFF_ACADEMY_INFO_TOOL];
+  return [OSARH_DB_QUERY_TOOL, OSARH_DB_SCHEMA_TOOL, STAFF_ACADEMY_INFO_TOOL].map((tool) => withDatabaseArgument(tool, allowedDatabaseNames));
 }
 
 export function supportToolRoutes(db: Db, options: {
-  connections: DatabaseConnectionService;
+  connections: Pick<DatabaseConnectionService, "academyDataSourceId" | "staffDatabases" | "resolveStaffDatabase">;
   queries: OsarhQueryService;
   customerRequests: ReturnType<typeof customerRequestService>;
 }) {
@@ -94,7 +105,12 @@ export function supportToolRoutes(db: Db, options: {
         if (name === "academy_info") {
           // Bound by Paperclip from the conversation's client group; never from the arguments.
           if (!context.clientGroup) throw new OsarhQueryError("academy_not_linked", "No academy is linked to this conversation yet; the team will need to answer.");
-          return answerAcademyQuestion(queries, { companyId: context.companyId, actor, academyId: normalizeAcademyId(context.clientGroup.academyId), question: question(args.question), tool: "academy_info" });
+          const academyId = normalizeAcademyId(context.clientGroup.academyId);
+          const asked = question(args.question);
+          // Only the company's academy data source; with none set every answer is "unknown".
+          const databaseId = await connections.academyDataSourceId(context.companyId);
+          if (!databaseId) return unknownAcademyAnswer(asked, academyId);
+          return answerAcademyQuestion(queries, { companyId: context.companyId, databaseId, actor, academyId, question: asked, tool: "academy_info" });
         }
         const sender = await wakeCommentSender(db, context);
         const filed = await customerRequests.file(context, args, sender.rows);
@@ -107,22 +123,23 @@ export function supportToolRoutes(db: Db, options: {
     const context = await supportToolContext(db, req.actor);
     assertCompanyAccess(req, context.companyId);
     const actor = { agentId: context.agentId, runId: context.runId, issueId: context.issue.id };
-    const connectionView = await connections.get(context.companyId);
-    const staffAgentIds = connectionView?.staffAgentIds ?? [];
+    const allowed = context.restricted ? [] : await connections.staffDatabases(context.companyId, context.agentId);
     await jsonRpc(req, res, {
       serverName: "paperclip-database-tools",
-      list: async () => staffDatabaseToolsFor(context, staffAgentIds),
+      list: async () => staffDatabaseToolsFor(context, allowed.map((database) => database.name)),
       errorMessage: osarhToolErrorMessage,
       call: async (name, args) => {
+        // The named database, or the only one this agent may query; any other is refused.
+        const { id: databaseId } = await connections.resolveStaffDatabase(context.companyId, context.agentId, args.database);
         if (name === "academy_info")
-          return answerAcademyQuestion(queries, { companyId: context.companyId, actor, academyId: normalizeAcademyId(args.academyId), question: question(args.question), tool: "osarh_academy_info" });
+          return answerAcademyQuestion(queries, { companyId: context.companyId, databaseId, actor, academyId: normalizeAcademyId(args.academyId), question: question(args.question), tool: "osarh_academy_info" });
         if (name === "osarh_db_schema") {
           const scope = args.scope === "central" ? "central" : "tenant";
-          return { ...(await queries.schema({ companyId: context.companyId, actor, scope, academyId: scope === "tenant" ? normalizeAcademyId(args.academyId) : null })) } as ToolResult;
+          return { ...(await queries.schema({ companyId: context.companyId, databaseId, actor, scope, academyId: scope === "tenant" ? normalizeAcademyId(args.academyId) : null })) } as ToolResult;
         }
         const params = Array.isArray(args.params) ? (args.params as Array<string | number | boolean | null>) : [];
         const answer = await queries.run({
-          companyId: context.companyId, actor, academyId: normalizeAcademyId(args.academyId), scope: "tenant",
+          companyId: context.companyId, databaseId, actor, academyId: normalizeAcademyId(args.academyId), scope: "tenant",
           sql: String(args.sql ?? ""), params, tool: "osarh_db_query",
         });
         return { ...answer } as ToolResult;
