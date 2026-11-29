@@ -4590,6 +4590,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/{companyId}/chats/{chatKey}",
+  tags: ["issues"],
+  summary: "Get one chat with its sessions and filed requests",
+  description: "Board-only. Returns one chat (a channel's group or contact) with its conversation sessions, each session's task, and the issue and feature requests filed for it. Only tasks the caller may read are included.",
+  request: { params: z.object({ companyId: z.string(), chatKey: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/inbox/mine",
   tags: ["issues"],
   summary: "Get the board user's initial Mine inbox and required task context",
