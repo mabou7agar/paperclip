@@ -110,7 +110,7 @@ describe("customer-facing messages", () => {
     expect(customerAgentGuidance()).toContain("academy_info");
     expect(customerAgentGuidance()).toContain("file_customer_request");
     expect(customerAgentGuidance()).toContain("academy_action");
-    expect(customerAgentGuidance()).toMatch(/owner's own next reply/);
+    expect(customerAgentGuidance()).toMatch(/owner's own plain yes/);
     expect(customerAgentGuidance()).not.toMatch(/Herm[ae]s/i);
   });
 });

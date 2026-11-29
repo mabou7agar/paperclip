@@ -56,8 +56,8 @@ export const ACADEMY_ACTION_TOOL = {
   name: "academy_action",
   description:
     "Read or change this conversation's academy settings. action 'list': current values (anyone may ask). " +
-    "action 'request': the academy's verified owner asks to change one setting; returns a confirmationId and the exact question to ask the owner. " +
-    "action 'confirm': only after the owner's own reply says yes, pass that confirmationId to apply the change. " +
+    "action 'request': the academy's verified owner asks to change one setting; the confirmation question is posted to the chat for you and a confirmationId is returned. " +
+    "action 'confirm': when the owner replies to that question, pass the confirmationId; the reply itself is checked (only a plain yes applies, no cancels). " +
     "setting: 'sms' (SMS sending), 'renewal_reminder_email', 'screenshot_detection', 'lesson_bottom_bar', 'search_hide_sub_categories', 'search_hide_most_ordered'. " +
     "Anyone else is refused; offer to file a request for the team instead.",
   inputSchema: {

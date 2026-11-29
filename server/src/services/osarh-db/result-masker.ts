@@ -1,4 +1,5 @@
 import type { OsarhDbCell } from "./sidecar-client.js";
+import { looksLikeBareInternationalPhone } from "./phone-numbers.js";
 
 /**
  * Masks customer data in query results before a model sees them. Identifiers,
@@ -27,7 +28,9 @@ export function maskValue(value: string): string {
     .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b/g, "[token]")
     .replace(/\b(?:sk|pk|rk|ghp|gho|xox[bpas])[-_][A-Za-z0-9_-]{16,}\b/g, "[token]")
     // Only phone-shaped numbers: a leading +, 00 or 0 and 9-14 more digits.
-    .replace(/(?<![\w.-])(?:\+|00|0)\d(?:[\s-]?\d){8,13}(?![\w.-])/gu, "[phone]");
+    .replace(/(?<![\w.-])(?:\+|00|0)\d(?:[\s-]?\d){8,13}(?![\w.-])/gu, "[phone]")
+    // Bare international numbers (10-15 digits, no prefix) that start with a known country code.
+    .replace(/(?<![\w.+-])\d{10,15}(?![\w.-])/gu, (digits) => (looksLikeBareInternationalPhone(digits) ? "[phone]" : digits));
 }
 
 export interface MaskedResult {

@@ -2856,7 +2856,9 @@ const osarhApiConnectionViewSchema = z.object({
   configured: z.boolean(),
   baseUrl: z.string().nullable(),
   token: z.object({ saved: z.boolean() }),
+  signingSecret: z.object({ saved: z.boolean() }),
   testAcademyId: z.string().nullable(),
+  defaultCountryCode: z.string(),
   lastTest: lastTestSchema,
   updatedAt: z.string().nullable(),
 });
@@ -2918,7 +2920,7 @@ const databaseRoutes: Array<{
   { method: "get", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:read", summary: "The company's OSARH platform API connection (base URL, whether a token is saved, test academy)",
     params: databaseCompanyParams, ok: osarhApiConnectionViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden } },
   { method: "put", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:configure", summary: "Save the OSARH platform API connection",
-    description: "The service token is write-only: stored as a company secret and never returned. Academy setting changes from chat use this connection.",
+    description: "The service token and the request signing secret are write-only: stored as company secrets and never returned. Changing the base URL to another origin requires both again in the same request and deletes the old ones. Academy setting changes from chat use this connection.",
     params: databaseCompanyParams, body: osarhApiConnectionSchema, ok: osarhApiConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable } },
   { method: "delete", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:configure", summary: "Remove the OSARH platform API connection and its token",
     params: databaseCompanyParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },

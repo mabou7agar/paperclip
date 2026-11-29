@@ -120,12 +120,14 @@ export const databaseConnectionsApi = {
     api.put<{ academyDataSourceId: string | null }>(`/companies/${companyId}/academy-data-source`, { databaseId }),
 };
 
-/** The company's OSARH platform API connection. The service token is never returned. */
+/** The company's OSARH platform API connection. The service token and signing secret are never returned. */
 export interface OsarhApiConnection {
   configured: boolean;
   baseUrl: string | null;
   token: { saved: boolean };
+  signingSecret: { saved: boolean };
   testAcademyId: string | null;
+  defaultCountryCode: string;
   lastTest: LastTest;
   updatedAt: string | null;
 }
@@ -134,7 +136,10 @@ export interface SaveOsarhApiConnectionInput {
   baseUrl?: string;
   token?: string;
   removeToken?: boolean;
+  signingSecret?: string;
+  removeSigningSecret?: boolean;
   testAcademyId?: string | null;
+  defaultCountryCode?: string | null;
 }
 
 export interface OsarhApiConnectionTestResult {

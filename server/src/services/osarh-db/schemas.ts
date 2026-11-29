@@ -46,10 +46,13 @@ export const pinHostKeySchema = z.object({ fingerprint: z.string().regex(/^SHA25
 
 export const academyDataSourceSchema = z.object({ databaseId: z.string().uuid().nullable() }).strict();
 
-/** OSARH platform API connection (base URL, service token, test academy). The token is write-only. */
+/** OSARH platform API connection (base URL, service token, signing secret, test academy, default country). Both secrets are write-only. */
 export const osarhApiConnectionSchema = z.object({
   baseUrl: z.string().trim().min(1).max(300).optional(),
   token: z.string().max(512).optional(),
   removeToken: z.boolean().optional(),
+  signingSecret: z.string().max(512).optional(),
+  removeSigningSecret: z.boolean().optional(),
   testAcademyId: z.string().trim().regex(/^(?:[1-9][0-9]{0,9})?$/).nullable().optional(),
+  defaultCountryCode: z.string().trim().regex(/^(?:\+?[1-9][0-9]{0,3})?$/).nullable().optional(),
 }).strict();

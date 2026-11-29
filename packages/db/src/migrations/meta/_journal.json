@@ -3263,6 +3263,13 @@
       "when": 1795606326144,
       "tag": "0467_company_osarh_api_connections",
       "breakpoints": true
+    },
+    {
+      "idx": 468,
+      "version": "7",
+      "when": 1795692726144,
+      "tag": "0468_osarh_api_signing_secret",
+      "breakpoints": true
     }
   ]
 }

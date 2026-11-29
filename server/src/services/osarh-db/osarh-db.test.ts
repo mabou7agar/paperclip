@@ -5,6 +5,7 @@ import { maskResult, maskValue } from "./result-masker.js";
 import { generateEd25519SshKey, inspectSshPrivateKey, sshPublicKeyFingerprint } from "./ssh-keys.js";
 import { normalizeAcademyId, sqlFingerprint, tenantDatabaseName, OsarhQueryError } from "./queries.js";
 import { featuresAnswer, statusAnswer, subscriptionAnswer, ACADEMY_INFO_SQL } from "./academy-info.js";
+import { OWNER_LOOKUP_SQL } from "./owner-verification.js";
 import { DEFAULT_TENANT_DATABASE_PATTERN, normalizeDatabaseSettings, serverChainProblem, testFailureMessage, toDatabaseConnectionView } from "./connections.js";
 import { assertServerRoute, toServerView } from "./servers.js";
 import { unknownAcademyAnswer } from "./academy-info.js";
@@ -64,6 +65,18 @@ describe("read-only SQL guard", () => {
     expect(() => check(ACADEMY_INFO_SQL.smsSettings)).not.toThrow();
   });
 
+  it("rejects variables and account, server or connection introspection", () => {
+    for (const sql of [
+      "SELECT @@version", "SELECT @@global.hostname", "SELECT @x", "SELECT id FROM users WHERE email LIKE '%@example.com'",
+      "SELECT user()", "SELECT USER ()", "SELECT version()", "SELECT database()", "SELECT schema()", "SELECT current_user()",
+      "SELECT current_user", "SELECT session_user()", "SELECT system_user()", "SELECT connection_id()",
+    ]) {
+      expect(() => check(sql), sql).toThrow(expect.objectContaining({ code: "sql_introspection" }));
+    }
+    expect(check("SELECT u.user_id, u.version, w.database_name FROM users u JOIN websites w ON w.id = u.website_id")).toBeTruthy();
+    expect(() => assertReadOnlyScopedSql(OWNER_LOOKUP_SQL, { database: "osarh_platform", isOtherDatabase: isOther })).not.toThrow();
+  });
+
   it("caps rows at the configured limit plus one", () => {
     expect(boundedSql("SELECT 1", 50)).toBe("SELECT * FROM (SELECT 1) AS bounded_rows LIMIT 51");
     expect(boundedSql("SELECT 1", 500)).toBe("SELECT * FROM (SELECT 1) AS bounded_rows LIMIT 51");
@@ -84,6 +97,15 @@ describe("result masking", () => {
     }, ["academy_name"]);
     expect(masked.maskedColumns).toEqual(["name", "email"]);
     expect(masked.rows[0]).toEqual([7, "[masked]", "Testing Academy", "[masked]", "120.50", "8f3a9c2e7b1d4e6f8a0b2c4d6e8f0a1b3c5d7e9f", "2026-09-25 12:30:00", "mail [email] or call [phone]"]);
+  });
+
+  it("masks bare international numbers with a known country code, but not ids, timestamps or dates", () => {
+    expect(maskValue("call 966501234567 or 971501234567")).toBe("call [phone] or [phone]");
+    expect(maskValue("owner 201001234567")).toBe("owner [phone]");
+    expect(maskValue("uae 9715012345678")).toBe("uae [phone]");
+    // Epoch milliseconds, a compact date and plain ids stay readable.
+    expect(maskValue("at 1795519926144 on 20261129103000 id 4815162342")).toBe("at 1795519926144 on 20261129103000 id 4815162342");
+    expect(maskValue("order 966")).toBe("order 966");
   });
 
   it("keeps Arabic text intact and masks localized person names", () => {

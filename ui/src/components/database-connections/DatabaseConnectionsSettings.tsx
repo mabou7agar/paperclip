@@ -531,18 +531,22 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
   const [testAcademyId, setTestAcademyId] = useState("");
   const [token, setToken] = useState("");
   const [replacingToken, setReplacingToken] = useState(false);
+  const [signingSecret, setSigningSecret] = useState("");
+  const [replacingSigningSecret, setReplacingSigningSecret] = useState(false);
+  const [countryCode, setCountryCode] = useState("966");
   const [test, setTest] = useState<OsarhApiConnectionTestResult | null>(null);
   const current: OsarhApiConnection | undefined = connection.data;
 
   useEffect(() => {
     setBaseUrl(current?.baseUrl ?? "");
     setTestAcademyId(current?.testAcademyId ?? "");
-  }, [current?.baseUrl, current?.testAcademyId]);
+    setCountryCode(current?.defaultCountryCode ?? "966");
+  }, [current?.baseUrl, current?.testAcademyId, current?.defaultCountryCode]);
 
   const refresh = () => void queryClient.invalidateQueries({ queryKey: queryKeys.databaseConnections.osarhApi(companyId) });
   const save = useMutation({
     mutationFn: (input: Parameters<typeof osarhApiConnectionApi.save>[1]) => osarhApiConnectionApi.save(companyId, input),
-    onSuccess: () => { setToken(""); setReplacingToken(false); refresh(); },
+    onSuccess: () => { setToken(""); setReplacingToken(false); setSigningSecret(""); setReplacingSigningSecret(false); refresh(); },
     onError: onError("Couldn’t save the OSARH API connection"),
   });
   const runTest = useMutation({
@@ -557,13 +561,15 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
   });
   const busy = save.isPending || runTest.isPending || remove.isPending;
   const exists = Boolean(current?.baseUrl);
+  const originOf = (value: string | null | undefined) => { try { return value ? new URL(value.trim()).origin : null; } catch { return null; } };
+  const originChanged = exists && originOf(baseUrl) !== originOf(current?.baseUrl);
 
   return (
     <div className="space-y-3">
       <div>
         <h3 className="text-sm font-semibold">OSARH API</h3>
         <p className="text-xs text-muted-foreground">
-          The platform’s internal endpoint. Customer support uses it to change an academy’s allowed settings after the academy owner confirms. The service token is stored encrypted and never shown again.
+          The platform’s internal endpoint. Customer support uses it to change an academy’s allowed settings after the academy owner confirms. The service token and the signing secret are stored encrypted and never shown again.
         </p>
       </div>
       <div className="space-y-3 rounded-md border border-border p-3">
@@ -574,10 +580,16 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
           <Field label="Test academy id" hint="An academy the Test button reads.">
             <Input inputMode="numeric" value={testAcademyId} onChange={(event) => setTestAcademyId(event.target.value)} />
           </Field>
+          <Field label="Default country code" hint="Country of owner phone numbers saved without a country code.">
+            <Input inputMode="numeric" value={countryCode} onChange={(event) => setCountryCode(event.target.value)} />
+          </Field>
         </div>
+        {originChanged && (
+          <p className="text-xs text-muted-foreground">The base URL points to a new server: enter a new service token and signing secret before saving.</p>
+        )}
         <div className="space-y-2 rounded-md border border-border p-3">
           <div className="text-xs font-medium">Service token</div>
-          {current?.token.saved && !replacingToken ? (
+          {current?.token.saved && !replacingToken && !originChanged ? (
             <div className="flex items-center gap-2 text-xs">
               <span>Saved.</span>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => setReplacingToken(true)}>Replace</Button>
@@ -590,11 +602,28 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
             </div>
           )}
         </div>
+        <div className="space-y-2 rounded-md border border-border p-3">
+          <div className="text-xs font-medium">Signing secret</div>
+          {current?.signingSecret.saved && !replacingSigningSecret && !originChanged ? (
+            <div className="flex items-center gap-2 text-xs">
+              <span>Saved.</span>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => setReplacingSigningSecret(true)}>Replace</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => save.mutate({ removeSigningSecret: true })}>Remove</Button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <Input type="password" autoComplete="new-password" aria-label="OSARH API signing secret" value={signingSecret} onChange={(event) => setSigningSecret(event.target.value)} />
+              {replacingSigningSecret && <Button size="sm" variant="ghost" onClick={() => { setReplacingSigningSecret(false); setSigningSecret(""); }}>Cancel</Button>}
+            </div>
+          )}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" disabled={busy} onClick={() => save.mutate({
             baseUrl: baseUrl.trim(),
             testAcademyId: testAcademyId.trim() || null,
+            defaultCountryCode: countryCode.trim() || null,
             ...(token ? { token } : {}),
+            ...(signingSecret ? { signingSecret } : {}),
           })}>
             Save
           </Button>
