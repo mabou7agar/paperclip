@@ -6,11 +6,14 @@
  *
  * A run is "restricted-safe" when its agent is restricted and every allowed
  * tool is one of the customer tools below. Such a run touches nothing but the
- * conversation's own academy facts and filing a request, so a customer-sourced
+ * conversation's own academy: its facts, filing a request, and academy_action,
+ * whose changes are limited to an allow-list of settings, only for the
+ * academy's verified owner after the owner's own confirmation, and applied by
+ * the OSARH API (which checks the owner again). So a customer-sourced
  * (low-trust) run may start without a sandbox. Everything else keeps the
  * sandbox requirement.
  */
-export const RESTRICTED_SAFE_TOOL_NAMES: ReadonlySet<string> = new Set(["academy_info", "file_customer_request"]);
+export const RESTRICTED_SAFE_TOOL_NAMES: ReadonlySet<string> = new Set(["academy_info", "file_customer_request", "academy_action"]);
 export const RESTRICTED_TOOL_ADAPTERS: ReadonlySet<string> = new Set(["claude_local"]);
 const TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 

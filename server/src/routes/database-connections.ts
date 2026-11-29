@@ -3,16 +3,18 @@ import type { Db } from "@paperclipai/db";
 import { validate } from "../middleware/validate.js";
 import {
   academyDataSourceSchema,
+  osarhApiConnectionSchema,
   createDatabaseConnectionSchema,
   createServerSchema,
   pinHostKeySchema,
   updateDatabaseConnectionSchema,
   updateServerSchema,
 } from "../services/osarh-db/schemas.js";
-export { academyDataSourceSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema };
+export { academyDataSourceSchema, osarhApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema };
 import { assertBoard } from "./authz.js";
 import { connectionManagementGuard, connectionRequestUserId } from "./connection-management-authz.js";
 import type { DatabaseConnectionService } from "../services/osarh-db/connections.js";
+import type { OsarhApiConnectionService } from "../services/osarh-db/osarh-api.js";
 import { verifyOsarhDbSignature, OSARH_DB_SIGNATURE_HEADER, OSARH_DB_TIMESTAMP_HEADER } from "../services/osarh-db/signature.js";
 import { optionalOsarhDbSidecarConfig } from "../services/osarh-db/sidecar-config.js";
 import { logger } from "../middleware/logger.js";
@@ -28,7 +30,10 @@ type RouteConnections = Pick<DatabaseConnectionService,
  * Responses never carry a secret value: a saved secret shows as "saved", a
  * generated key shows only its public half.
  */
-export function databaseConnectionRoutes(db: Db, options: { connections: RouteConnections }) {
+export function databaseConnectionRoutes(db: Db, options: {
+  connections: RouteConnections;
+  osarhApi?: Pick<OsarhApiConnectionService, "view" | "save" | "remove" | "test"> | null;
+}) {
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "tool");
   const peopleOnly = (req: Request, _res: Response, next: NextFunction) => { assertBoard(req); next(); };
@@ -89,6 +94,23 @@ export function databaseConnectionRoutes(db: Db, options: { connections: RouteCo
   router.put("/companies/:companyId/academy-data-source", ...configure("PUT /companies/:companyId/academy-data-source"), validate(academyDataSourceSchema), async (req, res) => {
     res.json(await connections.setAcademyDataSource(companyId(req), req.body.databaseId, userId(req)));
   });
+
+  // OSARH API: base URL and service token for owner-confirmed academy setting changes. The token is never returned.
+  const { osarhApi } = options;
+  if (osarhApi) {
+    router.get("/companies/:companyId/osarh-api-connection", ...read("GET /companies/:companyId/osarh-api-connection"), async (req, res) => {
+      res.json(await osarhApi.view(companyId(req)));
+    });
+    router.put("/companies/:companyId/osarh-api-connection", ...configure("PUT /companies/:companyId/osarh-api-connection"), validate(osarhApiConnectionSchema), async (req, res) => {
+      res.json(await osarhApi.save(companyId(req), req.body, userId(req)));
+    });
+    router.delete("/companies/:companyId/osarh-api-connection", ...configure("DELETE /companies/:companyId/osarh-api-connection"), async (req, res) => {
+      res.json(await osarhApi.remove(companyId(req), userId(req)));
+    });
+    router.post("/companies/:companyId/osarh-api-connection/test", ...configure("POST /companies/:companyId/osarh-api-connection/test"), async (req, res) => {
+      res.json(await osarhApi.test(companyId(req), userId(req)));
+    });
+  }
 
   return router;
 }

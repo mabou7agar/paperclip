@@ -119,3 +119,36 @@ export const databaseConnectionsApi = {
   setAcademyDataSource: (companyId: string, databaseId: string | null) =>
     api.put<{ academyDataSourceId: string | null }>(`/companies/${companyId}/academy-data-source`, { databaseId }),
 };
+
+/** The company's OSARH platform API connection. The service token is never returned. */
+export interface OsarhApiConnection {
+  configured: boolean;
+  baseUrl: string | null;
+  token: { saved: boolean };
+  testAcademyId: string | null;
+  lastTest: LastTest;
+  updatedAt: string | null;
+}
+
+export interface SaveOsarhApiConnectionInput {
+  baseUrl?: string;
+  token?: string;
+  removeToken?: boolean;
+  testAcademyId?: string | null;
+}
+
+export interface OsarhApiConnectionTestResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  settingsCount: number | null;
+}
+
+const osarhApi = (companyId: string) => `/companies/${companyId}/osarh-api-connection`;
+
+export const osarhApiConnectionApi = {
+  get: (companyId: string) => api.get<OsarhApiConnection>(osarhApi(companyId)),
+  save: (companyId: string, input: SaveOsarhApiConnectionInput) => api.put<OsarhApiConnection>(osarhApi(companyId), input),
+  remove: (companyId: string) => api.delete<{ removed: boolean }>(osarhApi(companyId)),
+  test: (companyId: string) => api.post<OsarhApiConnectionTestResult>(`${osarhApi(companyId)}/test`, {}),
+};

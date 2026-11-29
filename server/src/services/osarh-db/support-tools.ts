@@ -16,7 +16,7 @@ import { projectToolContext } from "../project-tool-context.js";
 import { isRestrictedCustomerAgent, restrictedToolAllowList } from "../restricted-agents.js";
 
 /** Tools a customer-facing (restricted) agent may hold. */
-export const CUSTOMER_TOOL_NAMES = ["academy_info", "file_customer_request"] as const;
+export const CUSTOMER_TOOL_NAMES = ["academy_info", "file_customer_request", "academy_action"] as const;
 export type CustomerToolName = (typeof CUSTOMER_TOOL_NAMES)[number];
 /** Tools for linked staff agents an admin granted database access. */
 export const STAFF_DATABASE_TOOL_NAMES = ["osarh_db_query", "osarh_db_schema", "academy_info"] as const;
@@ -48,6 +48,27 @@ export const FILE_CUSTOMER_REQUEST_TOOL = {
       details: { type: "string", minLength: 1, maxLength: 4000 },
     },
     required: ["kind", "title", "details"],
+    additionalProperties: false,
+  },
+} as const;
+
+export const ACADEMY_ACTION_TOOL = {
+  name: "academy_action",
+  description:
+    "Read or change this conversation's academy settings. action 'list': current values (anyone may ask). " +
+    "action 'request': the academy's verified owner asks to change one setting; returns a confirmationId and the exact question to ask the owner. " +
+    "action 'confirm': only after the owner's own reply says yes, pass that confirmationId to apply the change. " +
+    "setting: 'sms' (SMS sending), 'renewal_reminder_email', 'screenshot_detection', 'lesson_bottom_bar', 'search_hide_sub_categories', 'search_hide_most_ordered'. " +
+    "Anyone else is refused; offer to file a request for the team instead.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["list", "request", "confirm"] },
+      setting: { type: "string", enum: ["sms", "renewal_reminder_email", "screenshot_detection", "lesson_bottom_bar", "search_hide_sub_categories", "search_hide_most_ordered"] },
+      value: { type: "boolean" },
+      confirmationId: { type: "string", pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    },
+    required: ["action"],
     additionalProperties: false,
   },
 } as const;
@@ -117,6 +138,15 @@ export interface SupportToolContext {
   } | null;
   clientGroup: ChatClientGroupClient | null;
   wakeCommentId: string | null;
+  /** Every comment that woke the run, oldest first (absent in older callers: then only wakeCommentId). */
+  wakeCommentIds?: string[];
+}
+
+function wakeCommentIdsFrom(snapshot: Record<string, unknown> | null | undefined): string[] {
+  if (!snapshot) return [];
+  const ids = Array.isArray(snapshot.wakeCommentIds) ? snapshot.wakeCommentIds.filter((id): id is string => typeof id === "string") : [];
+  const single = wakeCommentIdFrom(snapshot);
+  return [...new Set(single && !ids.includes(single) ? [...ids, single] : ids)].slice(-50);
 }
 
 function wakeCommentIdFrom(snapshot: Record<string, unknown> | null | undefined): string | null {
@@ -199,6 +229,7 @@ export async function supportToolContext(db: Db, actor: Request["actor"]): Promi
       : null,
     clientGroup,
     wakeCommentId: wakeCommentIdFrom(runRow?.contextSnapshot as Record<string, unknown> | null),
+    wakeCommentIds: wakeCommentIdsFrom(runRow?.contextSnapshot as Record<string, unknown> | null),
   };
 }
 

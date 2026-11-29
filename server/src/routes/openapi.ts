@@ -1,4 +1,4 @@
-import { academyDataSourceSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema } from "../services/osarh-db/schemas.js";
+import { academyDataSourceSchema, osarhApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema } from "../services/osarh-db/schemas.js";
 import { monitoringPolicySchema } from "@paperclipai/shared";
 import { quotaRecoveryRequestSchema, usageHealthPolicySchema, usageHealthQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -2852,6 +2852,14 @@ const databaseConnectionViewSchema = z.object({
   updatedAt: z.string(),
 });
 const databaseCompanyParams = z.object({ companyId: z.string().uuid() });
+const osarhApiConnectionViewSchema = z.object({
+  configured: z.boolean(),
+  baseUrl: z.string().nullable(),
+  token: z.object({ saved: z.boolean() }),
+  testAcademyId: z.string().nullable(),
+  lastTest: lastTestSchema,
+  updatedAt: z.string().nullable(),
+});
 const databaseServerParams = z.object({ companyId: z.string().uuid(), serverId: z.string().uuid() });
 const databaseConnectionParams = z.object({ companyId: z.string().uuid(), databaseId: z.string().uuid() });
 const databaseConnectionNote = "Requires connection-management access; people only. Secret values (a server's SSH private key, a database password) are stored encrypted as company secrets and never returned: a saved secret shows as saved, a generated key only by its public half.";
@@ -2907,6 +2915,15 @@ const databaseRoutes: Array<{
   { method: "put", path: "/api/companies/{companyId}/academy-data-source", action: "connections:configure", summary: "Choose the database the customer tools read (null unsets it)",
     description: "With no academy data source, customer tools answer \"unknown\".",
     params: databaseCompanyParams, body: academyDataSourceSchema, ok: z.object({ academyDataSourceId: z.string().uuid().nullable() }), errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+  { method: "get", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:read", summary: "The company's OSARH platform API connection (base URL, whether a token is saved, test academy)",
+    params: databaseCompanyParams, ok: osarhApiConnectionViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "put", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:configure", summary: "Save the OSARH platform API connection",
+    description: "The service token is write-only: stored as a company secret and never returned. Academy setting changes from chat use this connection.",
+    params: databaseCompanyParams, body: osarhApiConnectionSchema, ok: osarhApiConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:configure", summary: "Remove the OSARH platform API connection and its token",
+    params: databaseCompanyParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "post", path: "/api/companies/{companyId}/osarh-api-connection/test", action: "connections:configure", summary: "Test the OSARH platform API connection (reads the test academy's self-service settings)",
+    params: databaseCompanyParams, ok: z.object({ ok: z.boolean(), code: z.string(), message: z.string(), settingsCount: z.number().int().nullable() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
 ];
 
 for (const route of databaseRoutes) {
@@ -4568,6 +4585,16 @@ registry.registerPath({
   summary: "List the current board user's agent conversations",
   description: "Requires Agent Chat to be enabled. Returns accessible conversations in the company, ordered by most recent activity. Each agent has one conversation per user.",
   request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/chats/{chatKey}",
+  tags: ["issues"],
+  summary: "Get one chat with its sessions and filed requests",
+  description: "Board-only. Returns one chat (a channel's group or contact) with its conversation sessions, each session's task, and the issue and feature requests filed for it. Only tasks the caller may read are included.",
+  request: { params: z.object({ companyId: z.string(), chatKey: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
@@ -11569,7 +11596,7 @@ registerCurrentRoute({
   method: "post",
   path: "/api/mcp/customer-tools",
   tags: ["projects"],
-  summary: "Customer tools (academy_info, file_customer_request) for a restricted agent's run",
+  summary: "Customer tools (academy_info, file_customer_request, academy_action) for a restricted agent's run",
   description: "Run-token only. Tools are limited to the agent's restrictedTools allow list; the academy is the conversation's client group, never an argument.",
   body: z.object({
     jsonrpc: z.literal("2.0"),
