@@ -403,6 +403,10 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    // The quiet-chat sweep reads active conversations by last activity.
+    index("chat_conversations_quiet_close_idx").on(table.lastActivityAt)
+      .where(sql`${table.state} = 'active'`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,
@@ -641,6 +645,8 @@ export const chatMessageLinks = pgTable(
       table.conversationId,
       table.providerMessageId,
     ),
+    // The latest chat message of a conversation (quiet-chat sweep).
+    index("chat_message_links_conversation_created_idx").on(table.conversationId, table.createdAt).concurrently(),
     foreignKey({
       columns: [table.companyId, table.conversationId],
       foreignColumns: [chatConversations.companyId, chatConversations.id],

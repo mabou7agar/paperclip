@@ -3249,6 +3249,13 @@
       "when": 1795433526144,
       "tag": "0465_external_servers_and_databases",
       "breakpoints": true
+    },
+    {
+      "idx": 466,
+      "version": "7",
+      "when": 1795519926144,
+      "tag": "0466_chat_quiet_close_indexes",
+      "breakpoints": true
     }
   ]
 }

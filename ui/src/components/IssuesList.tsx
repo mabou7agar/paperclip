@@ -473,6 +473,9 @@ interface IssuesListProps {
   initialStatuses?: string[];
   routineTasksOnly?: boolean;
   onRoutineTasksOnlyChange?: (checked: boolean) => void;
+  /** The Tasks URL owns "Show chats"; chat tasks are hidden unless it is on. */
+  showChats?: boolean;
+  onShowChatsChange?: (checked: boolean) => void;
   /** URL sorting overrides the saved collection preference when supplied. */
   sort?: IssueSort;
   onSortChange?: (sort: IssueSort) => void;
@@ -726,6 +729,8 @@ function StreamlinedIssuesList({
   initialStatuses,
   routineTasksOnly,
   onRoutineTasksOnlyChange,
+  showChats,
+  onShowChatsChange,
   sort,
   onSortChange,
   initialSearch,
@@ -828,7 +833,8 @@ function StreamlinedIssuesList({
     ...savedViewState,
     ...sort,
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
-  }), [savedViewState, sort, routineTasksOnly]);
+    ...(showChats === undefined ? {} : { showChats }),
+  }), [savedViewState, sort, routineTasksOnly, showChats]);
   const showAgentCreatedTasks = useShowAgentCreatedTasks(selectedCompanyId, viewStateKey);
   useEffect(() => {
     if (!enableAgentCreatedVisibilityFilter) return;
@@ -885,6 +891,7 @@ function StreamlinedIssuesList({
 
   const updateView = useCallback((patch: Partial<IssueViewState>) => {
     if (patch.routineTasksOnly !== undefined) onRoutineTasksOnlyChange?.(patch.routineTasksOnly);
+    if (patch.showChats !== undefined) onShowChatsChange?.(patch.showChats);
     if (patch.sortField !== undefined || patch.sortDir !== undefined) {
       onSortChange?.({
         sortField: patch.sortField ?? viewState.sortField,
@@ -906,6 +913,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
     onRoutineTasksOnlyChange,
+    onShowChatsChange,
     onSortChange,
     sort,
     viewState.sortField,
@@ -1983,6 +1991,7 @@ function StreamlinedIssuesList({
 
           <IssueFiltersPopover
             enableRoutineTasksFilter={routineTasksOnly !== undefined}
+            enableChatsFilter={showChats !== undefined}
             state={viewState}
             onChange={updateView}
             buttonVariant="outline"

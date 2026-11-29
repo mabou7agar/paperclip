@@ -38,6 +38,8 @@ export type IssueFilterState = {
   externalObjectStatuses: string[];
   showAgentCreatedTasks: boolean;
   routineTasksOnly?: boolean;
+  /** Tasks that back chat conversations are hidden unless this is on. */
+  showChats?: boolean;
 };
 
 export const defaultIssueFilterState: IssueFilterState = {
@@ -52,6 +54,7 @@ export const defaultIssueFilterState: IssueFilterState = {
   externalObjectStatuses: [],
   showAgentCreatedTasks: false,
   routineTasksOnly: false,
+  showChats: false,
 };
 
 export const externalObjectFilterOrder = [
@@ -121,6 +124,7 @@ export function normalizeIssueFilterState(value: unknown): IssueFilterState {
     externalObjectStatuses: normalizeIssueFilterValueArray(candidate.externalObjectStatuses),
     showAgentCreatedTasks: candidate.showAgentCreatedTasks === true,
     routineTasksOnly: candidate.routineTasksOnly === true,
+    showChats: candidate.showChats === true,
   };
 }
 
@@ -213,6 +217,18 @@ function issueMatchesExternalObjectStatusFilter(
   }
 }
 
+/** Tasks that back a chat conversation (Telegram, WhatsApp, Slack and other chats). */
+export const CHAT_TASK_ORIGIN_KIND = "chat_channel";
+
+export function isChatTask(issue: Pick<Issue, "originKind">): boolean {
+  return issue.originKind === CHAT_TASK_ORIGIN_KIND;
+}
+
+/** Chat visibility for collection reads: hidden unless "Show chats" is on. */
+export function issueChatRequestFilters(state: Pick<IssueFilterState, "showChats">) {
+  return state.showChats ? { includeChats: true } : { excludeChats: true };
+}
+
 /** Keep creation visibility and routine origin consistent across collection reads. */
 export function issueCreationRequestFilters(
   state: Pick<IssueFilterState, "routineTasksOnly" | "showAgentCreatedTasks">,
@@ -242,7 +258,7 @@ export function applyIssueFilters(
     result = result.filter((issue) => issue.originKind === "routine_execution");
   }
   if (enableAgentCreatedVisibilityFilter && !state.showAgentCreatedTasks && !state.routineTasksOnly) {
-    result = result.filter((issue) => !isAgentCreatedIssue(issue));
+    result = result.filter((issue) => !isAgentCreatedIssue(issue) || (state.showChats === true && isChatTask(issue)));
   }
   if (state.statuses.length > 0) result = result.filter((issue) => state.statuses.includes(issue.displayStatus ?? issue.status));
   if (state.priorities.length > 0) result = result.filter((issue) => state.priorities.includes(issue.priority));
@@ -304,6 +320,7 @@ export function countActiveIssueFilters(
   if (state.workspaces.length > 0) count += 1;
   if (state.liveOnly) count += 1;
   if (state.routineTasksOnly) count += 1;
+  if (state.showChats) count += 1;
   if (state.externalObjectStatuses.length > 0) count += 1;
   if (enableAgentCreatedVisibilityFilter && state.showAgentCreatedTasks) count += 1;
   return count;

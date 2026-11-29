@@ -181,6 +181,8 @@ export interface ChatEndpoint {
     customerAgentId?: string | null;
     /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
     customerRequestAssigneeAgentId?: string | null;
+    /** Minutes after which a quiet chat closes silently; 0 means off. */
+    quietChatCloseMinutes?: number;
   };
 }
 
@@ -221,6 +223,11 @@ function rows<T>(response: ListResponse<T>): T[] {
 }
 
 export const chatEndpointsApi = {
+  /** The Chats view: one row per chat (group, thread or direct contact). */
+  listChats: (companyId: string) =>
+    api.get<import("@paperclipai/shared").ChatSummaryRow[]>(`/companies/${companyId}/chats`),
+  chatDetail: (companyId: string, chatKey: string) =>
+    api.get<import("@paperclipai/shared").ChatDetail>(`/companies/${companyId}/chats/${encodeURIComponent(chatKey)}`),
   list: async (companyId: string) =>
     rows(
       await api.get<ListResponse<ChatEndpoint>>(

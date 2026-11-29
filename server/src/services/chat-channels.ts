@@ -15,6 +15,8 @@ import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js
 import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messages.js";
 import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
+import { chatConversationNeedsAgentRollover, supersedeChatConversation } from "./chat-channels/inbound/agent-rollover.js";
+import { buildChatSessionMemory, withChatSessionMemory } from "./chat-channels/session-memory.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
 import { prepareDiscordRuntimeCommand } from "./chat-channels/discord/runtime-commands.js";
@@ -2263,6 +2265,32 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           customerSender: !taskUserId,
           isDirectMessage: thread.isDM,
         });
+        // A bound task keeps its agent. When routing now picks another agent
+        // (customer agent set, changed or removed, or the channel's agent
+        // changed), close this conversation and its task silently and start
+        // the next session for the routed agent. Native threads too: the next
+        // generation of the same thread is found first on later messages.
+        let rolledOver = false;
+        if (conversation) {
+          const boundIssue = existingIssue?.id === conversation.issueId
+            ? existingIssue
+            : await taskTx.select().from(issues).where(and(eq(issues.id, conversation.issueId), eq(issues.companyId, taskEndpoint.companyId))).then((rows) => rows[0] ?? null);
+          if (boundIssue && chatConversationNeedsAgentRollover(boundIssue, taskAgentId, taskEndpoint.provider)) {
+            await supersedeChatConversation(taskTx, issuesSvc, {
+              companyId: taskEndpoint.companyId,
+              endpointId: endpoint.id,
+              conversationId: conversation.id,
+              issueId: boundIssue.id,
+              issueStatus: boundIssue.status,
+              previousAgentId: boundIssue.assigneeAgentId,
+              routedAgentId: taskAgentId,
+              actorUserId: taskUserId ?? taskEndpoint.sponsorUserId,
+              activityPublications: inboundActivityPublications,
+            });
+            conversation = null;
+            rolledOver = true;
+          }
+        }
         if (conversation) {
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: conversation.issueId });
         }
@@ -2283,9 +2311,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             actor: { type: "agent", agentId: taskEndpoint.assignedAgentId, companyId: taskEndpoint.companyId, onBehalfOfUserId: responsibleUserId, source: "agent_key" },
             defaults: executionDefaults,
           }, taskTx);
-          const sessionGeneration = isLinear
+          const sessionGeneration = isLinear || rolledOver
             ? (latestConversation?.sessionGeneration ?? 0) + 1
             : 1;
+          // A later session of the same chat gets a short summary of the
+          // chat's recent sessions (this chat only; published replies only).
+          const sessionMemory = latestConversation && latestConversation.sessionGeneration > 0
+            ? await buildChatSessionMemory(taskTx, {
+                companyId: endpoint.companyId,
+                endpointId: endpoint.id,
+                externalConversationId: thread.channelId,
+                externalThreadId: thread.id,
+              })
+            : null;
           const issue = await issuesSvc.create(
             taskEndpoint.companyId,
             {
@@ -2322,13 +2360,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               externalLabel: resource.label,
               providerUrl,
               isDirectMessage: thread.isDM,
-              communicationGuidance: buildChatCommunicationGuidance({
+              communicationGuidance: withChatSessionMemory(buildChatCommunicationGuidance({
                 provider: taskEndpoint.provider,
                 isDirectMessage: thread.isDM,
                 communicationInstructions: taskEndpoint.communicationInstructions,
                 customer: (taskEndpoint.provider === "whatsapp" || clientGroup !== null) && !taskUserId,
                 clientGroup,
-              }),
+              }), sessionMemory),
               state: "active",
               lastActivityAt: new Date(),
             })
@@ -2360,11 +2398,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(eq(issues.id, conversation.issueId))
                 .then((rows) => rows[0] ?? null);
         if (!issue) throw notFound("Bound task not found");
-        // A conversation that started before the customer agent was set moves to it.
-        if (taskAgentId !== taskEndpoint.assignedAgentId && issue.assigneeAgentId !== taskAgentId) {
-          await issuesSvc.update(issue.id, { assigneeAgentId: taskAgentId, actorUserId: taskUserId ?? taskEndpoint.sponsorUserId }, taskTx);
-          issue.assigneeAgentId = taskAgentId;
-        }
+        // Agent changes roll over above; a bound task is never reassigned.
         const githubAgentRequiresLowTrust = taskEndpoint.provider === "github" && await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint);
         if (!taskUserId || ((githubAutomatic || githubIssue) && !principalResolution.userId) || githubAgentRequiresLowTrust) {
           await applyChatTaskReviewContainment(taskTx, endpoint, issue);

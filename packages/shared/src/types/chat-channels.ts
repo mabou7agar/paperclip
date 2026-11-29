@@ -272,6 +272,11 @@ export interface ChatEndpointSetupState {
   customerAgentId?: string | null;
   /** Who receives filed customer requests; unset means the channel's assigned agent. */
   customerRequestAssigneeAgentId?: string | null;
+  /**
+   * Close a quiet chat after this many minutes without activity once the
+   * agent had the last word. Unset means the default (30); 0 means off.
+   */
+  quietChatCloseMinutes?: number;
 }
 
 /** The client (academy) staff introduced for a WhatsApp or Telegram group. */
@@ -427,6 +432,58 @@ export interface ChatConversation {
   lastActivityAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** One chat (a group, a thread, or a direct contact) made of short sessions. */
+export interface ChatSummaryRow {
+  /** Opaque key: endpoint, external conversation and external thread. */
+  key: string;
+  endpointId: string;
+  endpointName: string;
+  provider: ChatProvider;
+  externalConversationId: string;
+  externalThreadId: string;
+  label: string;
+  isDirectMessage: boolean;
+  /** The client (academy) of a client group, if any. */
+  academyName: string | null;
+  agentId: string | null;
+  agentName: string | null;
+  lastActivityAt: string | null;
+  /** The latest session's conversation state. */
+  state: ChatConversationState;
+  sessionCount: number;
+  openRequestCount: number;
+  latestIssueId: string;
+  latestIssueIdentifier: string | null;
+  latestIssueStatus: string | null;
+}
+
+export interface ChatSessionRow {
+  conversationId: string;
+  sessionGeneration: number;
+  state: ChatConversationState;
+  issueId: string;
+  issueIdentifier: string | null;
+  issueTitle: string | null;
+  issueStatus: string | null;
+  createdAt: string;
+  lastActivityAt: string | null;
+  closedAt: string | null;
+}
+
+export interface ChatLinkedRequestRow {
+  issueId: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface ChatDetail {
+  chat: ChatSummaryRow;
+  sessions: ChatSessionRow[];
+  requests: ChatLinkedRequestRow[];
 }
 
 export interface ChatDelivery {
@@ -611,6 +668,8 @@ export interface UpdateChatEndpointInput {
   customerAgentId?: string | null;
   /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
   customerRequestAssigneeAgentId?: string | null;
+  /** Close quiet chats after this many minutes (null turns it off). */
+  quietChatCloseMinutes?: number | null;
 }
 
 export interface ConfigureChatEndpointInput {
