@@ -9165,6 +9165,12 @@ export function issueRoutes(
       excludeRoutineExecutions:
         req.query.excludeRoutineExecutions === "true" ||
         req.query.excludeRoutineExecutions === "1",
+      excludeChats:
+        req.query.excludeChats === "true" ||
+        req.query.excludeChats === "1",
+      includeChats:
+        req.query.includeChats === "true" ||
+        req.query.includeChats === "1",
       includePluginOperations:
         req.query.includePluginOperations === "true" ||
         req.query.includePluginOperations === "1",
@@ -9341,6 +9347,12 @@ export function issueRoutes(
       excludeRoutineExecutions:
         req.query.excludeRoutineExecutions === "true" ||
         req.query.excludeRoutineExecutions === "1",
+      excludeChats:
+        req.query.excludeChats === "true" ||
+        req.query.excludeChats === "1",
+      includeChats:
+        req.query.includeChats === "true" ||
+        req.query.includeChats === "1",
       includePluginOperations:
         req.query.includePluginOperations === "true" ||
         req.query.includePluginOperations === "1",

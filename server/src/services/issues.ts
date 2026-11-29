@@ -1886,6 +1886,9 @@ export function parseStatusFilter(
     .filter(Boolean);
 }
 
+/** Tasks that back a chat conversation (Telegram, WhatsApp, Slack and other chats). */
+export const CHAT_TASK_ORIGIN_KIND = "chat_channel";
+
 export interface IssueFilters {
   attention?: "blocked";
   status?: string | readonly string[];
@@ -1924,6 +1927,17 @@ export interface IssueFilters {
   creationVisibilityUserId?: string;
   includeRoutineExecutions?: boolean;
   excludeRoutineExecutions?: boolean;
+  /**
+   * Opt-in: leave out tasks that back chat conversations (origin
+   * chat_channel). Human-facing default views set it; the API default and
+   * agent callers keep seeing chat tasks.
+   */
+  excludeChats?: boolean;
+  /**
+   * Opt-in: keep chat tasks even when agent-created tasks are hidden (chat
+   * tasks are not person-created). The UI's "Show chats" sets it.
+   */
+  includeChats?: boolean;
   includePluginOperations?: boolean;
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
@@ -6418,9 +6432,12 @@ function assertValidAssigneeAgentFilter(
 
 function creationVisibilityCondition(companyId: string, filters?: IssueFilters) {
   if (filters?.includeAgentCreatedTasks !== false) return undefined;
-  return filters.creationVisibilityUserId
+  const visible = filters.creationVisibilityUserId
     ? or(humanCreatedIssueCondition(), touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
     : humanCreatedIssueCondition();
+  return filters.includeChats && !filters.excludeChats
+    ? or(visible, eq(issues.originKind, CHAT_TASK_ORIGIN_KIND))!
+    : visible;
 }
 
 async function blockedInboxIssueConditions(
@@ -6554,6 +6571,9 @@ async function blockedInboxIssueConditions(
     !filters?.originId
   ) {
     conditions.push(ne(issues.originKind, "routine_execution"));
+  }
+  if (filters?.excludeChats && !filters?.originKind && !filters?.originId) {
+    conditions.push(ne(issues.originKind, CHAT_TASK_ORIGIN_KIND));
   }
 
   return { conditions, contextUserId };
@@ -8437,6 +8457,9 @@ export function issueService(db: Db) {
         !filters?.originId
       ) {
         conditions.push(ne(issues.originKind, "routine_execution"));
+      }
+      if (filters?.excludeChats && !filters?.originKind && !filters?.originId) {
+        conditions.push(ne(issues.originKind, CHAT_TASK_ORIGIN_KIND));
       }
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`-task_search.score`;

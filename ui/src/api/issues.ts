@@ -217,6 +217,10 @@ export type IssueListFilters = {
   includeAgentCreatedTasks?: boolean;
   includeParticipatedTasks?: boolean;
   includeRoutineExecutions?: boolean;
+  /** Leave out tasks that back chat conversations; human-facing views set it. */
+  excludeChats?: boolean;
+  /** Keep chat tasks even when agent-created tasks are hidden ("Show chats"). */
+  includeChats?: boolean;
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
@@ -265,6 +269,8 @@ function issueListSearchParams(filters?: IssueListFilters) {
     params.set("includeAgentCreatedTasks", String(filters.includeAgentCreatedTasks));
   if (filters?.includeRoutineExecutions)
     params.set("includeRoutineExecutions", "true");
+  if (filters?.excludeChats) params.set("excludeChats", "true");
+  if (filters?.includeChats) params.set("includeChats", "true");
   if (filters?.includeBlockedBy) params.set("includeBlockedBy", "true");
   if (filters?.includeBlockedInboxAttention)
     params.set("includeBlockedInboxAttention", "true");

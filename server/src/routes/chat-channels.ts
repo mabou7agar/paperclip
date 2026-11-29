@@ -43,6 +43,8 @@ import {
   type ChatChannelServiceOptions,
 } from "../services/chat-channels.js";
 import { accessService } from "../services/access.js";
+import { chatsViewService } from "../services/chat-channels/chats-view.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recordChatWebhookStage } from "../services/chat-webhook-diagnostics.js";
 import {
@@ -195,6 +197,23 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     await assertConnectionManager(req, endpoint.companyId);
     return true;
   }
+
+  // The Chats view: one row per chat (group, thread or direct contact) with
+  // its sessions. Human-facing; each row needs its latest task to be readable.
+  const chatsView = chatsViewService(db);
+  router.get("/companies/:companyId/chats", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const rawLimit = typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit) ? Number(req.query.limit) : undefined;
+    res.json(await chatsView.listChats(companyId, { readCondition: await issueReadSqlCondition(db, req.actor), limit: rawLimit }));
+  });
+  router.get("/companies/:companyId/chats/:chatKey", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    res.json(await chatsView.chatDetail(companyId, req.params.chatKey as string, { readCondition: await issueReadSqlCondition(db, req.actor) }));
+  });
 
   router.get("/companies/:companyId/chat-endpoints", managementGuard("connections:read", "GET /companies/:companyId/chat-endpoints"), async (req, res) => {
     assertBoardOrAgent(req);
