@@ -188,6 +188,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     throw forbidden("Missing permission: tools:manage_connections");
   }
 
+  async function assertRoleRoutingAdmin(req: ExpressRequest) {
+    assertBoard(req);
+    const endpoint = await service.get(endpointId(req));
+    assertCompanyAccess(req, endpoint.companyId);
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+    const membership = req.actor.memberships?.find((item) => item.companyId === endpoint.companyId);
+    if (membership?.status === "active" && ["owner", "admin"].includes(String(membership.membershipRole))) return;
+    throw forbidden("Only a company owner or admin can change role routing");
+  }
+
   async function assertEndpointManagementAccess(
     req: ExpressRequest,
     res: ExpressResponse,
@@ -450,6 +460,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     validate(updateChatEndpointSchema),
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
+      // Role routing decides who gets staff mode: people only, company owner or admin.
+      if (req.body.roleRouting !== undefined) await assertRoleRoutingAdmin(req);
       res.json(
         await service.update(endpointId(req), req.body, actorUserId(req), connectionRequestContext(req)),
       );

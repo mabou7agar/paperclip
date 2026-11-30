@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ChatClientGroup } from "@paperclipai/shared";
+import type { ChatClientGroup, ChatRoleRouting } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
 import { agentsApi } from "@/api/agents";
@@ -84,6 +85,7 @@ export function ChatClientGroupsSettings({ endpoint }: { endpoint: ChatEndpoint 
           </select>
         </label>
       </div>
+      <RoleRoutingEditor endpoint={endpoint} />
       {groups.isLoading ? (
         <p className="text-xs text-muted-foreground">Loading groups…</p>
       ) : list.length === 0 ? (
@@ -155,5 +157,69 @@ function ClientGroupRow({ endpointId, group }: { endpointId: string; group: Chat
         </form>
       )}
     </li>
+  );
+}
+
+const EMPTY_ROLE_ROUTING = { memberRoles: {}, routes: {}, supportGroupAgentId: null, databaseAdminAgentId: null };
+
+/**
+ * Role routing as JSON (owner or admin only; the server checks every agent
+ * and member): team members' chat roles, which roles' direct chats go to which
+ * agent in staff mode, the support group's agent and the database administrator.
+ */
+function RoleRoutingEditor({ endpoint }: { endpoint: ChatEndpoint }) {
+  const queryClient = useQueryClient();
+  const { pushToast } = useToast();
+  const stored = endpoint.setup?.roleRouting ?? null;
+  const [text, setText] = useState(() => JSON.stringify(stored ?? EMPTY_ROLE_ROUTING, null, 2));
+  const [error, setError] = useState<string | null>(null);
+  const save = useMutation({
+    // The server validates the shape, every agent and every member.
+    mutationFn: (roleRouting: unknown) => chatEndpointsApi.update(endpoint.id, { roleRouting: roleRouting as ChatRoleRouting | null }),
+    onSuccess: (next) => {
+      queryClient.setQueryData(queryKeys.chatEndpoints.detail(endpoint.id), next);
+      pushToast({ title: "Role routing saved", tone: "success" });
+    },
+    onError: (failure) => pushToast({ title: "Couldn’t save role routing", body: describeError(failure).body, tone: "error" }),
+  });
+  const submit = (value: unknown) => {
+    setError(null);
+    save.mutate(value);
+  };
+  return (
+    <details className="space-y-2 rounded-md border border-border p-3">
+      <summary className="cursor-pointer text-xs font-medium">Role routing {stored ? `(${Object.keys(stored.memberRoles).length} members, ${Object.keys(stored.routes).length} routes)` : "(off)"}</summary>
+      <p className="text-xs text-muted-foreground">
+        A linked team member’s direct chat goes to their role’s agent in staff mode; the support team group goes to its support agent
+        (default: the customer agent). Routes may use the channel’s agent or the customer agent. Owners and admins only.
+      </p>
+      <Textarea
+        aria-label="Role routing JSON"
+        className="min-h-48 font-mono text-xs"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+      />
+      {error && <p className="text-xs text-destructive">{error}</p>}
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          disabled={save.isPending}
+          onClick={() => {
+            try {
+              submit(JSON.parse(text));
+            } catch {
+              setError("This is not valid JSON.");
+            }
+          }}
+        >
+          Save
+        </Button>
+        {stored && (
+          <Button size="sm" variant="ghost" disabled={save.isPending} onClick={() => submit(null)}>
+            Turn off
+          </Button>
+        )}
+      </div>
+    </details>
   );
 }

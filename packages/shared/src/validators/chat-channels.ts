@@ -93,6 +93,24 @@ export const createChatEndpointSchema = z
     message: "Slack app details only apply to Slack connections", path: ["slackApp"],
   });
 
+/** A chat role: lower case letters, digits, _ or -, at most 32 (also usable in staffApproval.roles). */
+export const chatRoleSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
+
+/**
+ * Role routing (WhatsApp and Telegram), stored in the channel's setup. Owner
+ * or admin only. memberRoles keys are Paperclip user ids.
+ */
+export const chatRoleRoutingSchema = z
+  .object({
+    memberRoles: z.record(z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/), chatRoleSchema)
+      .refine((value) => Object.keys(value).length <= 500, { message: "At most 500 members" }),
+    routes: z.record(chatRoleSchema, z.object({ agentId: z.string().uuid(), mode: z.literal("staff") }).strict())
+      .refine((value) => Object.keys(value).length <= 32, { message: "At most 32 routes" }),
+    supportGroupAgentId: z.string().uuid().nullable().optional(),
+    databaseAdminAgentId: z.string().uuid().nullable().optional(),
+  })
+  .strict();
+
 export const updateChatEndpointSchema = z
   .object({
     executionDefaults: chatExecutionDefaultsSchema.nullable().optional(),
@@ -112,6 +130,7 @@ export const updateChatEndpointSchema = z
     answerClientGroups: z.boolean().optional(),
     customerAgentId: z.string().uuid().nullable().optional(),
     customerRequestAssigneeAgentId: z.string().uuid().nullable().optional(),
+    roleRouting: chatRoleRoutingSchema.nullable().optional(),
     quietChatCloseMinutes: z.number().int().min(0).max(10080).nullable().optional(),
   })
   .strict()

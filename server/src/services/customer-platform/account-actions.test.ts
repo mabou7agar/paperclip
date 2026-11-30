@@ -958,3 +958,86 @@ describe("a repeated yes after the question was answered", () => {
     expect(String((replay as { message: string }).message)).toContain("already reported");
   });
 });
+
+describe("staff mode (role-routed team chats)", () => {
+  const STAFF_PHONE = "201090608890";
+  const roleRouting = { memberRoles: { "team-sara": "support" }, routes: { support: { agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", mode: "staff" } } };
+  const CHAT_ROLE_PROFILE = resolvePlatformProfile({ ...PROFILE, staffApproval: { enabled: true, roles: ["owner", "support"] } });
+  /** Like the real lookup: membership role "operator", chat role from the channel's memberRoles. */
+  const lookup = vi.fn(async ({ principalId, roles, chatRoles }: { companyId: string; principalId: string; roles: readonly string[]; chatRoles?: Readonly<Record<string, string>> }) => {
+    if (principalId !== "pr-sara") return null;
+    const role = chatRoles?.["team-sara"];
+    return role && roles.includes(role) ? { userId: "team-sara", name: "Sara", role } : null;
+  });
+  const staffCtx = (commentIds: string[], overrides: Partial<SupportToolContext> = {}) => woken(commentIds, {
+    mode: "staff",
+    clientGroup: null,
+    conversation: { id: "dm-1", endpointId: "ep-1", provider: "whatsapp", label: "Sara", isDirectMessage: true, endpointAssignedAgentId: "pm-1", endpointSetup: { roleRouting }, sponsorUserId: "owner" },
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    lookup.mockClear();
+    message("cm-sara-ask", "pr-sara", STAFF_PHONE, "2026-11-29T09:59:00Z", "turn off sms for academy 77");
+    message("cm-sara-yes", "pr-sara", STAFF_PHONE, "2026-11-29T10:01:00Z", "yes");
+    message("cm-omar-yes", "pr-omar", "201150556899", "2026-11-29T10:01:00Z", "yes");
+  });
+
+  it("approves a team member by their chat role, names the account id in the question, and applies it on their own yes", async () => {
+    const f = fixture({ staff: lookup, profile: CHAT_ROLE_PROFILE });
+    const asked = await f.service.run(staffCtx(["cm-sara-ask"]), { action: "request", accountId: "77", setting: "sms", value: false });
+    expect(asked).toMatchObject({ status: "question_sent", approvedAs: "staff" });
+    expect(lookup).toHaveBeenCalledWith({ companyId: "co-1", principalId: "pr-sara", roles: ["owner", "support"], chatRoles: { "team-sara": "support" } });
+    // Staff mode never runs the owner lookup: the sender must be staff.
+    expect(f.queries.run).not.toHaveBeenCalled();
+    expect(f.published[0]!.text).toContain("for academy 77");
+    expect(f.memory.pending[0]).toMatchObject({ accountId: "77", conversationId: "dm-1", staffUserId: "team-sara", managerId: 0 });
+    expect(f.client.settings).toHaveBeenCalledWith("77");
+    // A bare yes carries no account: it comes from the open request.
+    const done = await f.service.run(staffCtx(["cm-sara-yes"]), { action: "confirm" });
+    expect(done).toMatchObject({ status: "done", setting: "sms", value: false });
+    expect(f.client.change).toHaveBeenCalledWith("77", expect.objectContaining({ requestId: FIRST, actor: { kind: "staff", staffId: "team-sara", staffName: "Sara", phone: STAFF_PHONE } }));
+  });
+
+  it("asks in Arabic with the account id", () => {
+    expect(confirmationSentence(SMS, false, null, PROFILE.accountNoun, "77").ar).toContain("لأكاديمية رقم 77");
+    expect(confirmationSentence(SMS, false, null, PROFILE.accountNoun, "77").en).toContain("for academy 77");
+  });
+
+  it("requires and validates accountId for list and request", async () => {
+    const f = fixture({ staff: lookup, profile: CHAT_ROLE_PROFILE });
+    await expect(f.service.run(staffCtx(["cm-sara-ask"]), { action: "list" })).rejects.toMatchObject({ code: "account_required" });
+    await expect(f.service.run(staffCtx(["cm-sara-ask"]), { action: "request", setting: "sms", value: false })).rejects.toMatchObject({ code: "account_required" });
+    await expect(f.service.run(staffCtx(["cm-sara-ask"]), { action: "list", accountId: "0" })).rejects.toMatchObject({ code: "account_invalid" });
+    await expect(f.service.run(staffCtx(["cm-sara-ask"]), { action: "list", accountId: "77 OR 1=1" })).rejects.toMatchObject({ code: "account_invalid" });
+    expect(await f.service.run(staffCtx(["cm-sara-ask"]), { action: "list", accountId: 77 })).toMatchObject({ status: "ok", accountId: "77" });
+    expect(f.published).toHaveLength(0);
+  });
+
+  it("never accepts an accountId in customer mode (client groups stay bound to their own account)", async () => {
+    const f = fixture({ staff: lookup, profile: CHAT_ROLE_PROFILE });
+    await expect(f.service.run(woken(["cm-ask"]), { action: "list", accountId: "77" })).rejects.toMatchObject({ code: "invalid_input" });
+    expect(() => parseAccountActionInput({ action: "list", accountId: "77" }, PROFILE)).toThrow(/Only action, setting, value and confirmationId/);
+    expect(await f.service.run(woken(["cm-ask"]), { action: "list" })).toMatchObject({ status: "ok", accountId: "48" });
+  });
+
+  it("refuses a sender who is not staff, and the account owner path does not apply", async () => {
+    const f = fixture({ staff: lookup, profile: CHAT_ROLE_PROFILE });
+    // The account owner's number, but in a staff-mode chat: not staff, so refused (no owner lookup).
+    expect(await f.service.run(staffCtx(["cm-ask"]), { action: "request", accountId: "48", setting: "sms", value: false })).toMatchObject({ status: "refused", code: "not_staff", offerFileRequest: true });
+    expect(f.queries.run).not.toHaveBeenCalled();
+    const off = fixture({ staff: lookup, profile: PROFILE });
+    expect(await off.service.run(staffCtx(["cm-sara-ask"]), { action: "request", accountId: "77", setting: "sms", value: false })).toMatchObject({ status: "refused", code: "not_staff" });
+    expect(f.published).toHaveLength(0);
+    expect(off.published).toHaveLength(0);
+  });
+
+  it("keeps the same-sender rule and refuses a confirm for a different account", async () => {
+    const f = fixture({ staff: lookup, profile: CHAT_ROLE_PROFILE });
+    await f.service.run(staffCtx(["cm-sara-ask"]), { action: "request", accountId: "77", setting: "sms", value: false });
+    expect(await f.service.run(staffCtx(["cm-omar-yes"]), { action: "confirm" })).toMatchObject({ status: "refused", code: "other_sender" });
+    expect(await f.service.run(staffCtx(["cm-sara-yes"]), { action: "confirm", accountId: "78" })).toMatchObject({ status: "refused", code: "unknown_confirmation" });
+    expect(f.client.change).not.toHaveBeenCalled();
+    expect(await f.service.run(staffCtx(["cm-sara-yes"]), { action: "confirm", accountId: "77" })).toMatchObject({ status: "done" });
+  });
+});

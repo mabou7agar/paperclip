@@ -39,6 +39,7 @@ import type {
   ChatAdapterCapabilities,
   ChatEndpoint,
   ChatProvider,
+  ChatRoleRouting,
   CreateChatEndpointInput,
   UpdateChatEndpointInput,
 } from "@paperclipai/shared";
@@ -59,6 +60,8 @@ import {
 } from "../activity-log.js";
 
 import type { EndpointRecord } from "./runtime-types.js";
+import { roleRoutingOf } from "./role-routing.js";
+import { activeNonViewerMembers } from "./known-people.js";
 type ChatEndpointsOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities>;
@@ -194,6 +197,7 @@ function providerSetupState(
               answerClientGroups: endpoint.setup?.answerClientGroups !== false,
               customerAgentId: endpoint.setup?.customerAgentId ?? null,
               customerRequestAssigneeAgentId: endpoint.setup?.customerRequestAssigneeAgentId ?? null,
+              roleRouting: roleRoutingOf(endpoint.setup),
             }
           : {}),
         ...(endpoint.provider === "github"
@@ -510,13 +514,21 @@ function providerSetupState(
               .where(eq(agents.id, value));
             if (!agent || agent.companyId !== existing.endpoint.companyId) throw unprocessable("Agent not found in this company");
             if (field === "customerAgentId" && !isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
-              throw unprocessable("The customer agent must be a restricted claude_local agent whose tools are limited to account_info, file_customer_request and account_action");
+              throw unprocessable("The customer agent must be a restricted claude_local agent whose tools are limited to account_info, file_customer_request, account_action and ask_database_admin");
             if (field === "customerAgentId" && value === existing.endpoint.assignedAgentId)
               throw unprocessable("The customer agent must differ from the channel's assigned agent");
             if (field === "customerRequestAssigneeAgentId" && isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
               throw unprocessable("Customer requests must go to a team agent, not a restricted one");
           }
           values.setup = { ...(values.setup ?? existing.endpoint.setup), [field]: value };
+        }
+        // Role routing: each route and the support group agent must be an agent
+        // the channel already serves; the database administrator a team
+        // (unrestricted) agent of the company; every member an active member.
+        if (input.roleRouting !== undefined) {
+          if (existing.endpoint.provider !== "whatsapp" && existing.endpoint.provider !== "telegram")
+            throw unprocessable("Role routing only applies to WhatsApp and Telegram connections");
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), roleRouting: input.roleRouting === null ? null : await validatedRoleRouting(existing.endpoint, values.setup ?? existing.endpoint.setup, input.roleRouting) };
         }
         // Stored on the channel; unset means the default, 0 means off.
         if (input.quietChatCloseMinutes !== undefined)
@@ -528,7 +540,8 @@ function providerSetupState(
             || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
             || (values.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)
             || (input.answerClientGroups === true && existing.endpoint.setup?.answerClientGroups === false)
-            || (input.customerAgentId !== undefined && input.customerAgentId !== (existing.endpoint.setup?.customerAgentId ?? null))) {
+            || (input.customerAgentId !== undefined && input.customerAgentId !== (existing.endpoint.setup?.customerAgentId ?? null))
+            || input.roleRouting !== undefined) {
             await notifyChatCompanyAuthorityChange(tx, { companyId: existing.endpoint.companyId });
           }
           if (input.executionDefaults !== undefined) {
@@ -558,5 +571,43 @@ function providerSetupState(
     );
     return get(endpointId);
   }
+  /** The role routing to store, after checking every agent and member against the company. */
+  async function validatedRoleRouting(
+    endpoint: EndpointRow,
+    setup: { customerAgentId?: string | null } | null | undefined,
+    input: NonNullable<UpdateChatEndpointInput["roleRouting"]>,
+  ): Promise<ChatRoleRouting> {
+    const companyId = endpoint.companyId;
+    const customerAgentId = typeof setup?.customerAgentId === "string" ? setup.customerAgentId : null;
+    const served = (agentId: string) => agentId === endpoint.assignedAgentId || agentId === customerAgentId;
+    for (const [role, route] of Object.entries(input.routes)) {
+      if (!served(route.agentId)) throw unprocessable(`Route '${role}' must use the channel's assigned agent or its customer agent`);
+    }
+    if (input.supportGroupAgentId && !served(input.supportGroupAgentId))
+      throw unprocessable("The support group agent must be the channel's assigned agent or its customer agent");
+    if (input.databaseAdminAgentId) {
+      const [agent] = await db
+        .select({ companyId: agents.companyId, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(eq(agents.id, input.databaseAdminAgentId));
+      if (!agent || agent.companyId !== companyId) throw unprocessable("Database administrator agent not found in this company");
+      if (isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+        throw unprocessable("The database administrator must be a team agent, not a restricted one");
+      if (input.databaseAdminAgentId === customerAgentId) throw unprocessable("The database administrator must differ from the customer agent");
+    }
+    const userIds = [...new Set(Object.keys(input.memberRoles))];
+    if (userIds.length > 0) {
+      const members = await activeNonViewerMembers(db, companyId, userIds);
+      const missing = userIds.filter((userId) => !members.has(userId));
+      if (missing.length > 0) throw unprocessable(`${missing.length} member${missing.length === 1 ? " is" : "s are"} not an active, non-viewer member of this company: ${missing.slice(0, 5).join(", ")}`);
+    }
+    return {
+      memberRoles: { ...input.memberRoles },
+      routes: Object.fromEntries(Object.entries(input.routes).map(([role, route]) => [role, { agentId: route.agentId, mode: "staff" as const }])),
+      supportGroupAgentId: input.supportGroupAgentId ?? null,
+      databaseAdminAgentId: input.databaseAdminAgentId ?? null,
+    };
+  }
+
   return { list, get, create, update };
 }

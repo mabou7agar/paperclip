@@ -2,7 +2,7 @@ import { and, desc, eq, isNull, notInArray, or, isNotNull } from "drizzle-orm";
 import { chatConversations, chatPublications, issueComments, issues, type Db } from "@paperclipai/db";
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { projectSafeChatPublication } from "../chat-publication-projection.js";
-import { CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX } from "../chat-channels/session-memory.js";
+import { CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX, DATABASE_ADMIN_QUESTION_MARKER } from "../chat-channels/session-memory.js";
 import { recordSupportGroupCloseNotice } from "../chat-channels/support-groups/publications.js";
 
 /**
@@ -53,6 +53,11 @@ export function customerRequestOutcomeText(input: { status: "done" | "cancelled"
 
 function safePayload(text: string) {
   return projectSafeChatPublication({ classification: "external", source: "safe_milestone", text });
+}
+
+/** A staff-mode question to the database administrator (ask_database_admin), by its description's first line. */
+export function isDatabaseAdminQuestion(issue: Pick<Issue, "description">): boolean {
+  return (issue.description ?? "").startsWith(DATABASE_ADMIN_QUESTION_MARKER);
 }
 
 /** Must run on the same transaction as the status change. Returns whether an update was queued. */
@@ -124,6 +129,8 @@ export async function recordCustomerRequestOutcome(tx: Connection, before: Issue
     .onConflictDoNothing()
     .returning({ id: chatPublications.id });
   // The support team group (if any) hears what the customer was told; once per request.
-  await recordSupportGroupCloseNotice(tx, { companyId: after.companyId, requestIssueId: after.id, reference, status, reply: sentReply });
+  // A team member's question to the database administrator was never alerted there, so it gets no close notice.
+  if (!isDatabaseAdminQuestion(after))
+    await recordSupportGroupCloseNotice(tx, { companyId: after.companyId, requestIssueId: after.id, reference, status, reply: sentReply });
   return rows.length > 0;
 }

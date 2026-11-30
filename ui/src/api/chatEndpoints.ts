@@ -181,6 +181,8 @@ export interface ChatEndpoint {
     customerAgentId?: string | null;
     /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
     customerRequestAssigneeAgentId?: string | null;
+    /** WhatsApp and Telegram: role routing (member roles, staff routes, support group and database administrator agents). */
+    roleRouting?: import("@paperclipai/shared").ChatRoleRouting | null;
     /** Minutes after which a quiet chat closes silently; 0 means off. */
     quietChatCloseMinutes?: number;
   };

@@ -11612,7 +11612,7 @@ registerCurrentRoute({
   method: "post",
   path: "/api/mcp/customer-tools",
   tags: ["projects"],
-  summary: "Customer tools (account_info, file_customer_request, account_action; old names academy_info and academy_action still accepted) for a restricted agent's run",
+  summary: "Customer tools (account_info, file_customer_request, account_action; ask_database_admin in staff mode only; old names academy_info and academy_action still accepted) for a restricted agent's run",
   description: "Run-token only. Tools are limited to the agent's restrictedTools allow list; the account is the conversation's client group, never an argument. Descriptions, questions and settings come from the company's platform profile.",
   body: z.object({
     jsonrpc: z.literal("2.0"),

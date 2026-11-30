@@ -7,9 +7,11 @@ import { issueService } from "../issues.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { whatsAppCustomerRateLimit } from "../chat-channels/whatsapp/customers.js";
 import type { SupportToolContext } from "./support-tools.js";
-import { chatCustomerRequestOriginId } from "../chat-channels/session-memory.js";
+import { chatCustomerRequestOriginId, DATABASE_ADMIN_QUESTION_MARKER } from "../chat-channels/session-memory.js";
 import { recordSupportGroupAlert } from "../chat-channels/support-groups/publications.js";
 import { logger } from "../../middleware/logger.js";
+import { databaseAdminAgentId } from "../chat-channels/role-routing.js";
+import { isLowTrustSourcedIssue } from "../low-trust-runtime-containment.js";
 
 /** What the company calls an account, for the team's task text; generic default "account". */
 export interface AccountNoun {
@@ -99,6 +101,57 @@ function customerQuote(input: CustomerRequestInput, context: SupportToolContext,
     `Customer ${input.kind === "issue" ? "problem report" : "feature request"}${where}, as written:`,
     "",
     ...input.details.split(/\r?\n/).map((line) => `> ${line}`),
+  ].join("\n");
+}
+
+export const DATABASE_ADMIN_QUESTION_ACTION = "database_admin_question.asked";
+/** First line of every database-administrator question's description (the close hook reads it). */
+export { DATABASE_ADMIN_QUESTION_MARKER };
+
+export interface DatabaseAdminQuestionInput {
+  accountId: string | null;
+  question: string;
+}
+
+export function parseDatabaseAdminQuestion(input: unknown): DatabaseAdminQuestionInput {
+  const raw = (input ?? {}) as Record<string, unknown>;
+  if (Object.keys(raw).some((key) => key !== "accountId" && key !== "question"))
+    throw new CustomerRequestError("invalid_input", "Only accountId and question are accepted.");
+  let accountId: string | null = null;
+  if (raw.accountId !== undefined && raw.accountId !== null) {
+    const text = typeof raw.accountId === "number" ? String(raw.accountId) : typeof raw.accountId === "string" ? raw.accountId.trim() : "";
+    if (!/^[1-9][0-9]{0,9}$/.test(text)) throw new CustomerRequestError("invalid_account", "accountId must be a positive number.");
+    accountId = text;
+  }
+  const question = clean(raw.question, TEXT_LIMITS.details);
+  if (question.length < 3) throw new CustomerRequestError("invalid_question", "Give the question in plain words (at least 3 characters).");
+  return { accountId, question };
+}
+
+/** The administrator's task description: the question, where it came from, and how the answer gets back to the chat. */
+export function databaseAdminQuestionDescription(input: {
+  question: DatabaseAdminQuestionInput;
+  context: SupportToolContext;
+  sender: Record<string, string>;
+  noun?: AccountNoun;
+}): string {
+  const { context, sender, question } = input;
+  const noun = (input.noun ?? DEFAULT_NOUN).en;
+  return [
+    DATABASE_ADMIN_QUESTION_MARKER,
+    "",
+    question.accountId ? `${capitalized(noun)} id: ${question.accountId}` : `${capitalized(noun)}: not given`,
+    // A direct chat's label may be a phone number: name only groups.
+    `Conversation: ${!context.conversation ? "unknown" : context.conversation.isDirectMessage ? `direct chat (${context.conversation.provider})` : `${context.conversation.label ?? "group"} (${context.conversation.provider})`}`,
+    `From task: ${context.issue.identifier ?? context.issue.id}`,
+    `Asked by: ${sender.Name ?? "a team member"}`,
+    "",
+    "Question:",
+    ...question.question.split(/\r?\n/).map((line) => `> ${line}`),
+    "",
+    "Team rule: read-only investigation. Never share phone numbers, passwords, tokens or other secrets in the answer.",
+    "",
+    "Answer: when this task is closed (done or cancelled), the team member is told in their chat. Before closing, add a comment that starts with \"Reply to customer:\" followed by the answer for the team member, in their language and in plain words. Without one they get a short standard update.",
   ].join("\n");
 }
 
@@ -224,6 +277,65 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
             reason: "issue_assigned",
             mutation: "create",
             contextSource: "customer_request.create",
+            requestedByActorType: "agent",
+            requestedByActorId: context.agentId,
+          });
+        }
+      }
+      return { reference: issue.identifier ?? issue.id, issueId: issue.id, replayed };
+    },
+
+    /**
+     * Staff mode: a task for the database administrator agent
+     * (roleRouting.databaseAdminAgentId). originId links it to this chat, so
+     * the close hook posts the answer back here. Only a role-routed staff
+     * conversation (never a customer-sourced task) may ask; the task is not
+     * low trust, so the administrator keeps its database tools.
+     */
+    async askDatabaseAdmin(context: SupportToolContext, rawInput: unknown, sender: Record<string, string>, accountNoun: AccountNoun = DEFAULT_NOUN): Promise<{ reference: string; issueId: string; replayed: boolean }> {
+      if (context.mode !== "staff" || isLowTrustSourcedIssue(context.issue))
+        throw new CustomerRequestError("staff_only", "Questions for the database administrator can only be asked from a team member's chat.");
+      if (!context.conversation) throw new CustomerRequestError("no_conversation", "This run is not answering a chat conversation.");
+      const input = parseDatabaseAdminQuestion(rawInput);
+      const assigneeAgentId = databaseAdminAgentId({ provider: context.conversation.provider, setup: context.conversation.endpointSetup });
+      if (!assigneeAgentId)
+        throw new CustomerRequestError("database_admin_not_set", "No database administrator is set up for this channel yet, so the question cannot be sent. Tell the team member it needs to be set up first (roleRouting.databaseAdminAgentId), or offer to file a request for the team.");
+      if (assigneeAgentId === context.agentId) throw new CustomerRequestError("database_admin_not_set", "The database administrator must be another agent.");
+      const idempotencyKey = `database-admin-question:${context.runId}:${createHash("sha256").update(`${input.accountId ?? ""}\n${input.question}`).digest("hex").slice(0, 24)}`;
+      let replayed = false;
+      const issue = await issues.create(context.companyId, {
+        title: `Database question${input.accountId ? ` (${accountNoun.en} ${input.accountId})` : ""}: ${input.question.replace(/\s+/g, " ").slice(0, 120)}`.slice(0, 200),
+        description: databaseAdminQuestionDescription({ question: input, context, sender, noun: accountNoun }),
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId,
+        createdByUserId: context.conversation.sponsorUserId,
+        responsibleUserId: context.conversation.sponsorUserId,
+        idempotencyKey,
+        originId: chatCustomerRequestOriginId(context.conversation.id),
+        onDeduplicated: () => { replayed = true; },
+        ...(context.issue.projectId ? { projectId: context.issue.projectId } : {}),
+      });
+      if (!replayed) {
+        await logActivity(db, {
+          companyId: context.companyId,
+          actorType: "agent",
+          actorId: context.agentId,
+          agentId: context.agentId,
+          runId: context.runId,
+          issueId: issue.id,
+          action: DATABASE_ADMIN_QUESTION_ACTION,
+          entityType: "issue",
+          entityId: issue.id,
+          details: { accountId: input.accountId, conversationId: context.conversation.id, sourceIssueId: context.issue.id, assigneeAgentId },
+        });
+        if (deps.heartbeat) {
+          void queueIssueAssignmentWakeup({
+            heartbeat: deps.heartbeat,
+            issue,
+            reason: "issue_assigned",
+            mutation: "create",
+            contextSource: "database_admin_question.create",
             requestedByActorType: "agent",
             requestedByActorId: context.agentId,
           });

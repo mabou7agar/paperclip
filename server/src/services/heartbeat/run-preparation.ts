@@ -2927,6 +2927,12 @@ export function createHeartbeatRunPreparation(db: Db) {
         chatAssignedAgentId: chatEndpoints.assignedAgentId,
         // Only the agent id, never the rest of setup state.
         chatCustomerAgentId: sql<string | null>`case when ${chatEndpoints.provider} in ('whatsapp', 'telegram') then ${chatEndpoints.setup}->>'customerAgentId' end`,
+        // Role routing and the group's markers decide staff mode (stored data only; see role-routing.ts).
+        chatRoleRouting: sql<unknown>`case when ${chatEndpoints.provider} in ('whatsapp', 'telegram') then ${chatEndpoints.setup}->'roleRouting' end`,
+        chatIsDirectMessage: chatConversations.isDirectMessage,
+        chatClientGroup: sql<boolean | null>`(select jsonb_typeof(r.metadata -> 'clientGroup') = 'object' from chat_endpoint_resources r where r.id = ${chatConversations.resourceId} and r.endpoint_id = ${chatConversations.endpointId})`,
+        chatSupportGroup: sql<boolean | null>`(select jsonb_typeof(r.metadata -> 'supportGroup') = 'object' from chat_endpoint_resources r where r.id = ${chatConversations.resourceId} and r.endpoint_id = ${chatConversations.endpointId})`,
+        sourceTrust: issues.sourceTrust,
         chatProvider: chatEndpoints.provider,
         // Select only the public command, never the rest of setup state.
         chatSlackCommand: sql<string | null>`case when ${chatEndpoints.provider} = 'slack' and ${chatEndpoints.status} in ('active', 'verifying') then ${chatEndpoints.setup}->>'command' end`,

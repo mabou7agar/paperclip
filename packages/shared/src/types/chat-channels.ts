@@ -273,10 +273,29 @@ export interface ChatEndpointSetupState {
   /** Who receives filed customer requests; unset means the channel's assigned agent. */
   customerRequestAssigneeAgentId?: string | null;
   /**
+   * WhatsApp and Telegram: route linked team members by their chat role. A
+   * member's direct chat goes to their role's route agent in staff mode; the
+   * support team group goes to supportGroupAgentId (default: the customer
+   * agent). Decided from stored data only, never from message text.
+   */
+  roleRouting?: ChatRoleRouting | null;
+  /**
    * Close a quiet chat after this many minutes without activity once the
    * agent had the last word. Unset means the default (30); 0 means off.
    */
   quietChatCloseMinutes?: number;
+}
+
+/** Role routing stored in a WhatsApp or Telegram channel's setup. */
+export interface ChatRoleRouting {
+  /** Paperclip user id to chat role (lower case letters, digits, _ or -). */
+  memberRoles: Record<string, string>;
+  /** Chat role to the agent its members' direct chats go to (the channel's assigned or customer agent). */
+  routes: Record<string, { agentId: string; mode: "staff" }>;
+  /** The support team group's agent; unset means the channel's customer agent. */
+  supportGroupAgentId?: string | null;
+  /** Receives ask_database_admin tasks from staff-mode chats. */
+  databaseAdminAgentId?: string | null;
 }
 
 /** The client (academy) staff introduced for a WhatsApp or Telegram group. */
@@ -668,6 +687,8 @@ export interface UpdateChatEndpointInput {
   customerAgentId?: string | null;
   /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
   customerRequestAssigneeAgentId?: string | null;
+  /** WhatsApp and Telegram: role routing (owner or admin only; null clears it). */
+  roleRouting?: ChatRoleRouting | null;
   /** Close quiet chats after this many minutes (null turns it off). */
   quietChatCloseMinutes?: number | null;
 }

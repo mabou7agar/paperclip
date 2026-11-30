@@ -1,4 +1,6 @@
-import { withCustomerAgentGuidance } from "../chat-channels/customer-agent-guidance.js";
+import { withCustomerAgentGuidance, withStaffAgentGuidance } from "../chat-channels/customer-agent-guidance.js";
+import { chatConversationMode } from "../chat-channels/role-routing.js";
+import { isLowTrustSourcedIssue } from "../low-trust-runtime-containment.js";
 import { createHash } from "node:crypto";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
@@ -230,12 +232,29 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ? await liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
     : null;
   const isChatCustomerAgent = Boolean(issueContext?.chatCustomerAgentId) && issueContext?.chatCustomerAgentId === agent.id;
+  // Staff mode (role routing): decided from stored data only, never from message text.
+  const isChatStaffMode = Boolean(issueContext?.chatAssignedAgentId) && issueContext?.chatAssignedAgentId !== agent.id &&
+    chatConversationMode({
+      endpoint: {
+        provider: issueContext?.chatProvider ?? undefined,
+        assignedAgentId: issueContext?.chatAssignedAgentId ?? "",
+        setup: { customerAgentId: issueContext?.chatCustomerAgentId ?? null, roleRouting: issueContext?.chatRoleRouting ?? null },
+      },
+      agentId: agent.id,
+      isDirectMessage: issueContext?.chatIsDirectMessage === true,
+      clientGroup: issueContext?.chatClientGroup === true,
+      supportGroup: issueContext?.chatSupportGroup === true,
+      lowTrust: isLowTrustSourcedIssue({ sourceTrust: issueContext?.sourceTrust ?? null, executionPolicy: issueContext?.executionPolicy ?? null }),
+      startedByUserId: issueContext?.createdByUserId ?? null,
+    }) === "staff";
   context.paperclipTaskCommunicationGuidance =
     issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatCommunicationGuidance
-      : isChatCustomerAgent
-        ? withCustomerAgentGuidance(issueContext?.chatCommunicationGuidance ?? null)
-        : null;
+      : isChatStaffMode
+        ? withStaffAgentGuidance(issueContext?.chatCommunicationGuidance ?? null)
+        : isChatCustomerAgent
+          ? withCustomerAgentGuidance(issueContext?.chatCommunicationGuidance ?? null)
+          : null;
   // Use the standing chat owner's saved presentation choice, never worker text.
   // Recovery retains the admitted choice instead of silently changing its prompt.
   const coordinatorWorkspace = agent.adapterType === "paperclip_runner" && isConversation(issueContext)

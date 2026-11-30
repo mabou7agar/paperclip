@@ -1,5 +1,6 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { chatEndpoints } from "@paperclipai/db";
+import { memberRouteAgentId, supportGroupAgentId } from "./role-routing.js";
 
 /**
  * Customer agent routing (WhatsApp and Telegram). A channel may name a
@@ -37,15 +38,30 @@ export function endpointServingAgentIds(endpoint: EndpointLike): string[] {
  * messages in it included (one group thread is one conversation; staff use a
  * direct chat with the bot for the full agent). An unlinked customer's direct
  * chat goes to the customer agent too.
+ *
+ * Role routing (setup.roleRouting, see role-routing.ts): a linked member's
+ * direct chat goes to their role's route agent, and the support team group to
+ * its support agent. Both come from stored data only (the sender's linked
+ * user, the stored role, the group's support marker), never from message text,
+ * and never apply to a client group.
  */
 export function conversationAgentId(
   endpoint: EndpointLike,
-  input: { clientGroup: boolean; customerSender: boolean; isDirectMessage: boolean },
+  input: { clientGroup: boolean; customerSender: boolean; isDirectMessage: boolean; supportGroup?: boolean; senderUserId?: string | null },
 ): string {
   const customer = endpointCustomerAgentId(endpoint);
-  if (!customer) return endpoint.assignedAgentId;
-  if (input.clientGroup) return customer;
-  if (input.isDirectMessage && input.customerSender) return customer;
+  if (customer && input.clientGroup) return customer;
+  if (customer && input.isDirectMessage && input.customerSender) return customer;
+  if (!input.clientGroup) {
+    if (input.isDirectMessage && !input.customerSender) {
+      const routed = memberRouteAgentId(endpoint, input.senderUserId);
+      if (routed) return routed;
+    }
+    if (!input.isDirectMessage && input.supportGroup) {
+      const routed = supportGroupAgentId(endpoint);
+      if (routed) return routed;
+    }
+  }
   return endpoint.assignedAgentId;
 }
 
