@@ -51,6 +51,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
+import { recordCustomerRequestOutcome } from "./customer-platform/customer-request-outcome.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertLegacyRunTaskOwnership, isWorkflowReviewReturn } from "../legacy-run-task-ownership.js";
@@ -12010,6 +12011,8 @@ export function issueService(db: Db) {
           userId: actorUserId ?? null,
         });
         await recordChatCompletion(tx, receiptExisting, updated);
+        // A closed customer request tells the customer in their chat.
+        await recordCustomerRequestOutcome(tx, receiptExisting, updated);
         // Linked Jira issues follow the task status; the worker runs after commit.
         if (receiptExisting.status !== updated.status || issueData.title !== undefined || issueData.description !== undefined) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.jiraStatusSync, updated.id);

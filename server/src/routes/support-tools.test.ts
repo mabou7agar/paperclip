@@ -140,7 +140,7 @@ describe("customer tools", () => {
   it("files a customer request with the sender taken from the inbound message and returns only the reference", async () => {
     const f = fixture();
     const res = await request(f.app).post("/api/mcp/customer-tools").send(call("file_customer_request", { kind: "feature", title: "Bulk SMS", details: "نريد إرسال رسائل جماعية" }));
-    expect(res.body.result.structuredContent).toEqual({ reference: "OSA-700", kind: "feature", message: "Filed for the team. Share the reference with the customer." });
+    expect(res.body.result.structuredContent).toEqual({ reference: "OSA-700", kind: "feature", message: "Filed for the team. Share the reference with the customer and tell them they will get an update in this chat when it is finished. Never promise that someone will call or contact them." });
     expect(f.customerRequests.file).toHaveBeenCalledWith(contextRef.value, { kind: "feature", title: "Bulk SMS", details: "نريد إرسال رسائل جماعية" },
       { Name: "Sara", "WhatsApp number": "+966500000000", "Provider ID": "whatsapp:966500000000" }, PROFILE.accountNoun);
   });

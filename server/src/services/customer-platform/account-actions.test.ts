@@ -937,3 +937,24 @@ describe("a later run without the confirmationId", () => {
     expect(await f.service.run(woken(["cm-yes"]), { action: "request", setting: "sms", value: false })).toMatchObject({ status: "question_sent" });
   });
 });
+
+describe("a repeated yes after the question was answered", () => {
+  it("changes nothing and asks for no new announcement", async () => {
+    const f = fixture();
+    await f.service.run(woken(["cm-ask"]), { action: "request", setting: "sms", value: false });
+    await f.service.run(woken(["cm-yes-ar"]), { action: "confirm" });
+    const again = await f.service.run(woken(["cm-yes-later"]), { action: "request", setting: "screenshot_detection", value: false });
+    expect(again).toMatchObject({ status: "already_answered" });
+    expect(f.client.change).toHaveBeenCalledTimes(1);
+    expect(f.published).toHaveLength(1);
+  });
+
+  it("marks a replayed confirm as already reported", async () => {
+    const f = fixture();
+    await f.service.run(woken(["cm-ask"]), { action: "request", setting: "sms", value: false });
+    await f.service.run(woken(["cm-yes-ar"]), { action: "confirm" });
+    const replay = await f.service.run(woken(["cm-yes-ar"]), { action: "confirm" });
+    expect(replay).toMatchObject({ status: "done", replayed: true });
+    expect(String((replay as { message: string }).message)).toContain("already reported");
+  });
+});
