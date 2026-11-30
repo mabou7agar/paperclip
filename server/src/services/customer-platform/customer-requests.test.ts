@@ -141,6 +141,7 @@ describe("ask_database_admin (staff mode)", () => {
     expect(input.description).toContain("> How many students logged in today?");
     expect(input.description).toContain("Reply to customer:");
     expect(input.description).toContain("Asked by: Sara");
+    expect(input.description).toContain("Conversation: direct chat (whatsapp)");
     // No phone number in the task, and the task is not quarantined: the administrator keeps its tools.
     expect(input.description).not.toContain("966500000000");
     expect(input).not.toHaveProperty("sourceTrust");

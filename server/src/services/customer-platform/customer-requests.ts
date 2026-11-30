@@ -141,7 +141,8 @@ export function databaseAdminQuestionDescription(input: {
     DATABASE_ADMIN_QUESTION_MARKER,
     "",
     question.accountId ? `${capitalized(noun)} id: ${question.accountId}` : `${capitalized(noun)}: not given`,
-    `Conversation: ${context.conversation?.label ?? "unknown"}${context.conversation ? ` (${context.conversation.provider})` : ""}`,
+    // A direct chat's label may be a phone number: name only groups.
+    `Conversation: ${!context.conversation ? "unknown" : context.conversation.isDirectMessage ? `direct chat (${context.conversation.provider})` : `${context.conversation.label ?? "group"} (${context.conversation.provider})`}`,
     `From task: ${context.issue.identifier ?? context.issue.id}`,
     `Asked by: ${sender.Name ?? "a team member"}`,
     "",
