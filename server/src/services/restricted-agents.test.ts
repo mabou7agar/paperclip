@@ -118,7 +118,8 @@ describe("customer-facing messages", () => {
     expect(customerAgentGuidance()).toContain("file_customer_request");
     expect(customerAgentGuidance()).toContain("account_action");
     expect(customerAgentGuidance()).not.toMatch(/osarh/i);
-    expect(customerAgentGuidance()).toMatch(/owner's own plain yes/);
+    expect(customerAgentGuidance()).toMatch(/their own plain yes/);
+    expect(customerAgentGuidance()).toMatch(/Never call request again for a yes or no/);
     expect(customerAgentGuidance()).not.toMatch(/Herm[ae]s/i);
   });
 });
