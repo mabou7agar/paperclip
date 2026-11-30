@@ -404,8 +404,17 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     const noun = profile.accountNoun.en;
     if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversationId = context.conversation.id;
-    if (!input.setting || input.value === undefined) throw new AccountActionError("invalid_request", "A request needs setting and value.");
     const sender = singleSender(await senders(context), context);
+    // A plain yes or no from the person who asked answers the open question,
+    // even when the agent (a fresh run without the confirmationId) calls request.
+    // The posted question is what they answered, so the model's setting and value are ignored.
+    if (sender && replyIntent(sender.text) !== "other") {
+      const open = await store.latestPending(context.companyId, conversationId);
+      if (open && open.senderPrincipalId === sender.principalId
+        && !(await store.isCancelled(context.companyId, open.confirmationId)) && !(await store.findConfirmed(context.companyId, open.confirmationId)))
+        return confirm(context, profile, { action: "confirm", confirmationId: open.confirmationId });
+    }
+    if (!input.setting || input.value === undefined) throw new AccountActionError("invalid_request", "A request needs setting and value.");
     if (!sender) {
       await refuse(context, conversationId, "no_single_sender", { setting: input.setting, value: input.value });
       return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
@@ -466,7 +475,7 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       instructions:
         "The confirmation question has been posted to the chat for you. Do not repeat, rephrase or answer it. " +
         `End your turn with one short line asking ${owner.kind === "staff" ? "the team member who asked" : "the owner"} to answer the question above with yes or no. ` +
-        "When they reply, call confirm with this confirmationId; the reply itself is checked. Never act on anyone else's reply. It expires in 10 minutes.",
+        "When they reply, call confirm (the confirmationId is optional: without it the conversation's open question is used); the reply itself is checked. Never act on anyone else's reply. It expires in 10 minutes.",
     };
   }
 
@@ -475,8 +484,13 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     const noun = profile.accountNoun.en;
     if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversationId = context.conversation.id;
-    if (!input.confirmationId) throw new AccountActionError("invalid_confirmation", "confirm needs the confirmationId from the request.");
-    const confirmationId = input.confirmationId;
+    // Without an id (a later run never has it), the conversation's latest question is the one answered.
+    let confirmationId = input.confirmationId;
+    if (!confirmationId) {
+      const open = await store.latestPending(context.companyId, conversationId);
+      if (!open) return refusal("no_open_question", "There is no open confirmation question in this conversation. Make a new request if the change is still wanted.");
+      confirmationId = open.confirmationId;
+    }
     const sender = singleSender(await senders(context), context);
 
     // Already applied: the same person in the same conversation gets the first result again.

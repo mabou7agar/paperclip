@@ -896,3 +896,44 @@ describe("staff approval", () => {
     expect(accountActionTool(PROFILE).description).not.toContain("linked team member");
   });
 });
+
+describe("a later run without the confirmationId", () => {
+  async function asked() {
+    const f = fixture();
+    await f.service.run(woken(["cm-ask"]), { action: "request", setting: "sms", value: false });
+    return f;
+  }
+
+  it("confirm with no id answers the conversation's open question", async () => {
+    const f = await asked();
+    expect(await f.service.run(woken(["cm-yes-ar"]), { action: "confirm" })).toMatchObject({ status: "done", setting: "sms", value: false });
+    expect(f.client.change).toHaveBeenCalledTimes(1);
+  });
+
+  it("a plain yes routed to request confirms the open question, ignoring the model's arguments, and posts nothing new", async () => {
+    const f = await asked();
+    const result = await f.service.run(woken(["cm-yes-ar"]), { action: "request", setting: "screenshot_detection", value: true });
+    expect(result).toMatchObject({ status: "done", setting: "sms", value: false });
+    expect(f.published).toHaveLength(1);
+    expect(f.memory.cancelled.size).toBe(0);
+  });
+
+  it("a no routed to request cancels the open question", async () => {
+    const f = await asked();
+    expect(await f.service.run(woken(["cm-no"]), { action: "request", setting: "sms", value: false })).toMatchObject({ status: "cancelled" });
+    expect(f.client.change).not.toHaveBeenCalled();
+  });
+
+  it("another sender's yes routed to request does not confirm it", async () => {
+    const f = await asked();
+    const result = await f.service.run(woken(["cm-other-yes"]), { action: "request", setting: "sms", value: false });
+    expect(result).not.toMatchObject({ status: "done" });
+    expect(f.client.change).not.toHaveBeenCalled();
+  });
+
+  it("a plain yes with no open question is an ordinary request, and confirm with no id and nothing open is refused", async () => {
+    const f = fixture();
+    expect(await f.service.run(woken(["cm-yes"]), { action: "confirm" })).toMatchObject({ status: "refused", code: "no_open_question" });
+    expect(await f.service.run(woken(["cm-yes"]), { action: "request", setting: "sms", value: false })).toMatchObject({ status: "question_sent" });
+  });
+});
