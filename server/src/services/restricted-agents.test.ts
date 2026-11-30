@@ -3,7 +3,7 @@ import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import { assertLowTrustWorkspaceIsolation, isLowTrustSourcedIssue, isRestrictedSafeRun } from "./low-trust-runtime-containment.js";
 import { isRestrictedSafeAgent, restrictedToolAllowList } from "./restricted-agents.js";
 import { conversationAgentId, endpointServesAgent, endpointServingAgentIds } from "./chat-channels/customer-agent.js";
-import { customerAgentGuidance, customerNeutralLine, withCustomerAgentGuidance } from "./chat-channels/customer-agent-guidance.js";
+import { customerAgentGuidance, customerNeutralLine, staffAgentGuidance, withCustomerAgentGuidance, withStaffAgentGuidance } from "./chat-channels/customer-agent-guidance.js";
 import { customerMilestoneText } from "./chat-run-publications.js";
 import { customerToolsFor, staffDatabaseToolsFor } from "../routes/support-tools.js";
 import type { SupportToolContext } from "./customer-platform/support-tools.js";
@@ -43,6 +43,10 @@ describe("restricted agents", () => {
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "file_customer_request", "account_action"] } } })).toBe(true);
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "academy_action"] } } })).toBe(true);
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "customer_db_query"] } } })).toBe(false);
+  });
+
+  it("keeps an agent allowed ask_database_admin (staff mode only) restricted-safe", () => {
+    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "file_customer_request", "account_action", "ask_database_admin"] } } })).toBe(true);
   });
 });
 
@@ -121,6 +125,22 @@ describe("customer-facing messages", () => {
     expect(customerAgentGuidance()).toMatch(/their own plain yes/);
     expect(customerAgentGuidance()).toMatch(/Never call request again for a yes or no/);
     expect(customerAgentGuidance()).not.toMatch(/Herm[ae]s/i);
+    // Customer guidance never mentions the staff-only tool.
+    expect(customerAgentGuidance()).not.toContain("ask_database_admin");
+  });
+
+  it("gives staff mode its own section: team member, any account, topics, confirmation, the administrator, no secrets or code", () => {
+    const text = withStaffAgentGuidance("## Direct chat\nX");
+    expect(text).toContain("## Team support (staff mode)");
+    expect(text).not.toContain("## Customer support");
+    expect(staffAgentGuidance()).toMatch(/talking to a team member/);
+    expect(staffAgentGuidance()).toContain("accountId");
+    expect(staffAgentGuidance()).toContain("account_info");
+    expect(staffAgentGuidance()).toContain("account_action");
+    expect(staffAgentGuidance()).toContain("ask_database_admin");
+    expect(staffAgentGuidance()).toMatch(/Never reveal phone numbers/);
+    expect(staffAgentGuidance()).toMatch(/code, repositories or internal tasks/);
+    expect(staffAgentGuidance()).not.toMatch(/Herm[ae]s|osarh|paperclip/i);
   });
 });
 

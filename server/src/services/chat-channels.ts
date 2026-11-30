@@ -86,7 +86,7 @@ import {
   parseClientGroupCommand,
 } from "./chat-channels/client-groups/core.js";
 import { applyClientGroupCommand, createChatClientGroups, rememberWhatsAppGroupSubject } from "./chat-channels/client-groups/service.js";
-import { parseSupportGroupCommand, quotedProviderMessageId, supportGroupStaffOnlyReason } from "./chat-channels/support-groups/core.js";
+import { parseSupportGroupCommand, quotedProviderMessageId, supportGroupMarker, supportGroupStaffOnlyReason } from "./chat-channels/support-groups/core.js";
 import { applySupportAlertAction, applySupportGroupCommand, findSupportAlertRequest } from "./chat-channels/support-groups/service.js";
 import {
   WHATSAPP_CUSTOMER_AUTHORITY,
@@ -2286,10 +2286,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         let conversation = existingConversation;
         // Customers (client groups, unlinked customers' direct chats) go to the
         // channel's customer agent when one is set; staff keep the assigned agent.
+        // Role routing (stored data only): a linked member's direct chat goes
+        // to their role's route agent, the support team group to its agent.
         const taskAgentId = conversationAgentId(taskEndpoint, {
           clientGroup: clientGroup !== null,
           customerSender: !taskUserId,
           isDirectMessage: thread.isDM,
+          supportGroup: !thread.isDM && clientGroup === null && supportGroupMarker(resource) !== null,
+          senderUserId: taskUserId,
         });
         // A bound task keeps its agent. When routing now picks another agent
         // (customer agent set, changed or removed, or the channel's agent

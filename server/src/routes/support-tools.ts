@@ -11,6 +11,7 @@ import { resolvePlatformProfile, type PlatformApiConnectionService, type Platfor
 import {
   ACCOUNT_ACTION_TOOL_NAME,
   ACCOUNT_INFO_TOOL_NAME,
+  ASK_DATABASE_ADMIN_TOOL_NAME,
   CUSTOMER_DB_SCHEMA_TOOL_NAME,
   CUSTOMER_TOOL_NAMES,
   canonicalCustomerTool,
@@ -78,9 +79,11 @@ function topicOf(profile: PlatformProfile, value: unknown) {
 export function customerToolsFor(context: SupportToolContext, profile: PlatformProfile = resolvePlatformProfile(null)): McpTool[] {
   const tools: McpTool[] = [];
   const seen = new Set<string>();
+  // Staff mode is set by Paperclip from stored data; anything else is customer mode.
+  const mode = context.mode === "staff" ? "staff" : "customer";
   for (const name of context.allowedTools) {
     if (!CUSTOMER_TOOL_NAMES.includes(name) || seen.has(name)) continue;
-    const tool = customerToolFor(name, profile);
+    const tool = customerToolFor(name, profile, mode);
     if (tool) {
       tools.push(tool);
       seen.add(name);
@@ -143,6 +146,22 @@ export function supportToolRoutes(db: Db, options: {
       errorMessage: (error) =>
         error instanceof CustomerRequestError ? error.message : accountActionErrorMessage(error) ?? customerDbToolErrorMessage(error),
       call: async (name, args) => {
+        const staffMode = context.mode === "staff";
+        if (name === ACCOUNT_INFO_TOOL_NAME && staffMode) {
+          // Staff mode: any account the team member names, the configured topics only (no free SQL).
+          const accountId = staffAccountId(args);
+          const topic = topicOf(profile, args.question);
+          const databaseId = await connections.academyDataSourceId(context.companyId);
+          if (!databaseId) return unknownTopicAnswer(topic.id, accountId);
+          return { ...(await answerInfoTopic(queries, { companyId: context.companyId, databaseId, actor, accountId, topic, tool: "staff_mode_account_info" })) };
+        }
+        if (name === ASK_DATABASE_ADMIN_TOOL_NAME) {
+          // Listed only in staff mode; checked again here.
+          if (!staffMode) throw forbidden("Tool is unavailable");
+          const sender = await wakeCommentSender(db, context);
+          const asked = await customerRequests.askDatabaseAdmin(context, args, sender.rows, profile.accountNoun);
+          return { reference: asked.reference, message: "Sent to the database administrator. Give the team member the reference and tell them the answer will be posted in this chat." };
+        }
         if (name === ACCOUNT_INFO_TOOL_NAME) {
           // Bound by Paperclip from the conversation's client group; never from the arguments.
           if (!context.clientGroup) throw new CustomerDbQueryError("account_not_linked", `No ${noun} is linked to this conversation yet; the team will need to answer.`);

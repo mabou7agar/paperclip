@@ -237,3 +237,86 @@ describe("staff database tools", () => {
     expect(f.queries.run).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("staff mode (role-routed team chats)", () => {
+  const ALL = ["account_info", "file_customer_request", "account_action", "ask_database_admin"];
+  const staffContext = (overrides: Partial<SupportToolContext> = {}) => context({
+    mode: "staff", allowedTools: ALL, clientGroup: null,
+    issue: { ...context().issue, sourceTrust: null },
+    conversation: { ...context().conversation!, isDirectMessage: true, label: "Sara" },
+    ...overrides,
+  });
+  const listNames = async (app: express.Express) =>
+    (await request(app).post("/api/mcp/customer-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" })).body.result.tools as Array<{ name: string; inputSchema: { required: string[]; properties: Record<string, unknown> } }>;
+
+  it("offers the staff tools only in staff mode; a client group never sees ask_database_admin or an accountId", async () => {
+    const f = fixture();
+    contextRef.value = context({ allowedTools: ALL });
+    const customer = await listNames(f.app);
+    expect(customer.map((tool) => tool.name)).toEqual(["account_info", "file_customer_request", "account_action"]);
+    for (const tool of customer) expect(tool.inputSchema.properties.accountId).toBeUndefined();
+    const refused = await request(f.app).post("/api/mcp/customer-tools").send(call("ask_database_admin", { question: "Why is login slow?" }));
+    expect(refused.body.result.isError).toBe(true);
+
+    contextRef.value = staffContext();
+    const staff = await listNames(f.app);
+    expect(staff.map((tool) => tool.name)).toEqual(ALL);
+    expect(staff.find((tool) => tool.name === "account_info")!.inputSchema.required).toEqual(["accountId", "question"]);
+    expect(staff.find((tool) => tool.name === "account_action")!.inputSchema.required).toEqual(["action", "accountId"]);
+    // Still only what the agent is allowed.
+    contextRef.value = staffContext({ allowedTools: ["account_info"] });
+    expect((await listNames(f.app)).map((tool) => tool.name)).toEqual(["account_info"]);
+  });
+
+  it("answers account_info for the named account with the configured topics only, and validates accountId", async () => {
+    const f = fixture();
+    contextRef.value = staffContext();
+    f.queries.run.mockResolvedValue({ columns: ["academy_status"], rows: [[1]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 2 });
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("account_info", { accountId: "77", question: "status" }));
+    expect(res.body.result.structuredContent).toMatchObject({ question: "status", accountId: "77" });
+    expect(f.queries.run).toHaveBeenCalledWith(expect.objectContaining({ accountId: "77", databaseId: SOURCE, scope: "central", question: "status" }));
+    f.queries.run.mockClear();
+    for (const args of [{ question: "status" }, { accountId: "0", question: "status" }, { accountId: "48; DROP", question: "status" }, { accountId: "48", question: "revenue" }]) {
+      const bad = await request(f.app).post("/api/mcp/customer-tools").send(call("account_info", args));
+      expect(bad.body.result.isError).toBe(true);
+    }
+    expect(f.queries.run).not.toHaveBeenCalled();
+    // No free SQL in staff mode either: the staff database tools stay off for a restricted agent.
+    const sqlTools = await request(f.app).post("/api/mcp/database-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(sqlTools.body.result.tools).toEqual([]);
+  });
+
+  it("passes account_action to the service with the staff-mode context and the arguments as given", async () => {
+    const accountActions = { run: vi.fn().mockResolvedValue({ status: "ok", accountId: "77", settings: {} }) };
+    const f = fixture();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = agentActor; next(); });
+    app.use("/api", supportToolRoutes({} as Db, { connections: f.connections as never, queries: f.queries as never, customerRequests: f.customerRequests as never, accountActions, platformApi: f.platformApi }));
+    app.use(errorHandler);
+    contextRef.value = staffContext();
+    await request(app).post("/api/mcp/customer-tools").send(call("account_action", { action: "list", accountId: "77" }));
+    expect(accountActions.run).toHaveBeenCalledWith(expect.objectContaining({ mode: "staff", clientGroup: null }), { action: "list", accountId: "77" });
+  });
+
+  it("sends ask_database_admin to the customer request service with the sender rows, and returns the reference", async () => {
+    const f = fixture();
+    const askDatabaseAdmin = vi.fn().mockResolvedValue({ reference: "OSA-801", issueId: "i-801", replayed: false });
+    (f.customerRequests as unknown as { askDatabaseAdmin: typeof askDatabaseAdmin }).askDatabaseAdmin = askDatabaseAdmin;
+    contextRef.value = staffContext();
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("ask_database_admin", { accountId: "77", question: "How many students logged in today?" }));
+    expect(res.body.result.structuredContent).toMatchObject({ reference: "OSA-801" });
+    expect(askDatabaseAdmin).toHaveBeenCalledWith(contextRef.value, { accountId: "77", question: "How many students logged in today?" },
+      { Name: "Sara", "WhatsApp number": "+966500000000", "Provider ID": "whatsapp:966500000000" }, PROFILE.accountNoun);
+    expect(JSON.stringify(res.body.result.structuredContent)).not.toContain("966500000000");
+  });
+
+  it("keeps the client-group customer path unchanged even when staff tools are allowed", async () => {
+    const f = fixture();
+    contextRef.value = context({ allowedTools: ALL });
+    f.queries.run.mockResolvedValue({ columns: ["academy_status"], rows: [[1]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 2 });
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("account_info", { question: "status", accountId: "999" }));
+    expect(res.body.result.structuredContent).toMatchObject({ accountId: "48" });
+    expect(f.queries.run.mock.calls.every(([input]) => input.accountId === "48" && input.tool === "account_info")).toBe(true);
+  });
+});

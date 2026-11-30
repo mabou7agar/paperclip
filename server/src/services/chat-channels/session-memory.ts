@@ -28,6 +28,8 @@ export const CHAT_SESSION_MEMORY_HEADING = "## Earlier sessions of this chat";
  * work and stays on the board) and names its chat conversation in originId.
  */
 export const CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX = "chat_conversation:";
+/** First line of a staff-mode question to the database administrator (also linked by CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX). */
+export const DATABASE_ADMIN_QUESTION_MARKER = "A team member asked the database administrator a question from chat.";
 export function chatCustomerRequestOriginId(conversationId: string): string {
   return `${CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX}${conversationId}`;
 }

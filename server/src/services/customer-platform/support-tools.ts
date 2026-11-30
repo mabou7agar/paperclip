@@ -12,6 +12,9 @@ import {
 import type { ChatClientGroupClient } from "@paperclipai/shared";
 import { forbidden } from "../../errors.js";
 import { clientGroupForResource } from "../chat-channels/client-groups/core.js";
+import { chatConversationMode } from "../chat-channels/role-routing.js";
+import { supportGroupMarker } from "../chat-channels/support-groups/core.js";
+import { isLowTrustSourcedIssue } from "../low-trust-runtime-containment.js";
 import { projectToolContext } from "../project-tool-context.js";
 import { isRestrictedCustomerAgent, restrictedToolAllowList } from "../restricted-agents.js";
 import type { PlatformProfile } from "./platform-api.js";
@@ -20,7 +23,10 @@ import type { PlatformProfile } from "./platform-api.js";
 export const ACCOUNT_INFO_TOOL_NAME = "account_info";
 export const ACCOUNT_ACTION_TOOL_NAME = "account_action";
 export const FILE_CUSTOMER_REQUEST_TOOL_NAME = "file_customer_request";
-export type CustomerToolName = typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME;
+/** Staff mode only: hand a question to the database administrator agent. */
+export const ASK_DATABASE_ADMIN_TOOL_NAME = "ask_database_admin";
+export type CustomerToolName =
+  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME;
 
 /**
  * Old tool names still accepted (in restrictedTools.allow and in tool calls)
@@ -34,7 +40,7 @@ export const CUSTOMER_TOOL_ALIASES: Readonly<Record<string, CustomerToolName>> =
 
 /** Tools a customer-facing (restricted) agent may hold: canonical names and their old aliases. */
 export const CUSTOMER_TOOL_NAMES = [
-  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ...Object.keys(CUSTOMER_TOOL_ALIASES),
+  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, ...Object.keys(CUSTOMER_TOOL_ALIASES),
 ] as readonly string[];
 
 /** Canonical staff database tool names. */
@@ -49,7 +55,7 @@ export const STAFF_TOOL_ALIASES: Readonly<Record<string, StaffToolName>> = Objec
 });
 
 export function canonicalCustomerTool(name: unknown): CustomerToolName | null {
-  if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME) return name;
+  if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME) return name;
   return typeof name === "string" ? CUSTOMER_TOOL_ALIASES[name] ?? null : null;
 }
 
@@ -136,12 +142,66 @@ export function accountActionTool(profile: Pick<PlatformProfile, "actions" | "ac
   };
 }
 
-/** The customer tool for one allowed name (canonical or alias), or null for a name that is not a customer tool. */
-export function customerToolFor(name: string, profile: PlatformProfile): McpTool | null {
+/** Staff mode: the same settings tool for any account the team member names (accountId). */
+export function staffAccountActionTool(profile: Pick<PlatformProfile, "actions" | "accountNoun"> & Partial<Pick<PlatformProfile, "staffApproval">>, name: string = ACCOUNT_ACTION_TOOL_NAME): McpTool {
+  const noun = profile.accountNoun.en;
+  const ids = profile.actions.map((action) => action.id);
+  const settings = ids.length > 0
+    ? `setting: ${profile.actions.map((action) => `'${action.id}' (${action.label.en})`).join(", ")}. `
+    : "No settings are set up to be changed from here yet. ";
+  return {
+    name,
+    description:
+      `Read or change one ${noun}'s settings for a team member; accountId is the ${noun} id. action 'list': current values. ` +
+      "action 'request': call it when the team member asks to change one setting; the tool checks that they may approve (linked team members with an allowed role), posts the confirmation question naming the account to the chat for you and returns a confirmationId. " +
+      "action 'confirm': when the team member who asked replies yes or no to that question, call confirm; the account and the question come from the open request (confirmationId optional) and the reply itself is checked (only a plain yes applies, no cancels). Never call request again for a yes or no. " +
+      settings,
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "request", "confirm"] },
+        accountId: ACCOUNT_ID_SCHEMA,
+        setting: ids.length > 0 ? { type: "string", enum: ids } : { type: "string" },
+        value: { type: "boolean" },
+        confirmationId: { type: "string", pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+      },
+      required: ["action", "accountId"],
+      additionalProperties: false,
+    },
+  };
+}
+
+export function askDatabaseAdminTool(profile: Pick<PlatformProfile, "accountNoun">): McpTool {
+  const noun = profile.accountNoun.en;
+  return {
+    name: ASK_DATABASE_ADMIN_TOOL_NAME,
+    description:
+      `Hand a question the account_info questions cannot answer, or one that needs investigation, to the database administrator. accountId: the ${noun} id when the question is about one ${noun}. ` +
+      "question: what the team member wants to know, in plain words. Returns a reference to give the team member; the answer is posted in this chat when the administrator finishes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: ACCOUNT_ID_SCHEMA,
+        question: { type: "string", minLength: 3, maxLength: 4000 },
+      },
+      required: ["question"],
+      additionalProperties: false,
+    },
+  };
+}
+
+/**
+ * The customer tool for one allowed name (canonical or alias), or null for a
+ * name that is not a customer tool. In staff mode account_info and
+ * account_action take an accountId and ask_database_admin is offered; in
+ * customer mode (client groups, customers' chats) staff-only tools never are.
+ */
+export function customerToolFor(name: string, profile: PlatformProfile, mode: SupportToolMode = "customer"): McpTool | null {
   const canonical = canonicalCustomerTool(name);
-  if (canonical === ACCOUNT_INFO_TOOL_NAME) return accountInfoTool(profile, name);
-  if (canonical === ACCOUNT_ACTION_TOOL_NAME) return accountActionTool(profile, name);
+  if (canonical === ACCOUNT_INFO_TOOL_NAME) return mode === "staff" ? { ...staffAccountInfoTool(profile), name } : accountInfoTool(profile, name);
+  if (canonical === ACCOUNT_ACTION_TOOL_NAME) return mode === "staff" ? staffAccountActionTool(profile, name) : accountActionTool(profile, name);
   if (canonical === FILE_CUSTOMER_REQUEST_TOOL_NAME) return FILE_CUSTOMER_REQUEST_TOOL;
+  if (canonical === ASK_DATABASE_ADMIN_TOOL_NAME) return mode === "staff" ? askDatabaseAdminTool(profile) : null;
   return null;
 }
 
@@ -194,7 +254,12 @@ export function customerDbSchemaTool(profile: Pick<PlatformProfile, "accountNoun
   };
 }
 
+/** customer: client groups and customers' chats (the account is the client group's). staff: role-routed team chats. */
+export type SupportToolMode = "customer" | "staff";
+
 export interface SupportToolContext {
+  /** Absent means customer mode. Set by Paperclip from stored data (role-routing.ts), never from arguments. */
+  mode?: SupportToolMode;
   companyId: string;
   agentId: string;
   runId: string;
@@ -275,15 +340,30 @@ export async function supportToolContext(db: Db, actor: Request["actor"]): Promi
     .orderBy(desc(chatConversations.updatedAt))
     .limit(1);
   let clientGroup: ChatClientGroupClient | null = null;
+  let supportGroup = false;
   if (binding?.resourceId) {
     const [resource] = await db
       .select({ type: chatEndpointResources.type, availability: chatEndpointResources.availability, metadata: chatEndpointResources.metadata })
       .from(chatEndpointResources)
       .where(and(eq(chatEndpointResources.id, binding.resourceId), eq(chatEndpointResources.endpointId, binding.endpointId)));
     clientGroup = clientGroupForResource({ provider: binding.provider }, resource ?? null, binding.isDirectMessage);
+    supportGroup = !binding.isDirectMessage && supportGroupMarker(resource ?? null) !== null;
   }
   const adapterConfig = (agent.adapterConfig ?? {}) as Record<string, unknown>;
+  // Staff mode only from stored data: the routed agent, the linked member who
+  // started the task or the support group marker; never in a client group or a
+  // task an unlinked person wrote to.
+  const mode: SupportToolMode = binding && chatConversationMode({
+    endpoint: { provider: binding.provider, assignedAgentId: binding.assignedAgentId, setup: binding.setup },
+    agentId: run.agentId,
+    isDirectMessage: binding.isDirectMessage,
+    clientGroup: clientGroup !== null,
+    supportGroup,
+    lowTrust: isLowTrustSourcedIssue(issue),
+    startedByUserId: issue.createdByUserId ?? null,
+  }) === "staff" ? "staff" : "customer";
   return {
+    mode,
     companyId: run.companyId,
     agentId: run.agentId,
     runId: run.id,

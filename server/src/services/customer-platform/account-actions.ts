@@ -19,6 +19,7 @@ import {
 } from "./platform-api.js";
 import { senderPhoneDigits, singleSender, verifyAccountOwner, wakeSenders, type OwnerCheck, type OwnerRefusalReason, type WakeSender } from "./owner-verification.js";
 import { staffLookup, type StaffLookup } from "./staff-approval.js";
+import { roleRoutingOf } from "../chat-channels/role-routing.js";
 
 /**
  * The customer account_action tool (also accepted under its old name): list,
@@ -53,6 +54,8 @@ export const ACCOUNT_ACTION_ENTITY = "account_action";
 export const CONFIRMATION_TTL_MS = 10 * 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const INPUT_KEYS = new Set(["action", "setting", "value", "confirmationId"]);
+/** Staff mode also takes the account the team member names; customer mode never does. */
+const STAFF_INPUT_KEYS = new Set([...INPUT_KEYS, "accountId"]);
 
 export class AccountActionError extends Error {
   constructor(readonly code: string, message: string) {
@@ -200,10 +203,12 @@ export function confirmationSentence(
   value: boolean,
   accountName: string | null,
   noun: LocalizedText,
+  /** Staff mode: the account the team member named, used when there is no name. */
+  accountId?: string | null,
 ): { en: string; ar: string; warning: LocalizedText | null } {
   const label = action.label;
-  const where = accountName ? ` for ${accountName}` : "";
-  const whereAr = accountName ? ` ${arabicForNoun(noun.ar)} ${accountName}` : "";
+  const where = accountName ? ` for ${accountName}` : accountId ? ` for ${noun.en} ${accountId}` : "";
+  const whereAr = accountName ? ` ${arabicForNoun(noun.ar)} ${accountName}` : accountId ? ` ${arabicForNoun(noun.ar)} رقم ${accountId}` : "";
   const warning = (value ? action.warnings?.on : action.warnings?.off) ?? null;
   const en = `Do you confirm you want to turn ${value ? "ON" : "OFF"} ${label.en}${where}? ${warning ? `${warning.en} ` : ""}Reply "yes" to confirm or "no" to cancel.`;
   const ar = `هل تؤكد ${value ? "تشغيل" : "إيقاف"} ${label.ar}${whereAr}؟ ${warning ? `${warning.ar} ` : ""}اكتب "نعم" للتأكيد أو "لا" للإلغاء.`;
@@ -250,6 +255,8 @@ export const ACCOUNT_ACTION_MESSAGES = {
   managerNotVerified: "The owner account's mobile number is not verified, or the account is inactive.",
   ambiguousMatch: "More than one owner account matches this number; the team must check it.",
   noMatch: "This number is not the {noun} owner's verified number.",
+  notStaff: "Only a linked team member with an allowed role can change settings from here (and staff approval must be turned on for the company). Offer to file a request for the team instead (file_customer_request).",
+  accountRequired: "Give the {noun} id (accountId) to read or change its settings.",
 } as const;
 
 function message(key: keyof typeof ACCOUNT_ACTION_MESSAGES, noun: string): string {
@@ -262,14 +269,19 @@ function refusal(code: string, message: string, extra: Record<string, unknown> =
 
 export interface AccountActionInput {
   action: "list" | "request" | "confirm";
+  /** Staff mode only: the account the team member named (validated). */
+  accountId?: string;
   setting?: string;
   value?: boolean;
   confirmationId?: string;
 }
 
-export function parseAccountActionInput(raw: Record<string, unknown>, profile: Pick<PlatformProfile, "actions">): AccountActionInput {
-  // Nothing else is accepted: in particular no wording for the question.
-  if (Object.keys(raw).some((key) => !INPUT_KEYS.has(key))) throw new AccountActionError("invalid_input", "Only action, setting, value and confirmationId are accepted.");
+export function parseAccountActionInput(raw: Record<string, unknown>, profile: Pick<PlatformProfile, "actions">, mode: "customer" | "staff" = "customer"): AccountActionInput {
+  // Nothing else is accepted: in particular no wording for the question, and no account in customer mode.
+  const keys = mode === "staff" ? STAFF_INPUT_KEYS : INPUT_KEYS;
+  if (Object.keys(raw).some((key) => !keys.has(key)))
+    throw new AccountActionError("invalid_input", mode === "staff" ? "Only action, accountId, setting, value and confirmationId are accepted." : "Only action, setting, value and confirmationId are accepted.");
+  const accountId = mode === "staff" && raw.accountId !== undefined ? normalizeAccountId(raw.accountId) : undefined;
   const action = raw.action;
   if (action !== "list" && action !== "request" && action !== "confirm") throw new AccountActionError("invalid_action", "action must be 'list', 'request' or 'confirm'.");
   if (raw.setting !== undefined && !actionById(profile, raw.setting)) throw new AccountActionError("unknown_setting", ACCOUNT_ACTION_MESSAGES.unknownSetting);
@@ -278,6 +290,7 @@ export function parseAccountActionInput(raw: Record<string, unknown>, profile: P
     throw new AccountActionError("invalid_confirmation", "confirmationId is not one this tool issued.");
   return {
     action,
+    ...(accountId !== undefined ? { accountId } : {}),
     ...(raw.setting !== undefined ? { setting: raw.setting as string } : {}),
     ...(raw.value !== undefined ? { value: raw.value as boolean } : {}),
     ...(raw.confirmationId !== undefined ? { confirmationId: raw.confirmationId as string } : {}),
@@ -334,7 +347,14 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
   const now = deps.now ?? (() => new Date());
   const newId = deps.newId ?? randomUUID;
 
-  function accountOf(context: SupportToolContext, profile: PlatformProfile): string {
+  const staffMode = (context: SupportToolContext) => context.mode === "staff";
+
+  /** Customer mode: the conversation's client group, never an argument. Staff mode: the validated accountId. */
+  function accountOf(context: SupportToolContext, profile: PlatformProfile, input: AccountActionInput): string {
+    if (staffMode(context)) {
+      if (!input.accountId) throw new AccountActionError("account_required", message("accountRequired", profile.accountNoun.en));
+      return input.accountId;
+    }
     if (!context.clientGroup) throw new CustomerDbQueryError("account_not_linked", message("notLinked", profile.accountNoun.en));
     return normalizeAccountId(context.clientGroup.academyId);
   }
@@ -361,6 +381,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
    * still need a phone number (the platform keeps its last four digits).
    */
   async function approverOf(context: SupportToolContext, profile: PlatformProfile, accountId: string, sender: WakeSender): Promise<Approver> {
+    // Staff mode: the sender must be staff; the account owner path is for client groups.
+    if (staffMode(context)) return (await staffApprover(context, profile, sender)) ?? { kind: "none", reason: "not_staff" };
     let owner: OwnerCheck;
     try {
       owner = await ownerOf(context, profile, accountId, sender);
@@ -377,16 +399,21 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     if (!profile.staffApproval.enabled) return null;
     const phone = senderPhoneDigits(sender);
     if (!phone || !/^[1-9]\d{7,14}$/.test(phone)) return null;
-    const member = await staff({ companyId: context.companyId, principalId: sender.principalId, roles: profile.staffApproval.roles });
+    // Allowed roles may name company membership roles or this channel's chat roles (roleRouting.memberRoles).
+    const chatRoles = roleRoutingOf(context.conversation?.endpointSetup)?.memberRoles ?? {};
+    const member = await staff({
+      companyId: context.companyId, principalId: sender.principalId, roles: profile.staffApproval.roles,
+      ...(Object.keys(chatRoles).length > 0 ? { chatRoles } : {}),
+    });
     return member ? { kind: "staff", userId: member.userId, name: member.name, role: member.role, phone } : null;
   }
 
   async function refuse(context: SupportToolContext, entityId: string, code: string, details: Record<string, unknown>) {
-    await store.audit(context, ACCOUNT_ACTION_REFUSED, entityId, { code, conversationId: context.conversation?.id ?? null, accountId: context.clientGroup?.academyId ?? null, ...details });
+    await store.audit(context, ACCOUNT_ACTION_REFUSED, entityId, { code, conversationId: context.conversation?.id ?? null, accountId: context.clientGroup?.academyId ?? null, ...(staffMode(context) ? { mode: "staff" } : {}), ...details });
   }
 
-  async function list(context: SupportToolContext, profile: PlatformProfile) {
-    const accountId = accountOf(context, profile);
+  async function list(context: SupportToolContext, profile: PlatformProfile, input: AccountActionInput) {
+    const accountId = accountOf(context, profile, input);
     const client = await deps.platformApi.client(context.companyId);
     const answer = await client.settings(accountId);
     return {
@@ -400,7 +427,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
   }
 
   async function request(context: SupportToolContext, profile: PlatformProfile, input: AccountActionInput) {
-    const accountId = accountOf(context, profile);
+    // Customer mode: the client group's account, checked first as before. Staff mode: after a bare yes/no is handled below.
+    const customerAccountId = staffMode(context) ? null : accountOf(context, profile, input);
     const noun = profile.accountNoun.en;
     if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversationId = context.conversation.id;
@@ -418,14 +446,17 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
           return { status: "already_answered", message: "That question was already answered and its result was already reported. Nothing changed. Do not repeat the result; reply only if they asked something new." };
       }
     }
+    const accountId = customerAccountId ?? accountOf(context, profile, input);
     if (!input.setting || input.value === undefined) throw new AccountActionError("invalid_request", "A request needs setting and value.");
+    const notApprover = staffMode(context) ? refusal("not_staff", message("notStaff", noun), { offerFileRequest: true }) : null;
     if (!sender) {
-      await refuse(context, conversationId, "no_single_sender", { setting: input.setting, value: input.value });
-      return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
+      await refuse(context, conversationId, "no_single_sender", { setting: input.setting, value: input.value, ...(staffMode(context) ? { accountId } : {}) });
+      return notApprover ?? refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
     }
     const owner = await approverOf(context, profile, accountId, sender);
     if (owner.kind === "none") {
-      await refuse(context, conversationId, owner.reason, { setting: input.setting, value: input.value, senderPrincipalId: sender.principalId });
+      await refuse(context, conversationId, owner.reason, { setting: input.setting, value: input.value, senderPrincipalId: sender.principalId, ...(staffMode(context) ? { accountId } : {}) });
+      if (notApprover) return notApprover;
       if (owner.reason === "owner_lookup_not_configured")
         return refusal("not_set_up", message("ownerLookupMissing", noun), { offerFileRequest: true });
       if (owner.reason === "no_data_source")
@@ -448,7 +479,10 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     const requestedAt = now();
     const confirmationId = newId();
     const language = promptLanguage(sender.text);
-    const sentence = confirmationSentence(actionById(profile, input.setting)!, input.value, context.clientGroup?.academyName ?? null, profile.accountNoun);
+    // Customer mode names the client group's account; staff mode names the account id the team member gave.
+    const sentence = staffMode(context)
+      ? confirmationSentence(actionById(profile, input.setting)!, input.value, null, profile.accountNoun, accountId)
+      : confirmationSentence(actionById(profile, input.setting)!, input.value, context.clientGroup?.academyName ?? null, profile.accountNoun);
     // Paperclip posts the question itself; the model never supplies or edits it.
     const prompt = await publishPrompt(context, { confirmationId, text: sentence[language] });
     const pending: PendingAccountAction = {
@@ -484,7 +518,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
   }
 
   async function confirm(context: SupportToolContext, profile: PlatformProfile, input: AccountActionInput) {
-    const accountId = accountOf(context, profile);
+    // Staff mode: the account comes from the open request (a bare yes carries no id); a given id must match it.
+    const accountId = staffMode(context) ? null : accountOf(context, profile, input);
     const noun = profile.accountNoun.en;
     if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversationId = context.conversation.id;
@@ -506,7 +541,10 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     }
 
     const pending = await store.findPending(context.companyId, confirmationId);
-    if (!pending || pending.conversationId !== conversationId || pending.accountId !== accountId) {
+    const accountMatches = pending !== null && (accountId !== null
+      ? pending.accountId === accountId
+      : input.accountId === undefined || pending.accountId === input.accountId);
+    if (!pending || pending.conversationId !== conversationId || !accountMatches) {
       await refuse(context, confirmationId, "unknown_confirmation", {});
       return refusal("unknown_confirmation", "That confirmation is not one this conversation issued. Ask the owner again with a new request.");
     }
@@ -551,18 +589,20 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       await refuse(context, confirmationId, "unknown_setting", { setting: pending.setting });
       return refusal("unknown_setting", ACCOUNT_ACTION_MESSAGES.unknownSetting);
     }
-    const owner = await approverOf(context, profile, accountId, sender);
+    const owner = await approverOf(context, profile, pending.accountId, sender);
     const same = pending.staffUserId
       ? owner.kind === "staff" && owner.userId === pending.staffUserId
       : owner.kind === "owner" && owner.managerId === pending.managerId;
     if (!same || owner.kind === "none") {
       await refuse(context, confirmationId, owner.kind === "none" ? owner.reason : "approver_changed", {});
-      return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
+      return staffMode(context)
+        ? refusal("not_staff", message("notStaff", noun), { offerFileRequest: true })
+        : refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
     }
     const client = await deps.platformApi.client(context.companyId);
     let result: SelfServiceChange;
     try {
-      result = await client.change(accountId, {
+      result = await client.change(pending.accountId, {
         setting: pending.setting,
         value: pending.value,
         requestId: confirmationId,
@@ -572,14 +612,14 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       });
     } catch (error) {
       const code = error instanceof PlatformApiError ? error.code : "failed";
-      await store.audit(context, ACCOUNT_ACTION_FAILED, confirmationId, { code, setting: pending.setting, value: pending.value, accountId, conversationId });
+      await store.audit(context, ACCOUNT_ACTION_FAILED, confirmationId, { code, setting: pending.setting, value: pending.value, accountId: pending.accountId, conversationId });
       // These close the confirmation: a later attempt needs a new request (and a new requestId).
       if (code === "upstream_unavailable" || code === "request_conflict" || code === "not_owner" || code === "staff_not_allowed" || code === "website_disabled")
         await store.saveCancelled(context, confirmationId, { reason: code, conversationId });
       throw error;
     }
     await store.saveConfirmed(context, {
-      confirmationId, conversationId, senderPrincipalId: sender.principalId, accountId, result,
+      confirmationId, conversationId, senderPrincipalId: sender.principalId, accountId: pending.accountId, result,
       managerId: owner.kind === "owner" ? owner.managerId : 0,
       ...(owner.kind === "staff" ? { staffUserId: owner.userId } : {}),
     });
@@ -592,8 +632,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       // No allowed settings: the feature is off for this company.
       if (profile.actions.length === 0)
         return refusal("not_set_up", message("noActions", profile.accountNoun.en), { offerFileRequest: true });
-      const input = parseAccountActionInput(rawArgs, profile);
-      if (input.action === "list") return list(context, profile);
+      const input = parseAccountActionInput(rawArgs, profile, context.mode === "staff" ? "staff" : "customer");
+      if (input.action === "list") return list(context, profile, input);
       if (input.action === "request") return request(context, profile, input);
       return confirm(context, profile, input);
     },
@@ -606,10 +646,10 @@ export type AccountActionService = ReturnType<typeof accountActionService>;
 type Approver =
   | { kind: "owner"; managerId: number; phone: string }
   | { kind: "staff"; userId: string; name: string; role: string; phone: string }
-  | { kind: "none"; reason: OwnerRefusalReason };
+  | { kind: "none"; reason: OwnerRefusalReason | "not_staff" };
 
 /** A reason the agent may relay; never which number was compared. */
-function publicReason(reason: OwnerRefusalReason, noun: string): string {
+function publicReason(reason: OwnerRefusalReason | "not_staff", noun: string): string {
   switch (reason) {
     case "sender_has_no_number":
       return message("senderHasNoNumber", noun);

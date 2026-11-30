@@ -9,7 +9,7 @@ vi.mock("../activity-log.js", () => activity);
 const supportGroup = vi.hoisted(() => ({ recordSupportGroupAlert: vi.fn() }));
 vi.mock("../chat-channels/support-groups/publications.js", () => supportGroup);
 
-const { customerRequestService, customerRequestTitle, parseCustomerRequest, CustomerRequestError } = await import("./customer-requests.js");
+const { customerRequestService, customerRequestTitle, parseCustomerRequest, parseDatabaseAdminQuestion, CustomerRequestError, DATABASE_ADMIN_QUESTION_MARKER } = await import("./customer-requests.js");
 
 function context(overrides: Partial<SupportToolContext> = {}): SupportToolContext {
   return {
@@ -112,5 +112,60 @@ describe("file_customer_request", () => {
 
     supportGroup.recordSupportGroupAlert.mockRejectedValueOnce(new Error("database unavailable"));
     await expect(customerRequestService(dbWithCount(0)).file(context(), { kind: "issue", title: "SMS down", details: "x" }, sender)).resolves.toMatchObject({ reference: "OSA-700", replayed: false });
+  });
+});
+
+describe("ask_database_admin (staff mode)", () => {
+  const DBA = "55555555-5555-4555-8555-555555555555";
+  const staffContext = (overrides: Partial<SupportToolContext> = {}) => context({
+    mode: "staff",
+    clientGroup: null,
+    allowedTools: ["account_info", "ask_database_admin"],
+    conversation: { id: "dm-1", endpointId: "ep-1", provider: "whatsapp", label: "Sara", isDirectMessage: true, endpointAssignedAgentId: "pm-1", endpointSetup: { roleRouting: { memberRoles: {}, routes: {}, databaseAdminAgentId: DBA } }, sponsorUserId: "owner" },
+    ...overrides,
+  });
+
+  it("creates a task for the configured administrator, linked to this chat so the answer comes back here, and wakes it", async () => {
+    const heartbeat = { wakeup: vi.fn().mockResolvedValue(undefined) };
+    const result = await customerRequestService(dbWithCount(0), { heartbeat }).askDatabaseAdmin(staffContext(), { accountId: "77", question: "How many students logged in today?" }, sender, { en: "academy" });
+    expect(result).toEqual({ reference: "OSA-700", issueId: "new-issue", replayed: false });
+    const [companyId, input] = issues.create.mock.calls[0]!;
+    expect(companyId).toBe("co-1");
+    expect(input).toMatchObject({
+      title: "Database question (academy 77): How many students logged in today?",
+      status: "todo", assigneeAgentId: DBA, originId: "chat_conversation:dm-1", projectId: "osarh-project",
+      idempotencyKey: expect.stringMatching(/^database-admin-question:run-1:/),
+    });
+    expect(input.description.startsWith(DATABASE_ADMIN_QUESTION_MARKER)).toBe(true);
+    expect(input.description).toContain("Academy id: 77");
+    expect(input.description).toContain("> How many students logged in today?");
+    expect(input.description).toContain("Reply to customer:");
+    expect(input.description).toContain("Asked by: Sara");
+    // No phone number in the task, and the task is not quarantined: the administrator keeps its tools.
+    expect(input.description).not.toContain("966500000000");
+    expect(input).not.toHaveProperty("sourceTrust");
+    expect(issues.addComment).not.toHaveBeenCalled();
+    expect(supportGroup.recordSupportGroupAlert).not.toHaveBeenCalled();
+    expect(activity.logActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: "database_admin_question.asked", entityId: "new-issue" }));
+    expect(heartbeat.wakeup).toHaveBeenCalledWith(DBA, expect.objectContaining({ reason: "issue_assigned" }));
+  });
+
+  it("refuses clearly when no administrator is set, and never creates a task", async () => {
+    const unset = staffContext({ conversation: { ...staffContext().conversation!, endpointSetup: { roleRouting: { memberRoles: {}, routes: {} } } } });
+    await expect(customerRequestService(dbWithCount(0)).askDatabaseAdmin(unset, { question: "Why is login slow?" }, sender)).rejects.toMatchObject({ code: "database_admin_not_set" });
+    await expect(customerRequestService(dbWithCount(0)).askDatabaseAdmin(staffContext({ conversation: { ...staffContext().conversation!, endpointSetup: {} } }), { question: "Why is login slow?" }, sender))
+      .rejects.toMatchObject({ code: "database_admin_not_set" });
+    expect(issues.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses outside staff mode (client groups, customer-sourced tasks) and malformed input", async () => {
+    await expect(customerRequestService(dbWithCount(0)).askDatabaseAdmin(context({ conversation: staffContext().conversation }), { question: "Why is login slow?" }, sender)).rejects.toMatchObject({ code: "staff_only" });
+    await expect(customerRequestService(dbWithCount(0)).askDatabaseAdmin(staffContext({ issue: { ...context().issue, sourceTrust: { preset: "low_trust_review" } } }), { question: "Why?" }, sender))
+      .rejects.toMatchObject({ code: "staff_only" });
+    expect(() => parseDatabaseAdminQuestion({ question: "ok", accountId: "77" })).toThrow(/at least 3/);
+    expect(() => parseDatabaseAdminQuestion({ question: "Why is login slow?", accountId: "0" })).toThrow(/positive number/);
+    expect(() => parseDatabaseAdminQuestion({ question: "Why is login slow?", sql: "SELECT 1" })).toThrow(/Only accountId and question/);
+    expect(parseDatabaseAdminQuestion({ question: "  Why is login slow?  " })).toEqual({ accountId: null, question: "Why is login slow?" });
+    expect(issues.create).not.toHaveBeenCalled();
   });
 });

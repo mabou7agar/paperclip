@@ -111,6 +111,15 @@ describe("customer request outcome", () => {
     expect(supportGroup.recordSupportGroupCloseNotice).not.toHaveBeenCalled();
   });
 
+  it("posts a database administrator's answer back to the asking chat, without a support-group close notice", async () => {
+    supportGroup.recordSupportGroupCloseNotice.mockClear();
+    const description = "A team member asked the database administrator a question from chat.\n\nAcademy id: 77";
+    const { tx, inserted } = fakeTx([[ORIGIN], [CURRENT], [{ body: "Reply to customer: 42 students logged in today.", sourceTrust: null }]]);
+    expect(await recordCustomerRequestOutcome(tx, issue({ status: "in_progress", description } as Partial<Issue>), issue({ description } as Partial<Issue>))).toBe(true);
+    expect(JSON.stringify(inserted[0]!.payload)).toContain("42 students logged in today.");
+    expect(supportGroup.recordSupportGroupCloseNotice).not.toHaveBeenCalled();
+  });
+
   it("reads only a comment that starts with the reply prefix", () => {
     expect(customerReplyFrom("Reply to customer:  Done, it is off now. ")).toBe("Done, it is off now.");
     expect(customerReplyFrom("reply to customer: ok")).toBe("ok");
