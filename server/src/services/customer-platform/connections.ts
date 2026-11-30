@@ -3,13 +3,13 @@ import type { Db } from "@paperclipai/db";
 import { companyAcademyDataSources, externalDatabaseConnections, externalServers } from "@paperclipai/db";
 import { conflict, notFound, unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
-import { OsarhDbSidecarClient } from "./sidecar-client.js";
-import { osarhDbPushService, type OsarhDbPushService } from "./sidecar-push.js";
+import { CustomerDbSidecarClient } from "./sidecar-client.js";
+import { customerDbPushService, type CustomerDbPushService } from "./sidecar-push.js";
 import { secretFields, type SecretFields } from "./secret-fields.js";
 import {
   DATABASE_ENGINES,
   MAX_DATABASES_PER_COMPANY,
-  OSARH_DB_PROVIDER,
+  CUSTOMER_MYSQL_PROVIDER,
   databaseConnectionSettings,
   normalizeDatabaseSettings,
   normalizeName,
@@ -19,11 +19,9 @@ import {
 import { externalServerService } from "./servers.js";
 
 export {
-  DEFAULT_CENTRAL_DATABASE,
-  DEFAULT_TENANT_DATABASE_PATTERN,
   MAX_ROWS,
   MAX_STATEMENT_TIMEOUT_MS,
-  OSARH_DB_PROVIDER,
+  CUSTOMER_MYSQL_PROVIDER,
   normalizeDatabaseSettings,
   testFailureMessage,
 } from "./settings.js";
@@ -35,7 +33,7 @@ type ServerRow = typeof externalServers.$inferSelect;
 export interface DatabaseConnectionView {
   id: string;
   companyId: string;
-  provider: typeof OSARH_DB_PROVIDER;
+  provider: typeof CUSTOMER_MYSQL_PROVIDER;
   engine: DatabaseEngine;
   name: string;
   /** The server it is reached through, or null for directly. */
@@ -45,6 +43,7 @@ export interface DatabaseConnectionView {
   user: string;
   centralDatabase: string;
   tenantDatabasePattern: string;
+  tenantLookupSql: string;
   statementTimeoutMs: number;
   maxRows: number;
   staffAgentIds: string[];
@@ -66,6 +65,7 @@ export interface SaveDatabaseConnectionInput {
   user?: string;
   centralDatabase?: string;
   tenantDatabasePattern?: string;
+  tenantLookupSql?: string;
   statementTimeoutMs?: number;
   maxRows?: number;
   staffAgentIds?: string[];
@@ -90,7 +90,7 @@ export function toDatabaseConnectionView(row: DatabaseRow, extra: { passwordSave
   return {
     id: row.id,
     companyId: row.companyId,
-    provider: OSARH_DB_PROVIDER,
+    provider: CUSTOMER_MYSQL_PROVIDER,
     engine: (DATABASE_ENGINES as readonly string[]).includes(row.engine) ? (row.engine as DatabaseEngine) : "mysql",
     name: row.name,
     serverId: row.serverId,
@@ -99,6 +99,7 @@ export function toDatabaseConnectionView(row: DatabaseRow, extra: { passwordSave
     user: settings.connection.user,
     centralDatabase: settings.centralDatabase,
     tenantDatabasePattern: settings.tenantDatabasePattern,
+    tenantLookupSql: settings.tenantLookupSql,
     statementTimeoutMs: settings.statementTimeoutMs,
     maxRows: settings.maxRows,
     staffAgentIds: settings.staffAgentIds,
@@ -171,11 +172,11 @@ export function pickStaffDatabase<T extends { name: string }>(allowed: readonly 
  */
 export function databaseConnectionService(
   db: Db,
-  deps: { sidecar?: Pick<OsarhDbSidecarClient, "pushConfig" | "clearConfig" | "testServer" | "testDatabase" | "query" | "schema" | "databases">; secrets?: SecretFields; now?: () => number } = {},
+  deps: { sidecar?: Pick<CustomerDbSidecarClient, "pushConfig" | "clearConfig" | "testServer" | "testDatabase" | "query" | "schema" | "databases">; secrets?: SecretFields; now?: () => number } = {},
 ) {
-  const sidecar = deps.sidecar ?? new OsarhDbSidecarClient();
+  const sidecar = deps.sidecar ?? new CustomerDbSidecarClient();
   const secrets = deps.secrets ?? secretFields(db);
-  const pushService: OsarhDbPushService = osarhDbPushService(db, { sidecar, secrets, now: deps.now });
+  const pushService: CustomerDbPushService = customerDbPushService(db, { sidecar, secrets, now: deps.now });
   const servers = externalServerService(db, { secrets, push: pushService, sidecar });
 
   async function rows(companyId: string): Promise<DatabaseRow[]> {
@@ -237,7 +238,7 @@ export function databaseConnectionService(
       action,
       entityType,
       entityId: entity.id,
-      details: { provider: OSARH_DB_PROVIDER, ...details },
+      details: { provider: CUSTOMER_MYSQL_PROVIDER, ...details },
     });
   }
 
@@ -287,7 +288,7 @@ export function databaseConnectionService(
       const existing = await rows(companyId);
       if (existing.length >= MAX_DATABASES_PER_COMPANY) throw unprocessable(`A company can have at most ${MAX_DATABASES_PER_COMPANY} databases`);
       const config = normalizeDatabaseSettings(input, null);
-      const name = normalizeName(input.name, null, "OSARH database");
+      const name = normalizeName(input.name, null, "Customer database");
       const serverId = input.serverId ?? null;
       await assertServer(companyId, serverId);
       const password = await applyPassword(companyId, null, input, actorUserId);
@@ -297,7 +298,7 @@ export function databaseConnectionService(
           .insert(externalDatabaseConnections)
           .values({
             companyId,
-            provider: OSARH_DB_PROVIDER,
+            provider: CUSTOMER_MYSQL_PROVIDER,
             engine: input.engine ?? "mysql",
             name,
             config,
@@ -353,7 +354,7 @@ export function databaseConnectionService(
 
     async remove(companyId: string, id: string, actorUserId: string | null): Promise<{ removed: boolean }> {
       const existing = await row(companyId, id);
-      if ((await academyDataSourceId(companyId)) === id) throw conflict("This database is the academy data source; choose another source or unset it first");
+      if ((await academyDataSourceId(companyId)) === id) throw conflict("This database is the customer data source; choose another source or unset it first");
       await db.delete(externalDatabaseConnections).where(eq(externalDatabaseConnections.id, id));
       await secrets.remove(existing.passwordSecretId);
       await audit(existing, "database_connection.removed", actorUserId, {});
@@ -374,7 +375,7 @@ export function databaseConnectionService(
         result = {
           ok: true,
           code: "ok",
-          message: tested.databaseCount === null ? "Connected." : `Connected. ${tested.databaseCount} academy database${tested.databaseCount === 1 ? "" : "s"} found.`,
+          message: tested.databaseCount === null ? "Connected." : `Connected. ${tested.databaseCount} tenant database${tested.databaseCount === 1 ? "" : "s"} found.`,
           serverVersion: tested.serverVersion || null,
           databaseCount: tested.databaseCount,
           failedServerId: null,

@@ -1,4 +1,4 @@
-import type { OsarhDbCell } from "./sidecar-client.js";
+import type { CustomerDbCell } from "./sidecar-client.js";
 import { looksLikeBareInternationalPhone } from "./phone-numbers.js";
 
 /**
@@ -35,12 +35,12 @@ export function maskValue(value: string): string {
 
 export interface MaskedResult {
   columns: string[];
-  rows: OsarhDbCell[][];
+  rows: CustomerDbCell[][];
   maskedColumns: string[];
 }
 
 export function maskResult(
-  result: { columns: string[]; rows: OsarhDbCell[][] },
+  result: { columns: string[]; rows: CustomerDbCell[][] },
   unmaskedColumns: readonly string[] = [],
 ): MaskedResult {
   const allowed = new Set(unmaskedColumns.map((c) => c.toLowerCase()));

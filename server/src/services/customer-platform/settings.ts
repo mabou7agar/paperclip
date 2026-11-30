@@ -1,13 +1,13 @@
 import type { ExternalDatabaseConnectionConfig, externalDatabaseConnections } from "@paperclipai/db";
 import { unprocessable } from "../../errors.js";
-import { OsarhDbSidecarError } from "./sidecar-client.js";
-import { OsarhDbSidecarUnconfiguredError } from "./sidecar-config.js";
+import { CustomerDbSidecarError } from "./sidecar-client.js";
+import { CustomerDbSidecarUnconfiguredError } from "./sidecar-config.js";
+import { assertConfiguredSql } from "./configured-sql.js";
 
-export const OSARH_DB_PROVIDER = "osarh_mysql" as const;
+/** The stored provider value of every customer database row (kept: existing rows and a check constraint use it). */
+export const CUSTOMER_MYSQL_PROVIDER = "osarh_mysql" as const;
 export const DATABASE_ENGINES = ["mysql"] as const;
 export type DatabaseEngine = (typeof DATABASE_ENGINES)[number];
-export const DEFAULT_CENTRAL_DATABASE = "osarh_platform";
-export const DEFAULT_TENANT_DATABASE_PATTERN = "^(?:osarh_[a-f0-9]{20,32}|[a-f0-9]{32})$";
 export const MAX_STATEMENT_TIMEOUT_MS = 5000;
 export const MAX_ROWS = 50;
 export const MAX_SERVERS_PER_COMPANY = 50;
@@ -26,8 +26,9 @@ export function databaseConnectionSettings(row: Pick<DatabaseRow, "config">): Re
   const connection = raw.connection ?? raw.mysql ?? { host: "", port: 3306, user: "" };
   return {
     connection: { host: String(connection.host ?? ""), port: Number(connection.port ?? 3306), user: String(connection.user ?? "") },
-    centralDatabase: raw.centralDatabase ?? DEFAULT_CENTRAL_DATABASE,
-    tenantDatabasePattern: raw.tenantDatabasePattern ?? DEFAULT_TENANT_DATABASE_PATTERN,
+    centralDatabase: raw.centralDatabase ?? "",
+    tenantDatabasePattern: raw.tenantDatabasePattern ?? "",
+    tenantLookupSql: raw.tenantLookupSql ?? "",
     statementTimeoutMs: raw.statementTimeoutMs ?? MAX_STATEMENT_TIMEOUT_MS,
     maxRows: raw.maxRows ?? MAX_ROWS,
     staffAgentIds: Array.isArray(raw.staffAgentIds) ? raw.staffAgentIds.filter((id): id is string => typeof id === "string") : [],
@@ -40,6 +41,7 @@ export interface DatabaseSettingsInput {
   user?: string;
   centralDatabase?: string;
   tenantDatabasePattern?: string;
+  tenantLookupSql?: string;
   statementTimeoutMs?: number;
   maxRows?: number;
   staffAgentIds?: string[];
@@ -54,8 +56,9 @@ export function normalizeDatabaseSettings(input: DatabaseSettingsInput, current:
       port: Number(input.port ?? base.port ?? 3306),
       user: String(input.user ?? base.user ?? "").trim(),
     },
-    centralDatabase: (input.centralDatabase ?? current?.centralDatabase ?? DEFAULT_CENTRAL_DATABASE).trim(),
-    tenantDatabasePattern: (input.tenantDatabasePattern ?? current?.tenantDatabasePattern ?? DEFAULT_TENANT_DATABASE_PATTERN).trim(),
+    centralDatabase: (input.centralDatabase ?? current?.centralDatabase ?? "").trim(),
+    tenantDatabasePattern: (input.tenantDatabasePattern ?? current?.tenantDatabasePattern ?? "").trim(),
+    tenantLookupSql: (input.tenantLookupSql ?? current?.tenantLookupSql ?? "").trim(),
     statementTimeoutMs: input.statementTimeoutMs ?? current?.statementTimeoutMs ?? MAX_STATEMENT_TIMEOUT_MS,
     maxRows: input.maxRows ?? current?.maxRows ?? MAX_ROWS,
     staffAgentIds: [...new Set(input.staffAgentIds ?? current?.staffAgentIds ?? [])],
@@ -63,13 +66,18 @@ export function normalizeDatabaseSettings(input: DatabaseSettingsInput, current:
   if (!HOST.test(config.connection.host)) throw unprocessable("Database host is required (as seen from the chosen server)");
   if (!USER.test(config.connection.user)) throw unprocessable("Database user is required");
   if (!Number.isInteger(config.connection.port) || config.connection.port < 1 || config.connection.port > 65535) throw unprocessable("Database port is invalid");
+  if (!config.centralDatabase) throw unprocessable("Central database name is required");
   if (!DB_NAME.test(config.centralDatabase)) throw unprocessable("Central database name is invalid");
-  if (!/^\^[\s\S]{1,200}\$$/.test(config.tenantDatabasePattern)) throw unprocessable("Tenant database pattern must be an anchored regular expression (^...$)");
-  try {
-    new RegExp(config.tenantDatabasePattern);
-  } catch {
-    throw unprocessable("Tenant database pattern is not a valid regular expression");
+  // Both tenant settings are optional; without them tenant-scope queries are refused.
+  if (config.tenantDatabasePattern) {
+    if (!/^\^[\s\S]{1,200}\$/.test(config.tenantDatabasePattern)) throw unprocessable("Tenant database pattern must be an anchored regular expression (^...$)");
+    try {
+      new RegExp(config.tenantDatabasePattern);
+    } catch {
+      throw unprocessable("Tenant database pattern is not a valid regular expression");
+    }
   }
+  if (config.tenantLookupSql) config.tenantLookupSql = assertConfiguredSql(config.tenantLookupSql, { label: "Tenant lookup SQL", placeholders: "one" });
   if (!Number.isInteger(config.statementTimeoutMs) || config.statementTimeoutMs < 500 || config.statementTimeoutMs > MAX_STATEMENT_TIMEOUT_MS)
     throw unprocessable(`Statement timeout must be between 500 and ${MAX_STATEMENT_TIMEOUT_MS} ms`);
   if (!Number.isInteger(config.maxRows) || config.maxRows < 1 || config.maxRows > MAX_ROWS) throw unprocessable(`Row cap must be between 1 and ${MAX_ROWS}`);
@@ -104,9 +112,9 @@ export function normalizeName(value: string | undefined, current: string | null,
 
 /** Safe, fixed wording for a failed test or query; never a secret or a raw driver message. */
 export function testFailureMessage(error: unknown): { code: string; message: string; serverId?: string } {
-  if (error instanceof OsarhDbSidecarUnconfiguredError)
+  if (error instanceof CustomerDbSidecarUnconfiguredError)
     return { code: "sidecar_unconfigured", message: "The database service is not set up on this instance." };
-  if (error instanceof OsarhDbSidecarError) {
+  if (error instanceof CustomerDbSidecarError) {
     const messages: Record<string, string> = {
       unavailable: "The database service did not answer.",
       unauthorized: "The database service refused Paperclip's signature.",

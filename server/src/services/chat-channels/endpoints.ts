@@ -510,7 +510,7 @@ function providerSetupState(
               .where(eq(agents.id, value));
             if (!agent || agent.companyId !== existing.endpoint.companyId) throw unprocessable("Agent not found in this company");
             if (field === "customerAgentId" && !isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
-              throw unprocessable("The customer agent must be a restricted claude_local agent whose tools are limited to academy_info, file_customer_request and academy_action");
+              throw unprocessable("The customer agent must be a restricted claude_local agent whose tools are limited to account_info, file_customer_request and account_action");
             if (field === "customerAgentId" && value === existing.endpoint.assignedAgentId)
               throw unprocessable("The customer agent must differ from the channel's assigned agent");
             if (field === "customerRequestAssigneeAgentId" && isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))

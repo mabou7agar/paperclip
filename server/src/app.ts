@@ -58,13 +58,13 @@ import { monitoringRoutes } from "./routes/monitoring.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
 import { supportToolRoutes } from "./routes/support-tools.js";
-import { databaseConnectionRoutes, osarhDbSidecarCallbackRoutes } from "./routes/database-connections.js";
-import { databaseConnectionService } from "./services/osarh-db/connections.js";
-import { osarhQueryService } from "./services/osarh-db/queries.js";
-import { customerRequestService } from "./services/osarh-db/customer-requests.js";
-import { osarhApiConnectionService } from "./services/osarh-db/osarh-api.js";
-import { academyActionService } from "./services/osarh-db/academy-actions.js";
-import { optionalOsarhDbSidecarConfig } from "./services/osarh-db/sidecar-config.js";
+import { databaseConnectionRoutes, customerDbSidecarCallbackRoutes } from "./routes/database-connections.js";
+import { databaseConnectionService } from "./services/customer-platform/connections.js";
+import { customerDbQueryService } from "./services/customer-platform/queries.js";
+import { customerRequestService } from "./services/customer-platform/customer-requests.js";
+import { platformApiConnectionService } from "./services/customer-platform/platform-api.js";
+import { accountActionService } from "./services/customer-platform/account-actions.js";
+import { optionalCustomerDbSidecarConfig } from "./services/customer-platform/sidecar-config.js";
 import { emailChannelService } from "./services/email-channels.js";
 import { emailRoutes, emailWebhookRoutes } from "./routes/email.js";
 import { toolActionDeliveryService } from "./services/tool-action-delivery.js";
@@ -653,16 +653,16 @@ export async function createApp(
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
   });
   app.use(chatWebhookRoutes(chatChannels));
-  // Read-only OSARH databases: server and database settings (encrypted
+  // Read-only customer databases: server and database settings (encrypted
   // secrets), the database sidecar's signed "push again" callback, and the
   // customer and staff tools agents reach over MCP.
   const databaseConnections = databaseConnectionService(db);
-  const osarhQueries = osarhQueryService(db, { connections: databaseConnections });
+  const customerDbQueries = customerDbQueryService(db, { connections: databaseConnections });
   const customerRequests = customerRequestService(db, { heartbeat: connectionIntentHeartbeat });
-  const osarhApiConnection = osarhApiConnectionService(db);
-  const academyActions = academyActionService(db, { connections: databaseConnections, queries: osarhQueries, osarhApi: osarhApiConnection });
-  app.use(osarhDbSidecarCallbackRoutes({ connections: databaseConnections }));
-  if (optionalOsarhDbSidecarConfig()) void databaseConnections.pushAll("startup");
+  const platformApiConnection = platformApiConnectionService(db);
+  const accountActions = accountActionService(db, { connections: databaseConnections, queries: customerDbQueries, platformApi: platformApiConnection });
+  app.use(customerDbSidecarCallbackRoutes({ connections: databaseConnections }));
+  if (optionalCustomerDbSidecarConfig()) void databaseConnections.pushAll("startup");
   // The instance validates single-use registration state and its trusted
   // current origin. These exact callback routes are the public setup returns.
   app.get("/api/chat-github/manifest/callback", async (req, res) => {
@@ -817,8 +817,8 @@ export async function createApp(
   api.use(assetRoutes(db, opts.storageService));
   api.use(agentProfileAvatarRoutes(db, opts.storageService));
   api.use(projectToolRoutes(db));
-  api.use(supportToolRoutes(db, { connections: databaseConnections, queries: osarhQueries, customerRequests, academyActions }));
-  api.use(databaseConnectionRoutes(db, { connections: databaseConnections, osarhApi: osarhApiConnection }));
+  api.use(supportToolRoutes(db, { connections: databaseConnections, queries: customerDbQueries, customerRequests, accountActions, platformApi: platformApiConnection }));
+  api.use(databaseConnectionRoutes(db, { connections: databaseConnections, platformApi: platformApiConnection }));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(caseRoutes(db, opts.storageService));

@@ -3,26 +3,26 @@ import path from "node:path";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 /**
- * Where the OSARH database sidecar runs and the signing secret shared with it.
+ * Where the customer database sidecar runs and the signing secret shared with it.
  * Read at call time from PAPERCLIP_OSARH_DB_SIDECAR_URL/_SECRET, or from the
  * instance file secrets/osarh-db-sidecar.json ({"url", "secret"}). The
  * database credentials themselves are company secrets, never here.
  */
-export interface OsarhDbSidecarConfig {
+export interface CustomerDbSidecarConfig {
   url: string;
   secret: string;
 }
 
-export class OsarhDbSidecarUnconfiguredError extends Error {
+export class CustomerDbSidecarUnconfiguredError extends Error {
   constructor() {
     super(
       "The database service is not available on this instance: set PAPERCLIP_OSARH_DB_SIDECAR_URL and PAPERCLIP_OSARH_DB_SIDECAR_SECRET, or write secrets/osarh-db-sidecar.json in the instance folder",
     );
-    this.name = "OsarhDbSidecarUnconfiguredError";
+    this.name = "CustomerDbSidecarUnconfiguredError";
   }
 }
 
-export function parseOsarhDbSidecarConfig(env: Record<string, string | undefined>): OsarhDbSidecarConfig | null {
+export function parseCustomerDbSidecarConfig(env: Record<string, string | undefined>): CustomerDbSidecarConfig | null {
   const rawUrl = env.PAPERCLIP_OSARH_DB_SIDECAR_URL?.trim();
   const secret = env.PAPERCLIP_OSARH_DB_SIDECAR_SECRET?.trim();
   if (!rawUrl || !secret) return null;
@@ -35,12 +35,12 @@ export function parseOsarhDbSidecarConfig(env: Record<string, string | undefined
   if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.search || url.hash)
     throw new Error("PAPERCLIP_OSARH_DB_SIDECAR_URL must be an http(s) URL without credentials, query or fragment");
   if (secret.length < 32) throw new Error("PAPERCLIP_OSARH_DB_SIDECAR_SECRET must be at least 32 characters");
-  const config = { url: url.toString().replace(/\/+$/, "") } as OsarhDbSidecarConfig;
+  const config = { url: url.toString().replace(/\/+$/, "") } as CustomerDbSidecarConfig;
   Object.defineProperty(config, "secret", { value: secret, enumerable: false });
   return config;
 }
 
-export function osarhDbSidecarFileEnv(
+export function customerDbSidecarFileEnv(
   file = path.join(resolvePaperclipInstanceRoot(), "secrets", "osarh-db-sidecar.json"),
 ): Record<string, string | undefined> {
   let raw: string;
@@ -62,19 +62,19 @@ export function osarhDbSidecarFileEnv(
   };
 }
 
-export function osarhDbSidecarConfig(
+export function customerDbSidecarConfig(
   env: Record<string, string | undefined> = process.env,
-  fileEnv: () => Record<string, string | undefined> = () => osarhDbSidecarFileEnv(),
-): OsarhDbSidecarConfig {
-  const config = parseOsarhDbSidecarConfig(env) ?? parseOsarhDbSidecarConfig(fileEnv());
-  if (!config) throw new OsarhDbSidecarUnconfiguredError();
+  fileEnv: () => Record<string, string | undefined> = () => customerDbSidecarFileEnv(),
+): CustomerDbSidecarConfig {
+  const config = parseCustomerDbSidecarConfig(env) ?? parseCustomerDbSidecarConfig(fileEnv());
+  if (!config) throw new CustomerDbSidecarUnconfiguredError();
   return config;
 }
 
 /** The configured sidecar, or null (no throw) for optional start-up work. */
-export function optionalOsarhDbSidecarConfig(): OsarhDbSidecarConfig | null {
+export function optionalCustomerDbSidecarConfig(): CustomerDbSidecarConfig | null {
   try {
-    return osarhDbSidecarConfig();
+    return customerDbSidecarConfig();
   } catch {
     return null;
   }

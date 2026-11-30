@@ -1,11 +1,11 @@
-import type { OsarhDbCell } from "./sidecar-client.js";
+import type { CustomerDbCell } from "./sidecar-client.js";
 
 /**
  * Phone number helpers shared by owner verification and result masking.
  * Kept free of database imports.
  */
 
-/** The country an academy's national-form numbers belong to when nothing says otherwise (OSARH is Saudi). */
+/** The country of an account's national-form numbers when the company sets none (a company setting overrides it). */
 export const DEFAULT_ACADEMY_COUNTRY_CODE = "966";
 
 /**
@@ -28,7 +28,7 @@ export function normalizeCountryCode(value: unknown): string | null {
 }
 
 /** A stored mobile reduced to digits, without a leading international "00". */
-export function storedPhoneDigits(value: OsarhDbCell): string | null {
+export function storedPhoneDigits(value: CustomerDbCell): string | null {
   if (value === null || value === undefined) return null;
   let digits = String(value).replace(/\D+/g, "");
   if (digits.startsWith("00")) digits = digits.slice(2);
@@ -48,7 +48,7 @@ export function splitInternational(digits: string): { countryCode: string; natio
  * sender's country is the academy's country, so a Saudi national number never
  * matches an Emirati sender with the same national digits.
  */
-export function phonesMatch(senderDigits: string, stored: OsarhDbCell, academyCountryCode: string = DEFAULT_ACADEMY_COUNTRY_CODE): boolean {
+export function phonesMatch(senderDigits: string, stored: CustomerDbCell, academyCountryCode: string = DEFAULT_ACADEMY_COUNTRY_CODE): boolean {
   const storedDigits = storedPhoneDigits(stored);
   if (!storedDigits) return false;
   if (storedDigits === senderDigits) return true;

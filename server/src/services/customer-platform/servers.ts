@@ -3,8 +3,8 @@ import type { Db } from "@paperclipai/db";
 import { externalDatabaseConnections, externalServers } from "@paperclipai/db";
 import { conflict, notFound, unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
-import { OsarhDbSidecarClient } from "./sidecar-client.js";
-import type { OsarhDbPushService } from "./sidecar-push.js";
+import { CustomerDbSidecarClient } from "./sidecar-client.js";
+import type { CustomerDbPushService } from "./sidecar-push.js";
 import type { SecretFields } from "./secret-fields.js";
 import { MAX_SERVERS_PER_COMPANY, normalizeName, normalizeServerSettings, testFailureMessage } from "./settings.js";
 import { SSH_HOST_KEY_FINGERPRINT, generateEd25519SshKey, inspectSshPrivateKey, sshPublicKeyFingerprint } from "./ssh-keys.js";
@@ -123,7 +123,7 @@ export function assertServerRoute(
     throw unprocessable("Other servers are reached through this one, so it must be reached directly");
 }
 
-export function externalServerService(db: Db, deps: { secrets: SecretFields; push: OsarhDbPushService; sidecar: Pick<OsarhDbSidecarClient, "testServer"> }) {
+export function externalServerService(db: Db, deps: { secrets: SecretFields; push: CustomerDbPushService; sidecar: Pick<CustomerDbSidecarClient, "testServer"> }) {
   const { secrets, push } = deps;
 
   async function rows(companyId: string): Promise<ServerRow[]> {

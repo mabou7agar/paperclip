@@ -1,16 +1,16 @@
 import { asc, eq } from "drizzle-orm";
 import { externalDatabaseConnections, externalServers, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import { OsarhDbSidecarClient, OsarhDbSidecarError, type OsarhDbSidecarDatabase, type OsarhDbSidecarPush, type OsarhDbSidecarServer } from "./sidecar-client.js";
-import { OsarhDbSidecarUnconfiguredError } from "./sidecar-config.js";
+import { CustomerDbSidecarClient, CustomerDbSidecarError, type CustomerDbSidecarDatabase, type CustomerDbSidecarPush, type CustomerDbSidecarServer } from "./sidecar-client.js";
+import { CustomerDbSidecarUnconfiguredError } from "./sidecar-config.js";
 import type { SecretFields } from "./secret-fields.js";
 import { databaseConnectionSettings } from "./settings.js";
 
-type SidecarPort = Pick<OsarhDbSidecarClient, "pushConfig">;
+type SidecarPort = Pick<CustomerDbSidecarClient, "pushConfig">;
 
 function pushErrorCode(error: unknown): string {
-  if (error instanceof OsarhDbSidecarError) return error.code;
-  if (error instanceof OsarhDbSidecarUnconfiguredError) return "sidecar_unconfigured";
+  if (error instanceof CustomerDbSidecarError) return error.code;
+  if (error instanceof CustomerDbSidecarUnconfiguredError) return "sidecar_unconfigured";
   return "error";
 }
 
@@ -22,7 +22,10 @@ function pushErrorCode(error: unknown): string {
  * version taken before the rows are read, so a push that read older rows
  * always carries an older version and the sidecar ignores it.
  */
-export function osarhDbPushService(db: Db, deps: { sidecar: SidecarPort; secrets: SecretFields; now?: () => number }) {
+/** Anchored and valid, matches no name: sent when a database has no tenant pattern. */
+export const NO_TENANT_DATABASE_PATTERN = "^(?!)$";
+
+export function customerDbPushService(db: Db, deps: { sidecar: SidecarPort; secrets: SecretFields; now?: () => number }) {
   const now = deps.now ?? Date.now;
   let lastVersion = 0;
 
@@ -31,13 +34,13 @@ export function osarhDbPushService(db: Db, deps: { sidecar: SidecarPort; secrets
     return lastVersion;
   }
 
-  async function buildPayload(): Promise<OsarhDbSidecarPush> {
+  async function buildPayload(): Promise<CustomerDbSidecarPush> {
     const version = nextVersion();
     const [serverRows, databaseRows] = await Promise.all([
       db.select().from(externalServers).where(eq(externalServers.enabled, true)).orderBy(asc(externalServers.createdAt)),
       db.select().from(externalDatabaseConnections).where(eq(externalDatabaseConnections.enabled, true)).orderBy(asc(externalDatabaseConnections.createdAt)),
     ]);
-    const servers: OsarhDbSidecarServer[] = [];
+    const servers: CustomerDbSidecarServer[] = [];
     for (const row of serverRows) {
       if (!row.privateKeySecretId) continue;
       try {
@@ -55,7 +58,7 @@ export function osarhDbPushService(db: Db, deps: { sidecar: SidecarPort; secrets
         logger.warn({ serverId: row.id, err: error instanceof Error ? error.name : "error" }, "server left out of the database service push: its key could not be read");
       }
     }
-    const databases: OsarhDbSidecarDatabase[] = [];
+    const databases: CustomerDbSidecarDatabase[] = [];
     for (const row of databaseRows) {
       if (!row.passwordSecretId) continue;
       const settings = databaseConnectionSettings(row);
@@ -69,7 +72,8 @@ export function osarhDbPushService(db: Db, deps: { sidecar: SidecarPort; secrets
           user: settings.connection.user,
           password: await deps.secrets.resolve(row.companyId, row.passwordSecretId),
           centralDatabase: settings.centralDatabase,
-          tenantDatabasePattern: settings.tenantDatabasePattern,
+          // The service expects an anchored pattern; with none set, send one that matches no database.
+          tenantDatabasePattern: settings.tenantDatabasePattern || NO_TENANT_DATABASE_PATTERN,
           limits: { statementTimeoutMs: settings.statementTimeoutMs, maxRows: settings.maxRows },
         });
       } catch (error) {
@@ -103,4 +107,4 @@ export function osarhDbPushService(db: Db, deps: { sidecar: SidecarPort; secrets
   };
 }
 
-export type OsarhDbPushService = ReturnType<typeof osarhDbPushService>;
+export type CustomerDbPushService = ReturnType<typeof customerDbPushService>;

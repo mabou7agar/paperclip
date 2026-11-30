@@ -108,7 +108,7 @@ import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { isRestrictedCustomerAgent } from "../restricted-agents.js";
-import { paperclipSupportMcpServers } from "../osarh-db/runtime-servers.js";
+import { paperclipSupportMcpServers } from "../customer-platform/runtime-servers.js";
 
 type Selection = HeartbeatRuntimeSelectionInput;
 type Selected = Extract<HeartbeatRuntimeSelectionResult, { selected: true }>;

@@ -57,6 +57,7 @@ export interface DatabaseConnection {
   user: string;
   centralDatabase: string;
   tenantDatabasePattern: string;
+  tenantLookupSql: string;
   statementTimeoutMs: number;
   maxRows: number;
   staffAgentIds: string[];
@@ -78,6 +79,7 @@ export interface SaveDatabaseConnectionInput {
   user?: string;
   centralDatabase?: string;
   tenantDatabasePattern?: string;
+  tenantLookupSql?: string;
   statementTimeoutMs?: number;
   maxRows?: number;
   staffAgentIds?: string[];
@@ -120,40 +122,86 @@ export const databaseConnectionsApi = {
     api.put<{ academyDataSourceId: string | null }>(`/companies/${companyId}/academy-data-source`, { databaseId }),
 };
 
-/** The company's OSARH platform API connection. The service token and signing secret are never returned. */
-export interface OsarhApiConnection {
+export interface LocalizedText {
+  en: string;
+  ar: string;
+}
+
+/** A setting an account owner may change from chat. */
+export interface PlatformAction {
+  id: string;
+  label: LocalizedText;
+  warnings?: { on?: LocalizedText; off?: LocalizedText };
+}
+
+export interface InfoTopicQuery {
+  name: string;
+  scope: "central" | "tenant";
+  sql: string;
+}
+
+/** A fixed question the customer tools may answer about an account. */
+export interface InfoTopic {
+  id: string;
+  description: string;
+  queries: InfoTopicQuery[];
+}
+
+/** Non-secret description of the company's customer platform. */
+export interface PlatformProfile {
+  settingsPath: string | null;
+  timestampHeader: string;
+  signatureHeader: string;
+  actorSource: string;
+  accountNoun: LocalizedText;
+  actions: PlatformAction[];
+  ownerLookupSql: string | null;
+  infoTopics: InfoTopic[];
+}
+
+/** The company's customer platform API connection. The service token and signing secret are never returned. */
+export interface PlatformApiConnection {
   configured: boolean;
   baseUrl: string | null;
   token: { saved: boolean };
   signingSecret: { saved: boolean };
-  testAcademyId: string | null;
+  testAccountId: string | null;
   defaultCountryCode: string;
+  profile: PlatformProfile;
   lastTest: LastTest;
   updatedAt: string | null;
 }
 
-export interface SaveOsarhApiConnectionInput {
+export interface SavePlatformApiConnectionInput {
   baseUrl?: string;
   token?: string;
   removeToken?: boolean;
   signingSecret?: string;
   removeSigningSecret?: boolean;
-  testAcademyId?: string | null;
+  testAccountId?: string | null;
   defaultCountryCode?: string | null;
+  settingsPath?: string;
+  timestampHeader?: string | null;
+  signatureHeader?: string | null;
+  actorSource?: string | null;
+  accountNoun?: LocalizedText | null;
+  actions?: PlatformAction[] | null;
+  ownerLookupSql?: string | null;
+  infoTopics?: InfoTopic[] | null;
 }
 
-export interface OsarhApiConnectionTestResult {
+export interface PlatformApiConnectionTestResult {
   ok: boolean;
   code: string;
   message: string;
   settingsCount: number | null;
 }
 
-const osarhApi = (companyId: string) => `/companies/${companyId}/osarh-api-connection`;
+const platformApi = (companyId: string) => `/companies/${companyId}/platform-api-connection`;
 
-export const osarhApiConnectionApi = {
-  get: (companyId: string) => api.get<OsarhApiConnection>(osarhApi(companyId)),
-  save: (companyId: string, input: SaveOsarhApiConnectionInput) => api.put<OsarhApiConnection>(osarhApi(companyId), input),
-  remove: (companyId: string) => api.delete<{ removed: boolean }>(osarhApi(companyId)),
-  test: (companyId: string) => api.post<OsarhApiConnectionTestResult>(`${osarhApi(companyId)}/test`, {}),
+export const platformApiConnectionApi = {
+  get: (companyId: string) => api.get<PlatformApiConnection>(platformApi(companyId)),
+  save: (companyId: string, input: SavePlatformApiConnectionInput) => api.put<PlatformApiConnection>(platformApi(companyId), input),
+  remove: (companyId: string) => api.delete<{ removed: boolean }>(platformApi(companyId)),
+  test: (companyId: string) => api.post<PlatformApiConnectionTestResult>(`${platformApi(companyId)}/test`, {}),
 };

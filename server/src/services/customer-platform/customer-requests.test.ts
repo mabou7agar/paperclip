@@ -38,12 +38,13 @@ beforeEach(() => {
 describe("file_customer_request", () => {
   it("creates the team's task in the conversation's project, assigned to the triage owner, with the customer's words quarantined", async () => {
     const heartbeat = { wakeup: vi.fn().mockResolvedValue(undefined) };
-    const result = await customerRequestService(dbWithCount(0), { heartbeat }).file(context(), { kind: "issue", title: "SMS not sending", details: "رسائل SMS لا تصل للطلاب" }, sender);
+    const result = await customerRequestService(dbWithCount(0), { heartbeat }).file(context(), { kind: "issue", title: "SMS not sending", details: "رسائل SMS لا تصل للطلاب" }, sender, { en: "academy" });
     expect(result).toEqual({ reference: "OSA-700", issueId: "new-issue", replayed: false });
     const [companyId, input] = issues.create.mock.calls[0]!;
     expect(companyId).toBe("co-1");
     expect(input).toMatchObject({ title: "[Test Academy] Issue: SMS not sending", status: "todo", assigneeAgentId: "pm-1", projectId: "osarh-project", idempotencyKey: expect.stringMatching(/^customer-request:run-1:/) });
     expect(input.description).toContain("Academy id: 48");
+    expect(input.description).toContain("Client academy: Test Academy");
     expect(input.description).toContain("Sender: Sara");
     expect(input.description).toContain("WhatsApp number: +966500000000");
     expect(input.description).toContain("From task: OSA-644");
@@ -63,6 +64,9 @@ describe("file_customer_request", () => {
     }), { kind: "feature", title: "Bulk SMS", details: "Please add bulk SMS" }, sender);
     expect(issues.create.mock.calls[0]![1]).toMatchObject({ title: "[Test Academy] Feature request: Bulk SMS", status: "backlog", assigneeAgentId: "triage-1" });
     expect(issues.create.mock.calls[0]![1].description).toContain("waits for the owner's approval");
+    // Without a company noun the task text says "account".
+    expect(issues.create.mock.calls[0]![1].description).toContain("Client account: Test Academy");
+    expect(issues.create.mock.calls[0]![1].description).toContain("Account id: 48");
     expect(heartbeat.wakeup).not.toHaveBeenCalled();
   });
 

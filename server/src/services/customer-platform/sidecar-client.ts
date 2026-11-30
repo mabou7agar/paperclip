@@ -1,8 +1,8 @@
-import { osarhDbSidecarConfig, type OsarhDbSidecarConfig } from "./sidecar-config.js";
-import { osarhDbSignedHeaders } from "./signature.js";
+import { customerDbSidecarConfig, type CustomerDbSidecarConfig } from "./sidecar-config.js";
+import { customerDbSignedHeaders } from "./signature.js";
 
 /** One server as pushed to the sidecar's memory. Secrets travel only on the internal network. */
-export interface OsarhDbSidecarServer {
+export interface CustomerDbSidecarServer {
   id: string;
   host: string;
   port: number;
@@ -13,7 +13,7 @@ export interface OsarhDbSidecarServer {
 }
 
 /** One database as pushed to the sidecar's memory; reached through `serverId`, or directly when null. */
-export interface OsarhDbSidecarDatabase {
+export interface CustomerDbSidecarDatabase {
   id: string;
   engine: "mysql";
   serverId: string | null;
@@ -27,41 +27,41 @@ export interface OsarhDbSidecarDatabase {
 }
 
 /** The full set the sidecar should hold. A push older than the one it holds is ignored. */
-export interface OsarhDbSidecarPush {
+export interface CustomerDbSidecarPush {
   version: number;
-  servers: OsarhDbSidecarServer[];
-  databases: OsarhDbSidecarDatabase[];
+  servers: CustomerDbSidecarServer[];
+  databases: CustomerDbSidecarDatabase[];
 }
 
-export type OsarhDbCell = string | number | boolean | null;
+export type CustomerDbCell = string | number | boolean | null;
 
-export interface OsarhDbQueryResult {
+export interface CustomerDbQueryResult {
   columns: string[];
-  rows: OsarhDbCell[][];
+  rows: CustomerDbCell[][];
   rowCount: number;
   truncated: boolean;
   durationMs: number;
 }
 
-export interface OsarhDbServerTestResult {
+export interface CustomerDbServerTestResult {
   ok: true;
   hostKeyFingerprint: string | null;
   pinned: boolean;
 }
 
-export interface OsarhDbDatabaseTestResult {
+export interface CustomerDbDatabaseTestResult {
   ok: true;
   serverVersion: string;
   databaseCount: number | null;
 }
 
-export interface OsarhDbSchema {
+export interface CustomerDbSchema {
   database: string;
   tables: Array<{ name: string; columns: Array<{ name: string; type: string; nullable: boolean; key: string | null }> }>;
   truncated: boolean;
 }
 
-export class OsarhDbSidecarError extends Error {
+export class CustomerDbSidecarError extends Error {
   constructor(
     readonly code: string,
     message: string,
@@ -70,7 +70,7 @@ export class OsarhDbSidecarError extends Error {
     readonly serverId?: string,
   ) {
     super(message);
-    this.name = "OsarhDbSidecarError";
+    this.name = "CustomerDbSidecarError";
   }
 }
 
@@ -78,15 +78,15 @@ const SAFE_CODE = /^[a-z_]{1,64}$/;
 const SAFE_ID = /^[A-Za-z0-9-]{8,64}$/;
 const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
-function cell(value: unknown): OsarhDbCell {
+function cell(value: unknown): CustomerDbCell {
   if (value === null || value === undefined) return null;
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
   return String(value);
 }
 
-export class OsarhDbSidecarClient {
+export class CustomerDbSidecarClient {
   constructor(
-    private readonly configSource: () => OsarhDbSidecarConfig = () => osarhDbSidecarConfig(),
+    private readonly configSource: () => CustomerDbSidecarConfig = () => customerDbSidecarConfig(),
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {}
 
@@ -98,7 +98,7 @@ export class OsarhDbSidecarClient {
       response = await this.fetchImpl(`${config.url}${path}`, {
         method,
         headers: {
-          ...osarhDbSignedHeaders({ secret: config.secret, method, path, body: text }),
+          ...customerDbSignedHeaders({ secret: config.secret, method, path, body: text }),
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         body: body === undefined ? undefined : text,
@@ -106,18 +106,18 @@ export class OsarhDbSidecarClient {
       });
     } catch {
       // Never surface fetch internals: they may echo the sidecar URL.
-      throw new OsarhDbSidecarError("unavailable", "The database service did not answer");
+      throw new CustomerDbSidecarError("unavailable", "The database service did not answer");
     }
     const value = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     if (response.status === 401)
-      throw new OsarhDbSidecarError("unauthorized", "The database service refused Paperclip's signature; check PAPERCLIP_OSARH_DB_SIDECAR_SECRET", 401);
+      throw new CustomerDbSidecarError("unauthorized", "The database service refused Paperclip's signature; check PAPERCLIP_OSARH_DB_SIDECAR_SECRET", 401);
     if (!response.ok) {
       const code = typeof value?.error === "string" && SAFE_CODE.test(value.error) ? value.error : "failed";
       const message = typeof value?.message === "string" && value.message.length <= 300 ? value.message : "The database request failed";
       const serverId = typeof value?.serverId === "string" && SAFE_ID.test(value.serverId) ? value.serverId : undefined;
-      throw new OsarhDbSidecarError(code, message, response.status, serverId);
+      throw new CustomerDbSidecarError(code, message, response.status, serverId);
     }
-    if (!value || typeof value !== "object") throw new OsarhDbSidecarError("invalid_response", "The database service returned an invalid response");
+    if (!value || typeof value !== "object") throw new CustomerDbSidecarError("invalid_response", "The database service returned an invalid response");
     return value;
   }
 
@@ -132,7 +132,7 @@ export class OsarhDbSidecarClient {
   }
 
   /** Replace the sidecar's full set. `applied` is false when the sidecar already holds a newer version. */
-  async pushConfig(config: OsarhDbSidecarPush): Promise<{ applied: boolean; version: number | null }> {
+  async pushConfig(config: CustomerDbSidecarPush): Promise<{ applied: boolean; version: number | null }> {
     const body = await this.request("POST", "/config", config);
     return { applied: body.applied !== false, version: typeof body.version === "number" ? body.version : null };
   }
@@ -142,7 +142,7 @@ export class OsarhDbSidecarClient {
   }
 
   /** SSH handshake and authentication with one server; reports the key it presented. */
-  async testServer(serverId: string): Promise<OsarhDbServerTestResult> {
+  async testServer(serverId: string): Promise<CustomerDbServerTestResult> {
     const body = await this.request("POST", `/servers/${encodeURIComponent(serverId)}/test`, undefined, 30_000);
     return {
       ok: true,
@@ -152,7 +152,7 @@ export class OsarhDbSidecarClient {
   }
 
   /** Connect to one database (through its server), SELECT 1 and count the databases it knows. */
-  async testDatabase(databaseId: string): Promise<OsarhDbDatabaseTestResult> {
+  async testDatabase(databaseId: string): Promise<CustomerDbDatabaseTestResult> {
     const body = await this.request("POST", `/databases/${encodeURIComponent(databaseId)}/test`, undefined, 30_000);
     const count = Number(body.databaseCount);
     return {
@@ -162,7 +162,7 @@ export class OsarhDbSidecarClient {
     };
   }
 
-  async query(input: { databaseId: string; database: string; sql: string; params?: Array<string | number | boolean | null>; timeoutMs: number; maxRows: number }): Promise<OsarhDbQueryResult> {
+  async query(input: { databaseId: string; database: string; sql: string; params?: Array<string | number | boolean | null>; timeoutMs: number; maxRows: number }): Promise<CustomerDbQueryResult> {
     const body = await this.request("POST", "/query", input, input.timeoutMs + 15_000);
     const columns = Array.isArray(body.columns) ? body.columns.map((c) => String(c)) : [];
     const rows = Array.isArray(body.rows)
@@ -176,9 +176,9 @@ export class OsarhDbSidecarClient {
     return Array.isArray(body.databases) ? body.databases.filter((d): d is string => typeof d === "string") : [];
   }
 
-  async schema(databaseId: string, database: string): Promise<OsarhDbSchema> {
+  async schema(databaseId: string, database: string): Promise<CustomerDbSchema> {
     const body = await this.request("GET", `/schema?databaseId=${encodeURIComponent(databaseId)}&database=${encodeURIComponent(database)}`);
-    const tables = Array.isArray(body.tables) ? (body.tables as OsarhDbSchema["tables"]) : [];
+    const tables = Array.isArray(body.tables) ? (body.tables as CustomerDbSchema["tables"]) : [];
     return { database, tables, truncated: body.truncated === true };
   }
 }
