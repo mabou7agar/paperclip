@@ -23,7 +23,7 @@ export function placeholderCount(sql: string): number {
  * Check saved SQL and return it trimmed (without a trailing semicolon).
  * placeholders "one": exactly one `?`; "at_most_one": zero or one.
  */
-export function assertConfiguredSql(sql: unknown, options: { label: string; placeholders: "one" | "at_most_one" }): string {
+export function assertConfiguredSql(sql: unknown, options: { label: string; placeholders: "one" | "at_most_one" | "one_to_four" }): string {
   if (typeof sql !== "string" || !sql.trim()) throw unprocessable(`${options.label} is required`);
   let checked: string;
   try {
@@ -37,7 +37,21 @@ export function assertConfiguredSql(sql: unknown, options: { label: string; plac
     throw unprocessable(`${options.label} must contain exactly one ? (the account id)`);
   if (options.placeholders === "at_most_one" && count > 1)
     throw unprocessable(`${options.label} may contain at most one ? (the account id)`);
+  if (options.placeholders === "one_to_four" && (count < 1 || count > 4))
+    throw unprocessable(`${options.label} must contain one to four ? (each one is the search text)`);
   return checked;
+}
+
+/** A search text for LIKE: trimmed, one line, wildcards escaped, wrapped in %…%; null when unusable. */
+export function likeSearchTerm(value: unknown): string | null {
+  const text = typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim() : "";
+  if (text.length < 2 || text.length > 80) return null;
+  return `%${text.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+}
+
+/** Every `?` of a search lookup gets the same search text. */
+export function searchParams(sql: string, term: string): string[] {
+  return Array.from({ length: placeholderCount(sql) }, () => term);
 }
 
 /** The parameters for saved SQL: the account id when it has a `?`, else none. */

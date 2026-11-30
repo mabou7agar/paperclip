@@ -64,6 +64,7 @@ export interface PlatformProfile {
   actions: PlatformAction[];
   ownerLookupSql: string | null;
   infoTopics: InfoTopic[];
+  accountLookupSql: string | null;
   staffApproval: { enabled: boolean; roles: string[] };
 }
 
@@ -90,6 +91,7 @@ export const DEFAULT_PLATFORM_PROFILE: PlatformProfile = Object.freeze({
   actions: [],
   ownerLookupSql: null,
   infoTopics: [],
+  accountLookupSql: null,
   staffApproval: { enabled: false, roles: ["owner"] },
 }) as PlatformProfile;
 
@@ -132,6 +134,7 @@ export function resolvePlatformProfile(raw: PlatformApiProfile | null | undefine
     actions,
     ownerLookupSql: typeof stored.ownerLookupSql === "string" && stored.ownerLookupSql.trim() ? stored.ownerLookupSql : null,
     infoTopics,
+    accountLookupSql: typeof stored.accountLookupSql === "string" && stored.accountLookupSql.trim() ? stored.accountLookupSql : null,
     staffApproval: resolveStaffApproval(stored.staffApproval),
   };
 }
@@ -171,6 +174,7 @@ export interface PlatformProfileInput {
   actions?: PlatformAction[] | null;
   ownerLookupSql?: string | null;
   infoTopics?: InfoTopic[] | null;
+  accountLookupSql?: string | null;
   staffApproval?: { enabled: boolean; roles: string[] } | null;
 }
 
@@ -281,6 +285,10 @@ export function normalizePlatformProfile(input: PlatformProfileInput, current: P
       ? assertConfiguredSql(input.ownerLookupSql, { label: "Owner lookup SQL", placeholders: "one" })
       : null;
   if (input.infoTopics !== undefined) next.infoTopics = input.infoTopics ? normalizeInfoTopics(input.infoTopics) : [];
+  if (input.accountLookupSql !== undefined)
+    next.accountLookupSql = input.accountLookupSql && input.accountLookupSql.trim()
+      ? assertConfiguredSql(input.accountLookupSql, { label: "Account lookup SQL", placeholders: "one_to_four" })
+      : null;
   if (input.staffApproval !== undefined)
     next.staffApproval = input.staffApproval ? normalizeStaffApproval(input.staffApproval) : { ...DEFAULT_PLATFORM_PROFILE.staffApproval, roles: [...DEFAULT_PLATFORM_PROFILE.staffApproval.roles] };
   return next;
@@ -657,6 +665,7 @@ function storedProfile(profile: PlatformProfile): PlatformApiProfile {
     actions: profile.actions,
     ownerLookupSql: profile.ownerLookupSql,
     infoTopics: profile.infoTopics,
+    accountLookupSql: profile.accountLookupSql,
     staffApproval: profile.staffApproval,
   };
 }

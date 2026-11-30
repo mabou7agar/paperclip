@@ -48,6 +48,8 @@ export interface PlatformApiProfile {
   /** Read-only SELECT on the central database, one `?` = account id; returns id, phone, active, verified. */
   ownerLookupSql?: string | null;
   infoTopics?: PlatformInfoTopic[];
+  /** Read-only SELECT on the central database to find accounts by name or domain; every `?` is the search text (%text%). Staff mode only. */
+  accountLookupSql?: string | null;
   /** Linked Paperclip staff with one of these company roles may approve changes too (off by default). */
   staffApproval?: PlatformStaffApproval;
 }

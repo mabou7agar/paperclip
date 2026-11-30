@@ -2863,6 +2863,7 @@ const platformProfileSchema = z.object({
   actions: z.array(z.object({ id: z.string(), label: localizedTextSchema, warnings: z.object({ on: localizedTextSchema.optional(), off: localizedTextSchema.optional() }).optional() })),
   ownerLookupSql: z.string().nullable(),
   infoTopics: z.array(z.object({ id: z.string(), description: z.string(), queries: z.array(z.object({ name: z.string(), scope: z.enum(["central", "tenant"]), sql: z.string() })) })),
+  accountLookupSql: z.string().nullable(),
   staffApproval: z.object({ enabled: z.boolean(), roles: z.array(z.string()) }),
 });
 const platformApiConnectionViewSchema = z.object({

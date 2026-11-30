@@ -158,7 +158,8 @@ export function customerDbQueryService(db: Db, deps: { connections: DatabaseConn
     companyId: string;
     databaseId: string;
     actor: CustomerDbQueryActor;
-    accountId: string;
+    /** Required for tenant scope; a central search (find an account) has none. */
+    accountId: string | null;
     scope: "tenant" | "central";
     sql: string;
     params?: Array<string | number | boolean | null>;
@@ -167,14 +168,15 @@ export function customerDbQueryService(db: Db, deps: { connections: DatabaseConn
     maxQueriesPerRun?: number;
     unmaskedColumns?: readonly string[];
   }): Promise<CustomerDbQueryAnswer> {
-    const accountId = normalizeAccountId(input.accountId);
+    if (input.accountId === null && input.scope !== "central") throw new CustomerDbQueryError("account_invalid", "The account id must be a positive number.");
+    const accountId = input.accountId === null ? null : normalizeAccountId(input.accountId);
     const connection = await connections.readyDatabase(input.companyId, input.databaseId);
     const config = connections.config(connection);
     const used = await queriesInRun(input.companyId, input.actor.runId);
     if (used >= (input.maxQueriesPerRun ?? DEFAULT_QUERIES_PER_RUN))
       throw new CustomerDbQueryError("query_budget_exhausted", "This run has used its database query budget.");
-    const database = input.scope === "central" ? config.centralDatabase : await resolveTenantDatabase(input.companyId, connection.id, input.actor, accountId);
-    const base = { companyId: input.companyId, databaseId: connection.id, actor: input.actor, tool: input.tool, question: input.question, accountId, database, sql: input.sql };
+    const database = input.scope === "central" ? config.centralDatabase : await resolveTenantDatabase(input.companyId, connection.id, input.actor, accountId!);
+    const base = { companyId: input.companyId, databaseId: connection.id, actor: input.actor, tool: input.tool, question: input.question, accountId: accountId ?? "search", database, sql: input.sql };
     try {
       const { result } = await execute(input.companyId, connection.id, { database, sql: input.sql, params: input.params ?? [], isOther: otherDatabaseCheck(config) });
       const masked = maskResult(result, input.unmaskedColumns);

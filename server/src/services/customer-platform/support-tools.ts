@@ -25,8 +25,10 @@ export const ACCOUNT_ACTION_TOOL_NAME = "account_action";
 export const FILE_CUSTOMER_REQUEST_TOOL_NAME = "file_customer_request";
 /** Staff mode only: hand a question to the database administrator agent. */
 export const ASK_DATABASE_ADMIN_TOOL_NAME = "ask_database_admin";
+/** Staff mode only: find accounts by name or domain with the company's account lookup. */
+export const FIND_ACCOUNT_TOOL_NAME = "find_account";
 export type CustomerToolName =
-  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME;
+  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME | typeof FIND_ACCOUNT_TOOL_NAME;
 
 /**
  * Old tool names still accepted (in restrictedTools.allow and in tool calls)
@@ -40,7 +42,7 @@ export const CUSTOMER_TOOL_ALIASES: Readonly<Record<string, CustomerToolName>> =
 
 /** Tools a customer-facing (restricted) agent may hold: canonical names and their old aliases. */
 export const CUSTOMER_TOOL_NAMES = [
-  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, ...Object.keys(CUSTOMER_TOOL_ALIASES),
+  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME, ...Object.keys(CUSTOMER_TOOL_ALIASES),
 ] as readonly string[];
 
 /** Canonical staff database tool names. */
@@ -55,7 +57,7 @@ export const STAFF_TOOL_ALIASES: Readonly<Record<string, StaffToolName>> = Objec
 });
 
 export function canonicalCustomerTool(name: unknown): CustomerToolName | null {
-  if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME) return name;
+  if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME || name === FIND_ACCOUNT_TOOL_NAME) return name;
   return typeof name === "string" ? CUSTOMER_TOOL_ALIASES[name] ?? null : null;
 }
 
@@ -171,6 +173,23 @@ export function staffAccountActionTool(profile: Pick<PlatformProfile, "actions" 
   };
 }
 
+export function findAccountTool(profile: Pick<PlatformProfile, "accountNoun">): McpTool {
+  const noun = profile.accountNoun.en;
+  return {
+    name: FIND_ACCOUNT_TOOL_NAME,
+    description:
+      `Find ${noun}s by (part of) their name or domain, in Arabic or English. Returns up to 10 matches with their ids. ` +
+      `Search with the distinctive part of the name (for example "Mansooj", not "the academy Mansooj"); if nothing matches, try another spelling or the other language. ` +
+      `With one match use its id; with several, show them (id and name) and ask which one.`,
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string", minLength: 2, maxLength: 80 } },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  };
+}
+
 export function askDatabaseAdminTool(profile: Pick<PlatformProfile, "accountNoun">): McpTool {
   const noun = profile.accountNoun.en;
   return {
@@ -202,6 +221,7 @@ export function customerToolFor(name: string, profile: PlatformProfile, mode: Su
   if (canonical === ACCOUNT_ACTION_TOOL_NAME) return mode === "staff" ? staffAccountActionTool(profile, name) : accountActionTool(profile, name);
   if (canonical === FILE_CUSTOMER_REQUEST_TOOL_NAME) return FILE_CUSTOMER_REQUEST_TOOL;
   if (canonical === ASK_DATABASE_ADMIN_TOOL_NAME) return mode === "staff" ? askDatabaseAdminTool(profile) : null;
+  if (canonical === FIND_ACCOUNT_TOOL_NAME) return mode === "staff" ? findAccountTool(profile) : null;
   return null;
 }
 
