@@ -159,7 +159,7 @@ export function supportToolRoutes(db: Db, options: {
         }
         const sender = await wakeCommentSender(db, context);
         const filed = await customerRequests.file(context, args, sender.rows, profile.accountNoun);
-        return { reference: filed.reference, kind: args.kind, message: "Filed for the team. Share the reference with the customer." };
+        return { reference: filed.reference, kind: args.kind, message: "Filed for the team. Share the reference with the customer and tell them they will get an update in this chat when it is finished. Never promise that someone will call or contact them." };
       },
     });
   });

@@ -410,9 +410,13 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     // The posted question is what they answered, so the model's setting and value are ignored.
     if (sender && replyIntent(sender.text) !== "other") {
       const open = await store.latestPending(context.companyId, conversationId);
-      if (open && open.senderPrincipalId === sender.principalId
-        && !(await store.isCancelled(context.companyId, open.confirmationId)) && !(await store.findConfirmed(context.companyId, open.confirmationId)))
-        return confirm(context, profile, { action: "confirm", confirmationId: open.confirmationId });
+      if (open && open.senderPrincipalId === sender.principalId) {
+        const answered = (await store.findConfirmed(context.companyId, open.confirmationId)) !== null || (await store.isCancelled(context.companyId, open.confirmationId));
+        if (!answered) return confirm(context, profile, { action: "confirm", confirmationId: open.confirmationId });
+        // A repeated yes or no shortly after the question was answered changes nothing and needs no new reply.
+        if (now().getTime() <= Date.parse(open.expiresAt))
+          return { status: "already_answered", message: "That question was already answered and its result was already reported. Nothing changed. Do not repeat the result; reply only if they asked something new." };
+      }
     }
     if (!input.setting || input.value === undefined) throw new AccountActionError("invalid_request", "A request needs setting and value.");
     if (!sender) {
@@ -498,7 +502,7 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     if (done) {
       if (done.conversationId !== conversationId || !sender || done.senderPrincipalId !== sender.principalId)
         return refusal("confirmation_mismatch", "That confirmation belongs to someone else or another conversation.");
-      return { status: "done", replayed: true, ...done.result, message: changeMessage(done.result, profile) };
+      return { status: "done", replayed: true, ...done.result, message: `${changeMessage(done.result, profile)} This was already reported; do not announce it again unless they ask.` };
     }
 
     const pending = await store.findPending(context.companyId, confirmationId);

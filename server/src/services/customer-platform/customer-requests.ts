@@ -85,6 +85,8 @@ export function customerRequestDescription(input: {
     input.kind === "issue"
       ? "Team rule: investigate and confirm the problem before any fix."
       : "Team rule: a feature request waits for the owner's approval before any work starts.",
+    "",
+    "Customer update: when this task is closed (done or cancelled), the customer is told in their chat. Before closing, add a comment that starts with \"Reply to customer:\" followed by what they should be told, in their language, in plain words with no internal names. Without one they get a short standard update.",
   ];
   return lines.join("\n");
 }

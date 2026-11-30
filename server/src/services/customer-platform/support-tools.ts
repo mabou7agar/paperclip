@@ -93,7 +93,7 @@ export const FILE_CUSTOMER_REQUEST_TOOL: McpTool = {
   name: FILE_CUSTOMER_REQUEST_TOOL_NAME,
   description:
     "File the customer's problem report or feature request for the team. kind: 'issue' for something broken, 'feature' for something new. " +
-    "Give a short title and the details in the customer's words. Returns a reference to share with the customer.",
+    "Give a short title and the details in the customer's words. Returns a reference to share with the customer; they get an update in this chat when the team finishes it.",
   inputSchema: {
     type: "object",
     properties: {
