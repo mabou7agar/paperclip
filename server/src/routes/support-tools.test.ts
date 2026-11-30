@@ -311,6 +311,26 @@ describe("staff mode (role-routed team chats)", () => {
     expect(JSON.stringify(res.body.result.structuredContent)).not.toContain("966500000000");
   });
 
+  it("finds accounts by name in staff mode only, with the company's lookup and the escaped search text", async () => {
+    const f = fixture();
+    const SQL = "SELECT id, name FROM websites WHERE deleted_at IS NULL AND (name LIKE ? OR id IN (SELECT website_id FROM domains WHERE name LIKE ?)) LIMIT 10";
+    (f.platformApi.profile as ReturnType<typeof vi.fn>).mockResolvedValue({ ...PROFILE, accountLookupSql: SQL });
+    contextRef.value = staffContext({ allowedTools: [...ALL, "find_account"] });
+    expect((await listNames(f.app)).map((tool) => tool.name)).toContain("find_account");
+    f.queries.run.mockResolvedValue({ columns: ["id", "name"], rows: [[248, "{\"ar\":\"منسوج\",\"en\":\"Mansooj\"}"]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 3 });
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("find_account", { query: "منسوج" }));
+    expect(res.body.result.structuredContent).toMatchObject({ status: "ok", count: 1, matches: [{ id: 248 }] });
+    expect(f.queries.run).toHaveBeenCalledWith(expect.objectContaining({ scope: "central", accountId: null, sql: SQL, params: ["%منسوج%", "%منسوج%"], tool: "find_account" }));
+    f.queries.run.mockClear();
+    const short = await request(f.app).post("/api/mcp/customer-tools").send(call("find_account", { query: "x" }));
+    expect(short.body.result.isError === true || short.body.result.structuredContent?.status === "invalid_query").toBe(true);
+    contextRef.value = context({ allowedTools: [...ALL, "find_account"] });
+    expect((await listNames(f.app)).map((tool) => tool.name)).not.toContain("find_account");
+    const refused = await request(f.app).post("/api/mcp/customer-tools").send(call("find_account", { query: "منسوج" }));
+    expect(refused.body.result.isError).toBe(true);
+    expect(f.queries.run).not.toHaveBeenCalled();
+  });
+
   it("keeps the client-group customer path unchanged even when staff tools are allowed", async () => {
     const f = fixture();
     contextRef.value = context({ allowedTools: ALL });

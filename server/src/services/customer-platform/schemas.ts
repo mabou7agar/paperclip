@@ -90,6 +90,7 @@ export const platformApiConnectionSchema = z.object({
   actions: z.array(platformActionSchema).max(30).nullable().optional(),
   ownerLookupSql: z.string().trim().max(5000).nullable().optional(),
   infoTopics: z.array(platformInfoTopicSchema).max(12).nullable().optional(),
+  accountLookupSql: z.string().trim().max(5000).nullable().optional(),
   staffApproval: z.object({
     enabled: z.boolean(),
     roles: z.array(z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/)).max(10),

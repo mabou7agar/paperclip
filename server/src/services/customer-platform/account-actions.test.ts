@@ -1041,3 +1041,14 @@ describe("staff mode (role-routed team chats)", () => {
     expect(await f.service.run(staffCtx(["cm-sara-yes"]), { action: "confirm", accountId: "77" })).toMatchObject({ status: "done" });
   });
 });
+
+describe("account lookup settings", () => {
+  it("accepts one to four search placeholders and refuses others", () => {
+    const sql = "SELECT id, name FROM websites WHERE deleted_at IS NULL AND (name LIKE ? OR id IN (SELECT website_id FROM domains WHERE name LIKE ?)) LIMIT 10";
+    expect(normalizePlatformProfile({ accountLookupSql: sql }, PROFILE).accountLookupSql).toBe(sql);
+    expect(() => normalizePlatformProfile({ accountLookupSql: "SELECT id FROM websites LIMIT 10" }, PROFILE)).toThrow(/one to four/);
+    expect(() => normalizePlatformProfile({ accountLookupSql: "DELETE FROM websites WHERE name LIKE ?" }, PROFILE)).toThrow();
+    expect(normalizePlatformProfile({ accountLookupSql: null }, PROFILE).accountLookupSql).toBeNull();
+    expect(resolvePlatformProfile({}).accountLookupSql).toBeNull();
+  });
+});

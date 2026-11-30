@@ -12,6 +12,7 @@ import {
   ACCOUNT_ACTION_TOOL_NAME,
   ACCOUNT_INFO_TOOL_NAME,
   ASK_DATABASE_ADMIN_TOOL_NAME,
+  FIND_ACCOUNT_TOOL_NAME,
   CUSTOMER_DB_SCHEMA_TOOL_NAME,
   CUSTOMER_TOOL_NAMES,
   canonicalCustomerTool,
@@ -25,6 +26,7 @@ import {
   type McpTool,
   type SupportToolContext,
 } from "../services/customer-platform/support-tools.js";
+import { likeSearchTerm, searchParams } from "../services/customer-platform/configured-sql.js";
 import { isLowTrustSourcedIssue } from "../services/low-trust-runtime-containment.js";
 
 export const CUSTOMER_TOOLS_MCP_PATH = "/mcp/customer-tools";
@@ -154,6 +156,21 @@ export function supportToolRoutes(db: Db, options: {
           const databaseId = await connections.academyDataSourceId(context.companyId);
           if (!databaseId) return unknownTopicAnswer(topic.id, accountId);
           return { ...(await answerInfoTopic(queries, { companyId: context.companyId, databaseId, actor, accountId, topic, tool: "staff_mode_account_info" })) };
+        }
+        if (name === FIND_ACCOUNT_TOOL_NAME) {
+          // Listed only in staff mode; checked again here. Central database, the company's own lookup only.
+          if (!staffMode) throw forbidden("Tool is unavailable");
+          if (!profile.accountLookupSql) return { status: "not_set_up", message: `Finding a ${noun} by name is not set up; ask the team member for the ${noun} id.` };
+          const term = likeSearchTerm(args.query);
+          if (!term) return { status: "invalid_query", message: "Give 2 to 80 characters of the name or domain." };
+          const databaseId = await connections.academyDataSourceId(context.companyId);
+          if (!databaseId) return { status: "unavailable", message: `The ${noun} data source is not set up.` };
+          const found = await queries.run({
+            companyId: context.companyId, databaseId, actor, accountId: null, scope: "central",
+            sql: profile.accountLookupSql, params: searchParams(profile.accountLookupSql, term), tool: FIND_ACCOUNT_TOOL_NAME,
+          });
+          const matches = found.rows.slice(0, 10).map((row) => Object.fromEntries(found.columns.map((column, index) => [column, row[index] ?? null])));
+          return { status: "ok", count: matches.length, truncated: found.truncated || found.rows.length > 10, matches };
         }
         if (name === ASK_DATABASE_ADMIN_TOOL_NAME) {
           // Listed only in staff mode; checked again here.

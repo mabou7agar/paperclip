@@ -156,6 +156,7 @@ export interface PlatformProfile {
   accountNoun: LocalizedText;
   actions: PlatformAction[];
   ownerLookupSql: string | null;
+  accountLookupSql?: string | null;
   infoTopics: InfoTopic[];
   staffApproval: { enabled: boolean; roles: string[] };
 }
@@ -188,6 +189,7 @@ export interface SavePlatformApiConnectionInput {
   accountNoun?: LocalizedText | null;
   actions?: PlatformAction[] | null;
   ownerLookupSql?: string | null;
+  accountLookupSql?: string | null;
   infoTopics?: InfoTopic[] | null;
   staffApproval?: { enabled: boolean; roles: string[] } | null;
 }

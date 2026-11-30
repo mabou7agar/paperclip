@@ -697,6 +697,7 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
   const [nounEn, setNounEn] = useState("");
   const [nounAr, setNounAr] = useState("");
   const [ownerLookupSql, setOwnerLookupSql] = useState("");
+  const [accountLookupSql, setAccountLookupSql] = useState("");
   const [staffEnabled, setStaffEnabled] = useState(false);
   const [staffRoles, setStaffRoles] = useState("owner");
   const [actions, setActions] = useState<ActionRow[]>([]);
@@ -716,6 +717,7 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
     setNounEn(profile?.accountNoun.en ?? "");
     setNounAr(profile?.accountNoun.ar ?? "");
     setOwnerLookupSql(profile?.ownerLookupSql ?? "");
+    setAccountLookupSql(profile?.accountLookupSql ?? "");
     setStaffEnabled(profile?.staffApproval?.enabled ?? false);
     setStaffRoles((profile?.staffApproval?.roles ?? ["owner"]).join(", "));
     setActions(actionRows(profile?.actions ?? []));
@@ -823,6 +825,11 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
           <Textarea rows={3} className="font-mono text-[11px]" spellCheck={false} value={ownerLookupSql} onChange={(event) => setOwnerLookupSql(event.target.value)}
             placeholder="SELECT id, phone, is_active AS active, phone_verified AS verified FROM account_owners WHERE account_id = ?" />
         </Field>
+        <Field label="Account lookup SQL"
+          hint="Staff only: find accounts by name or domain. One read-only SELECT on the central database; every ? is the search text (matched with LIKE %text%). Return the id and a name column, at most 10 rows.">
+          <Textarea rows={3} className="font-mono text-[11px]" spellCheck={false} value={accountLookupSql} onChange={(event) => setAccountLookupSql(event.target.value)}
+            placeholder="SELECT id, name FROM accounts WHERE deleted_at IS NULL AND name LIKE ? ORDER BY id LIMIT 10" />
+        </Field>
         <Field label="Staff approval"
           hint="Team members whose chat account is linked to Paperclip and who have one of these company roles can also approve changes, with the same confirmation question. The platform must accept staff approval too.">
           <div className="flex flex-wrap items-center gap-3">
@@ -844,6 +851,7 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
             accountNoun: nounEn.trim() || nounAr.trim() ? { en: nounEn.trim(), ar: nounAr.trim() } : null,
             actions: actionsInput(actions),
             ownerLookupSql: ownerLookupSql.trim() || null,
+            accountLookupSql: accountLookupSql.trim() || null,
             infoTopics: topicsInput(topics),
             staffApproval: { enabled: staffEnabled, roles: staffRoles.split(",").map((role) => role.trim()).filter(Boolean) },
             testAccountId: testAccountId.trim() || null,

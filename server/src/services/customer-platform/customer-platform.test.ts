@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { SqlGuardError, assertReadOnlyScopedSql, boundedSql } from "./sql-guard.js";
+import { likeSearchTerm, searchParams } from "./configured-sql.js";
 import { maskResult, maskValue } from "./result-masker.js";
 import { generateEd25519SshKey, inspectSshPrivateKey, sshPublicKeyFingerprint } from "./ssh-keys.js";
 import { normalizeAccountId, sqlFingerprint, tenantDatabaseName, tenantLookupValue, CustomerDbQueryError } from "./queries.js";
@@ -367,5 +368,18 @@ describe("database sidecar client", () => {
     await expect(hop.testServer(SERVER)).rejects.toMatchObject({ code: "host_key_mismatch", serverId: SERVER });
     const down = new CustomerDbSidecarClient(config, (async () => { throw new Error("connect ECONNREFUSED http://osarh-db-sidecar:8788"); }) as unknown as typeof fetch);
     await expect(down.health()).rejects.toMatchObject({ code: "unavailable", message: "The database service did not answer" });
+  });
+});
+
+describe("account search text", () => {
+  it("escapes LIKE wildcards, trims, and refuses too short or too long text", () => {
+    expect(likeSearchTerm("  منسوج ")).toBe("%منسوج%");
+    expect(likeSearchTerm("50%_off")).toBe("%50\\%\\_off%");
+    expect(likeSearchTerm("a")).toBeNull();
+    expect(likeSearchTerm("x".repeat(81))).toBeNull();
+    expect(likeSearchTerm(5)).toBeNull();
+  });
+  it("binds the same text to every placeholder", () => {
+    expect(searchParams("SELECT id FROM t WHERE a LIKE ? OR b LIKE ?", "%x%")).toEqual(["%x%", "%x%"]);
   });
 });
