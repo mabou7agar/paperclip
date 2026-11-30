@@ -20,6 +20,7 @@ import {
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import type { WhatsAppSidecarConfig } from "./config.js";
 import { parseClientGroupCommand } from "../chat-channels/client-groups/core.js";
+import { parseSupportGroupCommand } from "../chat-channels/support-groups/core.js";
 import {
   WhatsAppEventError,
   isWhatsAppGroupJid,
@@ -257,9 +258,9 @@ export class WhatsAppChatAdapter implements Adapter<WhatsAppThread, WhatsAppInbo
       author: this.author(raw),
       metadata: { dateSent: new Date(raw.timestamp), edited: false },
       // In a group the bot is addressed by a mention, a reply to its message,
-      // or a /client command; a client group's customers are admitted by
+      // or a /client or /support command; a client group's customers are admitted by
       // Paperclip without one. One-to-one chats are always addressed.
-      ...(group ? { isMention: raw.mentionsMe === true || parseClientGroupCommand(raw.text) !== null } : {}),
+      ...(group ? { isMention: raw.mentionsMe === true || parseClientGroupCommand(raw.text) !== null || parseSupportGroupCommand(raw.text) !== null } : {}),
     });
   }
 

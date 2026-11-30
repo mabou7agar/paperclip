@@ -86,6 +86,8 @@ import {
   parseClientGroupCommand,
 } from "./chat-channels/client-groups/core.js";
 import { applyClientGroupCommand, createChatClientGroups, rememberWhatsAppGroupSubject } from "./chat-channels/client-groups/service.js";
+import { parseSupportGroupCommand, quotedProviderMessageId, supportGroupStaffOnlyReason } from "./chat-channels/support-groups/core.js";
+import { applySupportAlertAction, applySupportGroupCommand, findSupportAlertRequest } from "./chat-channels/support-groups/service.js";
 import {
   WHATSAPP_CUSTOMER_AUTHORITY,
   customerRateLimitReached,
@@ -1811,6 +1813,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const clientCommand = isClientGroupProvider(endpoint.provider) && !thread.isDM
         ? parseClientGroupCommand(message.text)
         : null;
+      // Support team group (WhatsApp and Telegram): a /support command, or a
+      // reply that quotes one of this group's customer-request alerts. Both
+      // are answered deterministically below; neither creates a task or wakes
+      // an agent.
+      const supportCommand = isClientGroupProvider(endpoint.provider) && !thread.isDM && clientCommand === null
+        ? parseSupportGroupCommand(message.text)
+        : null;
+      const supportAlert = isClientGroupProvider(endpoint.provider) && !thread.isDM && clientCommand === null && supportCommand === null
+        ? await findSupportAlertRequest(db, { endpoint, resource, quotedProviderMessageId: quotedProviderMessageId(endpoint.provider, message.raw) })
+        : null;
+      const supportStaffOnly = supportGroupStaffOnlyReason({ command: supportCommand, alert: supportAlert });
       await db
         .update(chatDeliveries)
         .set({
@@ -1846,7 +1859,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         endpoint.status === "verifying" || endpoint.status === "active";
       // A linked team member's /client command may introduce a client in a
       // group Paperclip has not enabled yet; introducing it enables the group.
-      const staffClientCommand = clientCommand !== null && principalResolution.userId !== null;
+      const staffClientCommand = (clientCommand !== null || supportCommand !== null) && principalResolution.userId !== null;
       const destinationAllowed = thread.isDM
         ? endpoint.allowDirectMessages
         : nonDirectDestinationAllowed(endpoint, resource) || staffClientCommand;
@@ -1865,7 +1878,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         principalResolution.userId === null &&
         !principalResolution.linkedDenied &&
         guestEligible &&
-        clientCommand === null
+        clientCommand === null &&
+        supportStaffOnly === null
           ? await sponsorAllowsGuest(endpoint)
           : false;
       // This is a second authoritative check, not a provider-name exemption.
@@ -1959,7 +1973,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               : !principalAllowed
                 ? clientCommand !== null
                   ? "Only linked team members can manage a client group"
-                  : guestEligible
+                  : supportStaffOnly !== null
+                    ? supportStaffOnly
+                    : guestEligible
                     ? "Endpoint sponsor can no longer authorize external guests"
                     : "External identity must be linked to a Paperclip account"
                 : customerRateLimited
@@ -2039,9 +2055,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
       }
 
-      // A /client command (only a linked team member reaches here) is answered
-      // like a guidance command: one reply in the group, no task or run.
-      if (guidanceCommand || (clientCommand && principalResolution.userId)) {
+      // A /client or /support command, or a reply to a support alert (only a
+      // linked team member reaches here), is answered like a guidance command:
+      // one reply in the group, no task or run.
+      if (guidanceCommand || ((clientCommand || supportCommand || supportAlert) && principalResolution.userId)) {
         const assignedAgentName =
           guidanceCommand === "start"
             ? await db
@@ -2055,7 +2072,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 )
                 .then((rows) => rows[0]?.name ?? "this agent")
             : null;
-        const responseText = clientCommand && principalResolution.userId
+        const responseText = supportCommand && principalResolution.userId
+          ? await applySupportGroupCommand(db, endpoint, resource, supportCommand, principalResolution.userId)
+          : supportAlert && principalResolution.userId
+          ? await applySupportAlertAction(db, {
+              companyId: endpoint.companyId,
+              requestIssueId: supportAlert.requestIssueId,
+              actorUserId: principalResolution.userId,
+              text: message.text,
+            })
+          : clientCommand && principalResolution.userId
           ? await applyClientGroupCommand(db, endpoint, resource, clientCommand, principalResolution.userId, {
               senderIsGroupAdmin: endpoint.provider === "whatsapp" && message.raw && typeof message.raw === "object" && typeof (message.raw as { senderIsGroupAdmin?: unknown }).senderIsGroupAdmin === "boolean"
                 ? (message.raw as { senderIsGroupAdmin: boolean }).senderIsGroupAdmin

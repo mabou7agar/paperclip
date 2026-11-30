@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../chat-work-notifications.js", () => ({ notifyChatPublicationWork: vi.fn(async () => undefined) }));
+const supportGroup = vi.hoisted(() => ({ recordSupportGroupCloseNotice: vi.fn(async () => true) }));
+vi.mock("../chat-channels/support-groups/publications.js", () => supportGroup);
 
 const { recordCustomerRequestOutcome, customerReplyFrom, customerRequestOutcomeText, CUSTOMER_REQUEST_OUTCOME_MESSAGES } = await import("./customer-request-outcome.js");
 
@@ -91,6 +93,22 @@ describe("customer request outcome", () => {
     const second = fakeTx([[ORIGIN], [CURRENT], []]);
     await recordCustomerRequestOutcome(second.tx, issue({ status: "todo" }), issue({ status: "cancelled" }));
     expect(second.inserted[0]!.idempotencyKey).toBe(first.inserted[0]!.idempotencyKey);
+  });
+
+  it("tells the support team group what the customer was told, on the same transaction", async () => {
+    supportGroup.recordSupportGroupCloseNotice.mockClear();
+    const replied = fakeTx([[ORIGIN], [CURRENT], [{ body: "Reply to customer: تم تعطيل الرسائل النصية.", sourceTrust: null }]]);
+    await recordCustomerRequestOutcome(replied.tx, issue({ status: "in_progress" }), issue());
+    expect(supportGroup.recordSupportGroupCloseNotice).toHaveBeenLastCalledWith(replied.tx, {
+      companyId: "co-1", requestIssueId: "req-1", reference: "OSA-649", status: "done", reply: "تم تعطيل الرسائل النصية.",
+    });
+    const standard = fakeTx([[ORIGIN], [CURRENT], []]);
+    await recordCustomerRequestOutcome(standard.tx, issue({ status: "in_progress" }), issue({ status: "cancelled" }));
+    expect(supportGroup.recordSupportGroupCloseNotice).toHaveBeenLastCalledWith(standard.tx, expect.objectContaining({ status: "cancelled", reply: null }));
+    // No status change to closed: no notice.
+    supportGroup.recordSupportGroupCloseNotice.mockClear();
+    await recordCustomerRequestOutcome(fakeTx([]).tx, issue({ status: "todo" }), issue({ status: "in_progress" }));
+    expect(supportGroup.recordSupportGroupCloseNotice).not.toHaveBeenCalled();
   });
 
   it("reads only a comment that starts with the reply prefix", () => {

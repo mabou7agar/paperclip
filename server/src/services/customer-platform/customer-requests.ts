@@ -8,6 +8,8 @@ import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../i
 import { whatsAppCustomerRateLimit } from "../chat-channels/whatsapp/customers.js";
 import type { SupportToolContext } from "./support-tools.js";
 import { chatCustomerRequestOriginId } from "../chat-channels/session-memory.js";
+import { recordSupportGroupAlert } from "../chat-channels/support-groups/publications.js";
+import { logger } from "../../middleware/logger.js";
 
 /** What the company calls an account, for the team's task text; generic default "account". */
 export interface AccountNoun {
@@ -195,6 +197,26 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
             sourceIssueId: context.issue.id,
           },
         });
+        // Tell the support team group, if the company has one. Never fails the filing.
+        try {
+          const alert = await recordSupportGroupAlert(db, {
+            companyId: context.companyId,
+            requestIssueId: issue.id,
+            alert: {
+              reference: issue.identifier ?? issue.id,
+              kind: input.kind,
+              title: input.title,
+              details: input.details,
+              accountNoun: noun,
+              account: context.clientGroup ? { name: context.clientGroup.academyName, id: context.clientGroup.academyId } : null,
+              senderName: sender.Name ?? null,
+            },
+          });
+          if (alert === "no_conversation")
+            logger.warn({ companyId: context.companyId, issueId: issue.id }, "support team group has no conversation yet; customer request alert skipped");
+        } catch (error) {
+          logger.warn({ err: error, companyId: context.companyId, issueId: issue.id }, "customer request alert to the support team group failed");
+        }
         if (deps.heartbeat && input.kind === "issue") {
           void queueIssueAssignmentWakeup({
             heartbeat: deps.heartbeat,

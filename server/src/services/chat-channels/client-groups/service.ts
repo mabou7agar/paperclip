@@ -16,6 +16,7 @@ import {
   withClientGroupGuidance,
   type ClientGroupCommand,
 } from "./core.js";
+import { SUPPORT_GROUP_MESSAGES, supportGroupMarker } from "../support-groups/core.js";
 
 type ResourceRow = typeof chatEndpointResources.$inferSelect;
 
@@ -62,6 +63,8 @@ export async function setClientGroupClient(
       .where(and(eq(chatEndpointResources.id, resourceId), eq(chatEndpointResources.endpointId, endpoint.id)))
       .for("update");
     if (!resource || resource.type !== CLIENT_GROUP_RESOURCE_TYPES[endpoint.provider]) throw notFound("Group not found");
+    // A group is either a client group or the support team group, never both.
+    if (client && supportGroupMarker(resource)) throw conflict(SUPPORT_GROUP_MESSAGES.clientRefused, { code: "chat_support_group" });
     const stored: ChatClientGroupClient | null = client
       ? { academyName: client.academyName, academyId: client.academyId, introducedByUserId: actor.userId, introducedAt: new Date().toISOString(), source: actor.source }
       : null;
@@ -127,6 +130,7 @@ export async function applyClientGroupCommand(
     await setClientGroupClient(db, endpoint, resource.id, null, { userId: actorUserId, source: "group_command" });
     return `Client removed. Messages from people here who are not on the team are no longer answered.`;
   }
+  if (supportGroupMarker(resource)) return SUPPORT_GROUP_MESSAGES.clientRefused;
   await setClientGroupClient(db, endpoint, resource.id, { academyName: command.academyName, academyId: command.academyId }, { userId: actorUserId, source: "group_command" });
   const admin = options.senderIsGroupAdmin === false ? " (introduced by a team member who is not a group admin)" : "";
   return answersClientGroups(endpoint)
