@@ -323,6 +323,17 @@ describe("migration 0469 backfill", () => {
   });
 });
 
+describe("database sidecar config names", () => {
+  const secret = "k".repeat(40);
+  it("reads the generic names, and still accepts the older ones", () => {
+    expect(parseCustomerDbSidecarConfig({ PAPERCLIP_CUSTOMER_DB_SIDECAR_URL: "http://db-sidecar:8788/", PAPERCLIP_CUSTOMER_DB_SIDECAR_SECRET: secret })?.url).toBe("http://db-sidecar:8788");
+    expect(parseCustomerDbSidecarConfig({ PAPERCLIP_OSARH_DB_SIDECAR_URL: "http://old:8788", PAPERCLIP_OSARH_DB_SIDECAR_SECRET: secret })?.url).toBe("http://old:8788");
+  });
+  it("never mixes a generic URL with an older secret", () => {
+    expect(parseCustomerDbSidecarConfig({ PAPERCLIP_CUSTOMER_DB_SIDECAR_URL: "http://db-sidecar:8788", PAPERCLIP_OSARH_DB_SIDECAR_SECRET: secret })).toBeNull();
+  });
+});
+
 describe("database sidecar client", () => {
   const secret = "s".repeat(40);
   const config = () => parseCustomerDbSidecarConfig({ PAPERCLIP_OSARH_DB_SIDECAR_URL: "http://osarh-db-sidecar:8788", PAPERCLIP_OSARH_DB_SIDECAR_SECRET: secret })!;

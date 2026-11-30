@@ -110,7 +110,7 @@ export class CustomerDbSidecarClient {
     }
     const value = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     if (response.status === 401)
-      throw new CustomerDbSidecarError("unauthorized", "The database service refused Paperclip's signature; check PAPERCLIP_OSARH_DB_SIDECAR_SECRET", 401);
+      throw new CustomerDbSidecarError("unauthorized", "The database service refused Paperclip's signature; check PAPERCLIP_CUSTOMER_DB_SIDECAR_SECRET", 401);
     if (!response.ok) {
       const code = typeof value?.error === "string" && SAFE_CODE.test(value.error) ? value.error : "failed";
       const message = typeof value?.message === "string" && value.message.length <= 300 ? value.message : "The database request failed";
