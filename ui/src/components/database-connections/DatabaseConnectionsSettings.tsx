@@ -697,6 +697,8 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
   const [nounEn, setNounEn] = useState("");
   const [nounAr, setNounAr] = useState("");
   const [ownerLookupSql, setOwnerLookupSql] = useState("");
+  const [staffEnabled, setStaffEnabled] = useState(false);
+  const [staffRoles, setStaffRoles] = useState("owner");
   const [actions, setActions] = useState<ActionRow[]>([]);
   const [topics, setTopics] = useState<TopicRow[]>([]);
   const [test, setTest] = useState<PlatformApiConnectionTestResult | null>(null);
@@ -714,6 +716,8 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
     setNounEn(profile?.accountNoun.en ?? "");
     setNounAr(profile?.accountNoun.ar ?? "");
     setOwnerLookupSql(profile?.ownerLookupSql ?? "");
+    setStaffEnabled(profile?.staffApproval?.enabled ?? false);
+    setStaffRoles((profile?.staffApproval?.roles ?? ["owner"]).join(", "));
     setActions(actionRows(profile?.actions ?? []));
     setTopics(topicRows(profile?.infoTopics ?? []));
   }, [current?.updatedAt, current?.baseUrl]);
@@ -819,6 +823,16 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
           <Textarea rows={3} className="font-mono text-[11px]" spellCheck={false} value={ownerLookupSql} onChange={(event) => setOwnerLookupSql(event.target.value)}
             placeholder="SELECT id, phone, is_active AS active, phone_verified AS verified FROM account_owners WHERE account_id = ?" />
         </Field>
+        <Field label="Staff approval"
+          hint="Team members whose chat account is linked to Paperclip and who have one of these company roles can also approve changes, with the same confirmation question. The platform must accept staff approval too.">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" aria-label="Allow staff approval" checked={staffEnabled} onChange={(event) => setStaffEnabled(event.target.checked)} />
+              Allow linked staff to approve
+            </label>
+            <Input className="max-w-xs" aria-label="Staff approval roles" value={staffRoles} onChange={(event) => setStaffRoles(event.target.value)} placeholder="owner, operator" />
+          </div>
+        </Field>
         <InfoTopicsEditor rows={topics} onChange={setTopics} />
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" disabled={busy} onClick={() => save.mutate({
@@ -831,6 +845,7 @@ function PlatformApiSection({ companyId }: { companyId: string }) {
             actions: actionsInput(actions),
             ownerLookupSql: ownerLookupSql.trim() || null,
             infoTopics: topicsInput(topics),
+            staffApproval: { enabled: staffEnabled, roles: staffRoles.split(",").map((role) => role.trim()).filter(Boolean) },
             testAccountId: testAccountId.trim() || null,
             defaultCountryCode: countryCode.trim() || null,
             ...(token ? { token } : {}),

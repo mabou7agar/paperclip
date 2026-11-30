@@ -48,6 +48,14 @@ export interface PlatformApiProfile {
   /** Read-only SELECT on the central database, one `?` = account id; returns id, phone, active, verified. */
   ownerLookupSql?: string | null;
   infoTopics?: PlatformInfoTopic[];
+  /** Linked Paperclip staff with one of these company roles may approve changes too (off by default). */
+  staffApproval?: PlatformStaffApproval;
+}
+
+export interface PlatformStaffApproval {
+  enabled: boolean;
+  /** company_memberships.membership_role values, e.g. owner, operator. */
+  roles: string[];
 }
 
 /**

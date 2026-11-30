@@ -87,7 +87,7 @@ function memoryStore() {
 
 const SUPER_ADMIN_COLUMNS = ["id", "phone", "active", "verified"];
 
-function fixture(options: { rows?: unknown[][]; current?: boolean; dataSource?: string | null; countryCode?: string; profile?: typeof PROFILE; columns?: string[] } = {}) {
+function fixture(options: { rows?: unknown[][]; current?: boolean; dataSource?: string | null; countryCode?: string; profile?: typeof PROFILE; columns?: string[]; staff?: import("./staff-approval.js").StaffLookup } = {}) {
   let clock = new Date("2026-11-29T10:00:00Z");
   const ids = [FIRST, SECOND];
   const memory = memoryStore();
@@ -115,6 +115,7 @@ function fixture(options: { rows?: unknown[][]; current?: boolean; dataSource?: 
   const service = accountActionService({} as Db, {
     connections: connections as never, queries: queries as never, platformApi: platformApi as never, store: memory.store, publishPrompt,
     senders: async (ctx) => (ctx.wakeCommentIds ?? []).map((id) => messages[id]).filter((sender): sender is WakeSender => Boolean(sender)),
+    staff: options.staff ?? (async () => null),
     now: () => clock,
     newId: () => ids.shift() ?? "cccccccc-dddd-4eee-8fff-000000000000",
   });
@@ -517,6 +518,15 @@ describe("platform API client", () => {
     expect(Object.keys(plainInit.headers)).toEqual(expect.arrayContaining(["x-signature-timestamp", "x-signature"]));
   });
 
+  it("sends a staff actor with the profile's source, a cleaned name and no manager id", async () => {
+    const fetch = answer(200, { setting: "sms", value: false, previous: true, changed: true, sideEffects: [], auditId: 3 });
+    await platformApiClient(credentials, { fetch }).change("48", { setting: "sms", value: false, requestId: FIRST, actor: { kind: "staff", staffId: "user_1-x", staffName: "  Team\nLead  ", phone: "201090608890" } });
+    const [, init] = fetch.mock.calls[0]! as unknown as [string, { body: string }];
+    expect(JSON.parse(init.body).actor).toEqual({ source: "paperclip-whatsapp", kind: "staff", staffId: "user_1-x", staffName: "Team Lead", phone: "201090608890" });
+    await expect(platformApiClient(credentials, { fetch }).change("48", { setting: "sms", value: false, requestId: FIRST, actor: { kind: "staff", staffId: "bad id!", staffName: "x", phone: "201090608890" } }))
+      .rejects.toMatchObject({ code: "invalid_request" });
+  });
+
   it("never sends a setting outside the company's list, and is not configured without a settings path", async () => {
     const fetch = answer(200, {});
     await expect(platformApiClient(credentials, { fetch }).change("48", { ...change, setting: "renewal_reminder_email" })).rejects.toMatchObject({ code: "unknown_setting" });
@@ -797,5 +807,92 @@ describe("customer-facing wording", () => {
   it("uses the company's noun in messages", () => {
     expect(platformApiErrorMessage("missing_credentials", "school")).toBe("This setting cannot be turned on until its required details are saved in the school's settings.");
     expect(new PlatformApiError("website_disabled", null, "school").message).toBe("This school is disabled on the platform, so its settings cannot be changed from here.");
+  });
+});
+
+describe("staff approval", () => {
+  const STAFF_PHONE = "201090608890";
+  const STAFF_PROFILE = resolvePlatformProfile({ ...PROFILE, staffApproval: { enabled: true, roles: ["owner"] } });
+  const staffMember = vi.fn(async ({ principalId, roles }: { companyId: string; principalId: string; roles: readonly string[] }) =>
+    principalId === "pr-staff" && roles.includes("owner") ? { userId: "user-staff", name: "Team Lead", role: "owner" } : null);
+
+  beforeEach(() => {
+    staffMember.mockClear();
+    message("cm-staff-ask", "pr-staff", STAFF_PHONE, "2026-11-29T09:59:00Z", "turn off sms");
+    message("cm-staff-yes", "pr-staff", STAFF_PHONE, "2026-11-29T10:01:00Z", "نعم");
+    message("cm-staff2-yes", "pr-staff2", "201150556899", "2026-11-29T10:01:00Z", "yes");
+  });
+
+  it("is off by default: linked staff who are not the owner are refused and never looked up", async () => {
+    const f = fixture({ staff: staffMember });
+    expect(resolvePlatformProfile({}).staffApproval).toEqual({ enabled: false, roles: ["owner"] });
+    expect(await f.service.run(woken(["cm-staff-ask"]), { action: "request", setting: "sms", value: false })).toMatchObject({ status: "refused", code: "not_owner" });
+    expect(staffMember).not.toHaveBeenCalled();
+    expect(f.published).toHaveLength(0);
+  });
+
+  it("lets linked staff with an allowed role request and confirm, sending a staff actor (never a manager id) to the platform", async () => {
+    const f = fixture({ staff: staffMember, profile: STAFF_PROFILE });
+    const asked = await f.service.run(woken(["cm-staff-ask"]), { action: "request", setting: "sms", value: false });
+    expect(asked).toMatchObject({ status: "question_sent", approvedAs: "staff", confirmationId: FIRST });
+    expect(f.memory.pending[0]).toMatchObject({ managerId: 0, staffUserId: "user-staff", senderPrincipalId: "pr-staff" });
+    expect(staffMember).toHaveBeenCalledWith({ companyId: "co-1", principalId: "pr-staff", roles: ["owner"] });
+    const done = await f.service.run(woken(["cm-staff-yes"]), { action: "confirm", confirmationId: FIRST });
+    expect(done).toMatchObject({ status: "done", setting: "sms", value: false });
+    expect(f.client.change).toHaveBeenCalledWith("48", {
+      setting: "sms", value: false, requestId: FIRST,
+      actor: { kind: "staff", staffId: "user-staff", staffName: "Team Lead", phone: STAFF_PHONE },
+    });
+    expect(f.memory.confirmed.get(FIRST)).toMatchObject({ staffUserId: "user-staff", managerId: 0 });
+  });
+
+  it("prefers the owner check: the owner is approved as owner even when staff approval is on", async () => {
+    const f = fixture({ staff: staffMember, profile: STAFF_PROFILE });
+    expect(await f.service.run(woken(["cm-ask"]), { action: "request", setting: "sms", value: false })).toMatchObject({ status: "question_sent", approvedAs: "owner" });
+    expect(staffMember).not.toHaveBeenCalled();
+  });
+
+  it("refuses a sender who is not linked staff with an allowed role", async () => {
+    const f = fixture({ staff: staffMember, profile: resolvePlatformProfile({ ...PROFILE, staffApproval: { enabled: true, roles: ["operator"] } }) });
+    expect(await f.service.run(woken(["cm-staff-ask"]), { action: "request", setting: "sms", value: false })).toMatchObject({ status: "refused", code: "not_owner", offerFileRequest: true });
+    expect(f.published).toHaveLength(0);
+  });
+
+  it("still needs the same person's own yes: another team member cannot answer", async () => {
+    const f = fixture({ staff: staffMember, profile: STAFF_PROFILE });
+    await f.service.run(woken(["cm-staff-ask"]), { action: "request", setting: "sms", value: false });
+    expect(await f.service.run(woken(["cm-staff2-yes"]), { action: "confirm", confirmationId: FIRST })).toMatchObject({ status: "refused", code: "other_sender" });
+    expect(f.client.change).not.toHaveBeenCalled();
+  });
+
+  it("refuses the confirm when the person is no longer staff", async () => {
+    let allowed = true;
+    const f = fixture({ profile: STAFF_PROFILE, staff: async () => (allowed ? { userId: "user-staff", name: "Team Lead", role: "owner" } : null) });
+    await f.service.run(woken(["cm-staff-ask"]), { action: "request", setting: "sms", value: false });
+    allowed = false;
+    expect(await f.service.run(woken(["cm-staff-yes"]), { action: "confirm", confirmationId: FIRST })).toMatchObject({ status: "refused", code: "not_owner" });
+    expect(f.client.change).not.toHaveBeenCalled();
+  });
+
+  it("closes the confirmation when the platform refuses staff approval", async () => {
+    const f = fixture({ staff: staffMember, profile: STAFF_PROFILE });
+    await f.service.run(woken(["cm-staff-ask"]), { action: "request", setting: "sms", value: false });
+    f.client.change.mockRejectedValueOnce(new PlatformApiError("staff_not_allowed", 403, "academy"));
+    await expect(f.service.run(woken(["cm-staff-yes"]), { action: "confirm", confirmationId: FIRST })).rejects.toThrow(/does not accept changes approved by staff/);
+    expect(f.memory.cancelled.get(FIRST)).toBe("staff_not_allowed");
+    expect(platformErrorCodeFor(403, { error: "staff_not_allowed" })).toBe("staff_not_allowed");
+  });
+
+  it("validates the staff approval setting on save", () => {
+    expect(normalizePlatformProfile({ staffApproval: { enabled: true, roles: ["owner", "operator", "owner"] } }, PROFILE).staffApproval).toEqual({ enabled: true, roles: ["owner", "operator"] });
+    expect(() => normalizePlatformProfile({ staffApproval: { enabled: true, roles: [] } }, PROFILE)).toThrow(/at least one role/);
+    expect(() => normalizePlatformProfile({ staffApproval: { enabled: true, roles: ["Owner!"] } }, PROFILE)).toThrow(/lower case/);
+    expect(() => normalizePlatformProfile({ staffApproval: { enabled: true, roles: Array.from({ length: 11 }, (_, i) => `r${i}`) } }, PROFILE)).toThrow(/at most 10/);
+    expect(normalizePlatformProfile({ staffApproval: null }, STAFF_PROFILE).staffApproval).toEqual({ enabled: false, roles: ["owner"] });
+  });
+
+  it("describes staff approval in the tool only when it is on", () => {
+    expect(accountActionTool(STAFF_PROFILE).description).toContain("linked team member");
+    expect(accountActionTool(PROFILE).description).not.toContain("linked team member");
   });
 });
