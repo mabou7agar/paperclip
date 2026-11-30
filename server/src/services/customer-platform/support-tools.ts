@@ -119,7 +119,7 @@ export function accountActionTool(profile: Pick<PlatformProfile, "actions" | "ac
     description:
       `Read or change this conversation's ${noun} settings. action 'list': current values (anyone may ask). ` +
       `action 'request': call it whenever someone asks to change one setting; Paperclip checks whether the sender may approve (${approvers}), posts the confirmation question to the chat for you and returns a confirmationId. ` +
-      "action 'confirm': when the person who asked replies to that question, pass the confirmationId; the reply itself is checked (only a plain yes applies, no cancels). " +
+      "action 'confirm': when the person who asked replies yes or no to that question, call confirm; the confirmationId is optional (without it the conversation's open question is used) and the reply itself is checked (only a plain yes applies, no cancels). Never call request again for a yes or no. " +
       settings +
       "Anyone else is refused; offer to file a request for the team instead.",
     inputSchema: {
