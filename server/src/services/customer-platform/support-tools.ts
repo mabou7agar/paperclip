@@ -107,8 +107,9 @@ export const FILE_CUSTOMER_REQUEST_TOOL: McpTool = {
 };
 
 /** Read or change the account's allowed settings, built from the company's action list. */
-export function accountActionTool(profile: Pick<PlatformProfile, "actions" | "accountNoun">, name: string = ACCOUNT_ACTION_TOOL_NAME): McpTool {
+export function accountActionTool(profile: Pick<PlatformProfile, "actions" | "accountNoun"> & Partial<Pick<PlatformProfile, "staffApproval">>, name: string = ACCOUNT_ACTION_TOOL_NAME): McpTool {
   const noun = profile.accountNoun.en;
+  const approvers = profile.staffApproval?.enabled ? `the ${noun}'s verified owner or a linked team member` : `the ${noun}'s verified owner`;
   const ids = profile.actions.map((action) => action.id);
   const settings = ids.length > 0
     ? `setting: ${profile.actions.map((action) => `'${action.id}' (${action.label.en})`).join(", ")}. `
@@ -117,8 +118,8 @@ export function accountActionTool(profile: Pick<PlatformProfile, "actions" | "ac
     name,
     description:
       `Read or change this conversation's ${noun} settings. action 'list': current values (anyone may ask). ` +
-      `action 'request': the ${noun}'s verified owner asks to change one setting; the confirmation question is posted to the chat for you and a confirmationId is returned. ` +
-      "action 'confirm': when the owner replies to that question, pass the confirmationId; the reply itself is checked (only a plain yes applies, no cancels). " +
+      `action 'request': call it whenever someone asks to change one setting; Paperclip checks whether the sender may approve (${approvers}), posts the confirmation question to the chat for you and returns a confirmationId. ` +
+      "action 'confirm': when the person who asked replies to that question, pass the confirmationId; the reply itself is checked (only a plain yes applies, no cancels). " +
       settings +
       "Anyone else is refused; offer to file a request for the team instead.",
     inputSchema: {

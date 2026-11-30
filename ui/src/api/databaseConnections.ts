@@ -157,6 +157,7 @@ export interface PlatformProfile {
   actions: PlatformAction[];
   ownerLookupSql: string | null;
   infoTopics: InfoTopic[];
+  staffApproval: { enabled: boolean; roles: string[] };
 }
 
 /** The company's customer platform API connection. The service token and signing secret are never returned. */
@@ -188,6 +189,7 @@ export interface SavePlatformApiConnectionInput {
   actions?: PlatformAction[] | null;
   ownerLookupSql?: string | null;
   infoTopics?: InfoTopic[] | null;
+  staffApproval?: { enabled: boolean; roles: string[] } | null;
 }
 
 export interface PlatformApiConnectionTestResult {

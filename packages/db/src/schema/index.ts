@@ -281,6 +281,7 @@ export { companyAcademyDataSources } from "./company_academy_data_sources.js";
 export {
   companyPlatformApiConnections,
   type PlatformApiProfile,
+  type PlatformStaffApproval,
   type PlatformActionDefinition,
   type PlatformInfoTopic,
   type PlatformInfoTopicQuery,

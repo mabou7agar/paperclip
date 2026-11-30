@@ -17,7 +17,8 @@ import {
   type PlatformProfile,
   type SelfServiceChange,
 } from "./platform-api.js";
-import { singleSender, verifyAccountOwner, wakeSenders, type OwnerRefusalReason, type WakeSender } from "./owner-verification.js";
+import { senderPhoneDigits, singleSender, verifyAccountOwner, wakeSenders, type OwnerCheck, type OwnerRefusalReason, type WakeSender } from "./owner-verification.js";
+import { staffLookup, type StaffLookup } from "./staff-approval.js";
 
 /**
  * The customer account_action tool (also accepted under its old name): list,
@@ -72,7 +73,10 @@ export interface PendingAccountAction {
   expiresAt: string;
   setting: string;
   value: boolean;
+  /** The owner's manager id; 0 when staff approved. */
   managerId: number;
+  /** Set when linked staff (not the account owner) made the request. */
+  staffUserId?: string;
   /** The question Paperclip posted to the chat, and when. */
   promptPublicationId: string;
   promptedAt: string;
@@ -94,7 +98,7 @@ export interface AccountActionStore {
   latestPending(companyId: string, conversationId: string): Promise<PendingAccountAction | null>;
   saveCancelled(context: SupportToolContext, confirmationId: string, details: { reason: string; conversationId: string }): Promise<void>;
   isCancelled(companyId: string, confirmationId: string): Promise<boolean>;
-  saveConfirmed(context: SupportToolContext, confirmed: ConfirmedAccountAction & { managerId: number; accountId: string }): Promise<void>;
+  saveConfirmed(context: SupportToolContext, confirmed: ConfirmedAccountAction & { managerId: number; staffUserId?: string; accountId: string }): Promise<void>;
   findConfirmed(companyId: string, confirmationId: string): Promise<ConfirmedAccountAction | null>;
   audit(context: SupportToolContext, action: string, entityId: string, details: Record<string, unknown>): Promise<void>;
 }
@@ -169,12 +173,16 @@ export function activityLogAccountActionStore(db: Db): AccountActionStore {
 
 function parsePending(details: Record<string, unknown> | null): PendingAccountAction | null {
   if (!details) return null;
-  const { confirmationId, accountId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, promptPublicationId, promptedAt, language } = details;
+  const { confirmationId, accountId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, staffUserId, promptPublicationId, promptedAt, language } = details;
   if (typeof confirmationId !== "string" || typeof accountId !== "string" || typeof conversationId !== "string" || typeof senderPrincipalId !== "string"
     || typeof requestCommentId !== "string" || typeof requestedAt !== "string" || typeof expiresAt !== "string" || typeof setting !== "string" || !ACTION_ID.test(setting)
     || typeof value !== "boolean" || typeof managerId !== "number" || typeof promptPublicationId !== "string" || typeof promptedAt !== "string"
-    || (language !== "en" && language !== "ar")) return null;
-  return { confirmationId, accountId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, promptPublicationId, promptedAt, language };
+    || (language !== "en" && language !== "ar") || (staffUserId !== undefined && typeof staffUserId !== "string")) return null;
+  return {
+    confirmationId, accountId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId,
+    ...(typeof staffUserId === "string" ? { staffUserId } : {}),
+    promptPublicationId, promptedAt, language,
+  };
 }
 
 /** "ل" + the noun without its article: الأكاديمية -> لأكاديمية, الحساب -> لحساب. */
@@ -313,6 +321,7 @@ export interface AccountActionDeps {
   store?: AccountActionStore;
   publishPrompt?: PromptPublisher;
   senders?: (context: SupportToolContext) => Promise<WakeSender[]>;
+  staff?: StaffLookup;
   now?: () => Date;
   newId?: () => string;
 }
@@ -321,6 +330,7 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
   const store = deps.store ?? activityLogAccountActionStore(db);
   const publishPrompt = deps.publishPrompt ?? chatPromptPublisher(db);
   const senders = deps.senders ?? ((context: SupportToolContext) => wakeSenders(db, context));
+  const staff = deps.staff ?? staffLookup(db);
   const now = deps.now ?? (() => new Date());
   const newId = deps.newId ?? randomUUID;
 
@@ -343,6 +353,32 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       ownerLookupSql: profile.ownerLookupSql,
       accountCountryCode,
     });
+  }
+
+  /**
+   * Who may approve: the account's verified owner first; otherwise, when the
+   * company turned staff approval on, linked staff with an allowed role. Staff
+   * still need a phone number (the platform keeps its last four digits).
+   */
+  async function approverOf(context: SupportToolContext, profile: PlatformProfile, accountId: string, sender: WakeSender): Promise<Approver> {
+    let owner: OwnerCheck;
+    try {
+      owner = await ownerOf(context, profile, accountId, sender);
+    } catch (error) {
+      const fallback = await staffApprover(context, profile, sender);
+      if (fallback) return fallback;
+      throw error;
+    }
+    if (owner.owner) return { kind: "owner", managerId: owner.managerId, phone: owner.phone };
+    return (await staffApprover(context, profile, sender)) ?? { kind: "none", reason: owner.reason };
+  }
+
+  async function staffApprover(context: SupportToolContext, profile: PlatformProfile, sender: WakeSender): Promise<Approver | null> {
+    if (!profile.staffApproval.enabled) return null;
+    const phone = senderPhoneDigits(sender);
+    if (!phone || !/^[1-9]\d{7,14}$/.test(phone)) return null;
+    const member = await staff({ companyId: context.companyId, principalId: sender.principalId, roles: profile.staffApproval.roles });
+    return member ? { kind: "staff", userId: member.userId, name: member.name, role: member.role, phone } : null;
   }
 
   async function refuse(context: SupportToolContext, entityId: string, code: string, details: Record<string, unknown>) {
@@ -374,8 +410,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       await refuse(context, conversationId, "no_single_sender", { setting: input.setting, value: input.value });
       return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
     }
-    const owner = await ownerOf(context, profile, accountId, sender);
-    if (!owner.owner) {
+    const owner = await approverOf(context, profile, accountId, sender);
+    if (owner.kind === "none") {
       await refuse(context, conversationId, owner.reason, { setting: input.setting, value: input.value, senderPrincipalId: sender.principalId });
       if (owner.reason === "owner_lookup_not_configured")
         return refusal("not_set_up", message("ownerLookupMissing", noun), { offerFileRequest: true });
@@ -412,7 +448,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       expiresAt: new Date(requestedAt.getTime() + CONFIRMATION_TTL_MS).toISOString(),
       setting: input.setting,
       value: input.value,
-      managerId: owner.managerId,
+      managerId: owner.kind === "owner" ? owner.managerId : 0,
+      ...(owner.kind === "staff" ? { staffUserId: owner.userId } : {}),
       promptPublicationId: prompt.publicationId,
       promptedAt: prompt.createdAt.toISOString(),
       language,
@@ -420,6 +457,7 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
     await store.savePending(context, pending);
     return {
       status: "question_sent",
+      approvedAs: owner.kind,
       confirmationId,
       expiresAt: pending.expiresAt,
       setting: input.setting,
@@ -427,8 +465,8 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       currentValue: current?.value ?? null,
       instructions:
         "The confirmation question has been posted to the chat for you. Do not repeat, rephrase or answer it. " +
-        "End your turn with one short line asking the owner to answer the question above with yes or no. " +
-        "When the owner replies, call confirm with this confirmationId; the reply itself is checked. Never act on anyone else's reply. It expires in 10 minutes.",
+        `End your turn with one short line asking ${owner.kind === "staff" ? "the team member who asked" : "the owner"} to answer the question above with yes or no. ` +
+        "When they reply, call confirm with this confirmationId; the reply itself is checked. Never act on anyone else's reply. It expires in 10 minutes.",
     };
   }
 
@@ -495,9 +533,12 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
       await refuse(context, confirmationId, "unknown_setting", { setting: pending.setting });
       return refusal("unknown_setting", ACCOUNT_ACTION_MESSAGES.unknownSetting);
     }
-    const owner = await ownerOf(context, profile, accountId, sender);
-    if (!owner.owner || owner.managerId !== pending.managerId) {
-      await refuse(context, confirmationId, owner.owner ? "owner_changed" : owner.reason, {});
+    const owner = await approverOf(context, profile, accountId, sender);
+    const same = pending.staffUserId
+      ? owner.kind === "staff" && owner.userId === pending.staffUserId
+      : owner.kind === "owner" && owner.managerId === pending.managerId;
+    if (!same || owner.kind === "none") {
+      await refuse(context, confirmationId, owner.kind === "none" ? owner.reason : "approver_changed", {});
       return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
     }
     const client = await deps.platformApi.client(context.companyId);
@@ -507,17 +548,23 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
         setting: pending.setting,
         value: pending.value,
         requestId: confirmationId,
-        actor: { managerId: owner.managerId, phone: owner.phone },
+        actor: owner.kind === "staff"
+          ? { kind: "staff", staffId: owner.userId, staffName: owner.name, phone: owner.phone }
+          : { managerId: owner.managerId, phone: owner.phone },
       });
     } catch (error) {
       const code = error instanceof PlatformApiError ? error.code : "failed";
       await store.audit(context, ACCOUNT_ACTION_FAILED, confirmationId, { code, setting: pending.setting, value: pending.value, accountId, conversationId });
       // These close the confirmation: a later attempt needs a new request (and a new requestId).
-      if (code === "upstream_unavailable" || code === "request_conflict" || code === "not_owner" || code === "website_disabled")
+      if (code === "upstream_unavailable" || code === "request_conflict" || code === "not_owner" || code === "staff_not_allowed" || code === "website_disabled")
         await store.saveCancelled(context, confirmationId, { reason: code, conversationId });
       throw error;
     }
-    await store.saveConfirmed(context, { confirmationId, conversationId, senderPrincipalId: sender.principalId, managerId: owner.managerId, accountId, result });
+    await store.saveConfirmed(context, {
+      confirmationId, conversationId, senderPrincipalId: sender.principalId, accountId, result,
+      managerId: owner.kind === "owner" ? owner.managerId : 0,
+      ...(owner.kind === "staff" ? { staffUserId: owner.userId } : {}),
+    });
     return { status: "done", replayed: false, ...result, message: changeMessage(result, profile) };
   }
 
@@ -536,6 +583,12 @@ export function accountActionService(db: Db, deps: AccountActionDeps) {
 }
 
 export type AccountActionService = ReturnType<typeof accountActionService>;
+
+/** Who approved a change: the account owner, linked staff, or nobody (with the owner check's reason). */
+type Approver =
+  | { kind: "owner"; managerId: number; phone: string }
+  | { kind: "staff"; userId: string; name: string; role: string; phone: string }
+  | { kind: "none"; reason: OwnerRefusalReason };
 
 /** A reason the agent may relay; never which number was compared. */
 function publicReason(reason: OwnerRefusalReason, noun: string): string {

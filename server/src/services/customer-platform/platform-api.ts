@@ -64,8 +64,11 @@ export interface PlatformProfile {
   actions: PlatformAction[];
   ownerLookupSql: string | null;
   infoTopics: InfoTopic[];
+  staffApproval: { enabled: boolean; roles: string[] };
 }
 
+export const MAX_STAFF_ROLES = 10;
+export const STAFF_ROLE = /^[a-z][a-z0-9_-]{0,31}$/;
 export const MAX_PLATFORM_ACTIONS = 30;
 export const MAX_INFO_TOPICS = 12;
 export const MAX_INFO_TOPIC_QUERIES = 4;
@@ -87,6 +90,7 @@ export const DEFAULT_PLATFORM_PROFILE: PlatformProfile = Object.freeze({
   actions: [],
   ownerLookupSql: null,
   infoTopics: [],
+  staffApproval: { enabled: false, roles: ["owner"] },
 }) as PlatformProfile;
 
 function localized(value: unknown): LocalizedText | null {
@@ -128,7 +132,33 @@ export function resolvePlatformProfile(raw: PlatformApiProfile | null | undefine
     actions,
     ownerLookupSql: typeof stored.ownerLookupSql === "string" && stored.ownerLookupSql.trim() ? stored.ownerLookupSql : null,
     infoTopics,
+    staffApproval: resolveStaffApproval(stored.staffApproval),
   };
+}
+
+function resolveStaffApproval(raw: unknown): PlatformProfile["staffApproval"] {
+  const value = raw as { enabled?: unknown; roles?: unknown } | null | undefined;
+  const roles = Array.isArray(value?.roles)
+    ? [...new Set(value.roles.filter((role): role is string => typeof role === "string" && STAFF_ROLE.test(role)))].slice(0, MAX_STAFF_ROLES)
+    : [...DEFAULT_PLATFORM_PROFILE.staffApproval.roles];
+  return { enabled: value?.enabled === true && roles.length > 0, roles };
+}
+
+/** Staff approval settings from a save: a boolean and a list of company roles. */
+export function normalizeStaffApproval(input: unknown): PlatformProfile["staffApproval"] {
+  const value = input as { enabled?: unknown; roles?: unknown } | null;
+  if (!value || typeof value !== "object") throw unprocessable("Staff approval needs enabled and roles");
+  if (typeof value.enabled !== "boolean") throw unprocessable("Staff approval: enabled must be true or false");
+  if (!Array.isArray(value.roles)) throw unprocessable("Staff approval: roles must be a list");
+  if (value.roles.length > MAX_STAFF_ROLES) throw unprocessable(`Staff approval: at most ${MAX_STAFF_ROLES} roles`);
+  const roles: string[] = [];
+  for (const raw of value.roles) {
+    const role = typeof raw === "string" ? raw.trim() : "";
+    if (!STAFF_ROLE.test(role)) throw unprocessable("Staff approval: each role must be lower case letters, digits, _ or - (at most 32)");
+    if (!roles.includes(role)) roles.push(role);
+  }
+  if (value.enabled && roles.length === 0) throw unprocessable("Staff approval needs at least one role when it is on");
+  return { enabled: value.enabled, roles };
 }
 
 /** Profile fields a save may change; absent keys keep the current value. */
@@ -141,6 +171,7 @@ export interface PlatformProfileInput {
   actions?: PlatformAction[] | null;
   ownerLookupSql?: string | null;
   infoTopics?: InfoTopic[] | null;
+  staffApproval?: { enabled: boolean; roles: string[] } | null;
 }
 
 function text(value: unknown, label: string, max: number): string {
@@ -250,6 +281,8 @@ export function normalizePlatformProfile(input: PlatformProfileInput, current: P
       ? assertConfiguredSql(input.ownerLookupSql, { label: "Owner lookup SQL", placeholders: "one" })
       : null;
   if (input.infoTopics !== undefined) next.infoTopics = input.infoTopics ? normalizeInfoTopics(input.infoTopics) : [];
+  if (input.staffApproval !== undefined)
+    next.staffApproval = input.staffApproval ? normalizeStaffApproval(input.staffApproval) : { ...DEFAULT_PLATFORM_PROFILE.staffApproval, roles: [...DEFAULT_PLATFORM_PROFILE.staffApproval.roles] };
   return next;
 }
 
@@ -300,6 +333,7 @@ export type PlatformApiErrorCode =
   | "invalid_request"
   | "unknown_setting"
   | "not_owner"
+  | "staff_not_allowed"
   | "too_many_attempts"
   | "missing_credentials"
   | "request_conflict"
@@ -323,6 +357,7 @@ export const PLATFORM_ERROR_MESSAGES: Record<PlatformApiErrorCode, string> = {
   invalid_request: "The platform refused the request as invalid. The team will need to check it.",
   unknown_setting: "That setting cannot be changed from here.",
   not_owner: "The platform did not accept this person as the {noun}'s owner.",
+  staff_not_allowed: "The platform does not accept changes approved by staff yet, so nothing was changed. The team needs to turn staff approval on in the platform.",
   too_many_attempts: "Too many attempts just now. Please try again later.",
   missing_credentials: "This setting cannot be turned on until its required details are saved in the {noun}'s settings.",
   request_conflict: "This confirmation was already used for a different change. Please make a new request.",
@@ -336,7 +371,7 @@ export const PLATFORM_ERROR_MESSAGES: Record<PlatformApiErrorCode, string> = {
   failed: "The platform request failed.",
 };
 const CONTRACT_ERROR_CODES = new Set<PlatformApiErrorCode>([
-  "unauthorized", "website_not_found", "website_disabled", "invalid_request", "unknown_setting", "not_owner",
+  "unauthorized", "website_not_found", "website_disabled", "invalid_request", "unknown_setting", "not_owner", "staff_not_allowed",
   "too_many_attempts", "missing_credentials", "request_conflict", "request_in_progress", "upstream_unavailable",
 ]);
 
@@ -398,8 +433,20 @@ export interface SelfServiceChangeRequest {
   setting: string;
   value: boolean;
   requestId: string;
-  /** phone: the sender's full number, digits only (^[1-9]\d{7,14}$). The source comes from the profile. */
-  actor: { managerId: number; phone: string };
+  /**
+   * Who approved: the account's owner (managerId) or linked staff (staffId,
+   * staffName). phone: the sender's full number, digits only (^[1-9]\d{7,14}$).
+   * The source comes from the profile.
+   */
+  actor: { managerId: number; phone: string } | { kind: "staff"; staffId: string; staffName: string; phone: string };
+}
+
+const STAFF_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** A one-line display name for the platform's audit: no control characters, at most 100 characters. */
+export function staffDisplayName(value: unknown): string {
+  const name = (typeof value === "string" ? value : "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+  return name || "Staff";
 }
 
 type FetchInit = { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect?: "error" | "follow" | "manual" };
@@ -523,11 +570,19 @@ export function platformApiClient(
     async change(accountId: string, request: SelfServiceChangeRequest): Promise<SelfServiceChange> {
       if (!allowedIds.includes(request.setting)) throw new PlatformApiError("unknown_setting", null, noun);
       if (!ACTOR_PHONE.test(request.actor.phone)) throw new PlatformApiError("invalid_request", null, noun);
+      const requested = request.actor;
+      let actor: Record<string, unknown>;
+      if ("kind" in requested) {
+        if (requested.kind !== "staff" || !STAFF_ID.test(requested.staffId)) throw new PlatformApiError("invalid_request", null, noun);
+        actor = { source: profile.actorSource, kind: "staff", staffId: requested.staffId, staffName: staffDisplayName(requested.staffName), phone: requested.phone };
+      } else {
+        actor = { source: profile.actorSource, managerId: requested.managerId, phone: requested.phone };
+      }
       const body = {
         setting: request.setting,
         value: request.value,
         requestId: request.requestId,
-        actor: { source: profile.actorSource, managerId: request.actor.managerId, phone: request.actor.phone },
+        actor,
       };
       for (let attempt = 0; ; attempt += 1) {
         try {
@@ -602,6 +657,7 @@ function storedProfile(profile: PlatformProfile): PlatformApiProfile {
     actions: profile.actions,
     ownerLookupSql: profile.ownerLookupSql,
     infoTopics: profile.infoTopics,
+    staffApproval: profile.staffApproval,
   };
 }
 
@@ -763,6 +819,7 @@ export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFie
         actionIds: profile.actions.map((action) => action.id),
         infoTopicIds: profile.infoTopics.map((topic) => topic.id),
         ownerLookupConfigured: Boolean(profile.ownerLookupSql),
+        staffApproval: profile.staffApproval,
       });
       return view(companyId, saved ?? null);
     },
