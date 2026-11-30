@@ -8,20 +8,21 @@ import { agentsApi } from "@/api/agents";
 import {
   databaseConnectionsApi,
   databaseServersApi,
-  osarhApiConnectionApi,
+  platformApiConnectionApi,
   type DatabaseConnection,
   type DatabaseConnectionTestResult,
   type DatabaseServer,
   type DatabaseServerTestResult,
-  type OsarhApiConnection,
-  type OsarhApiConnectionTestResult,
+  type InfoTopic,
+  type PlatformAction,
+  type PlatformApiConnection,
+  type PlatformApiConnectionTestResult,
   type SaveDatabaseConnectionInput,
   type SaveDatabaseServerInput,
 } from "@/api/databaseConnections";
 import { queryKeys } from "@/lib/queryKeys";
 import { useToast } from "@/context/ToastContext";
 
-const DEFAULT_PATTERN = "^(?:osarh_[a-f0-9]{20,32}|[a-f0-9]{32})$";
 const SELECT = "block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm";
 
 function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
@@ -286,19 +287,20 @@ function ServersSection({ companyId, servers }: { companyId: string; servers: Da
 
 type DatabaseForm = {
   name: string; serverId: string; host: string; port: string; user: string;
-  centralDatabase: string; tenantDatabasePattern: string; statementTimeoutMs: string; maxRows: string;
+  centralDatabase: string; tenantDatabasePattern: string; tenantLookupSql: string; statementTimeoutMs: string; maxRows: string;
   staffAgentIds: string[]; enabled: boolean;
 };
 
 function databaseForm(database: DatabaseConnection | null, defaultServerId: string): DatabaseForm {
   return {
-    name: database?.name ?? "OSARH database",
+    name: database?.name ?? "Customer database",
     serverId: database ? database.serverId ?? "" : defaultServerId,
     host: database?.host ?? "",
     port: String(database?.port ?? 3306),
     user: database?.user ?? "",
-    centralDatabase: database?.centralDatabase ?? "osarh_platform",
-    tenantDatabasePattern: database?.tenantDatabasePattern ?? DEFAULT_PATTERN,
+    centralDatabase: database?.centralDatabase ?? "",
+    tenantDatabasePattern: database?.tenantDatabasePattern ?? "",
+    tenantLookupSql: database?.tenantLookupSql ?? "",
     statementTimeoutMs: String(database?.statementTimeoutMs ?? 5000),
     maxRows: String(database?.maxRows ?? 50),
     staffAgentIds: database?.staffAgentIds ?? [],
@@ -316,6 +318,7 @@ function databaseInput(form: DatabaseForm): SaveDatabaseConnectionInput {
     user: form.user.trim(),
     centralDatabase: form.centralDatabase.trim(),
     tenantDatabasePattern: form.tenantDatabasePattern.trim(),
+    tenantLookupSql: form.tenantLookupSql.trim(),
     statementTimeoutMs: Number(form.statementTimeoutMs),
     maxRows: Number(form.maxRows),
     staffAgentIds: form.staffAgentIds,
@@ -379,8 +382,10 @@ function DatabaseEditor({ companyId, database, servers, onDone, onCreated }: {
           <Field label="Port"><Input inputMode="numeric" value={form.port} onChange={set("port")} /></Field>
           <Field label="User"><Input value={form.user} onChange={set("user")} /></Field>
         </div>
-        <Field label="Central database"><Input value={form.centralDatabase} onChange={set("centralDatabase")} /></Field>
-        <Field label="Tenant database pattern"><Input value={form.tenantDatabasePattern} onChange={set("tenantDatabasePattern")} /></Field>
+        <Field label="Central database" hint="The shared database that lists the accounts."><Input value={form.centralDatabase} onChange={set("centralDatabase")} /></Field>
+        <Field label="Tenant database pattern" hint="Optional. An anchored pattern (^...$) every tenant database name must match.">
+          <Input value={form.tenantDatabasePattern} onChange={set("tenantDatabasePattern")} placeholder="^tenant_[a-f0-9]{32}$" />
+        </Field>
         <Field label="Statement timeout (ms)" hint="At most 5000."><Input inputMode="numeric" value={form.statementTimeoutMs} onChange={set("statementTimeoutMs")} /></Field>
         <Field label="Row cap" hint="At most 50."><Input inputMode="numeric" value={form.maxRows} onChange={set("maxRows")} /></Field>
         <label className="flex items-center gap-2 text-xs">
@@ -388,6 +393,12 @@ function DatabaseEditor({ companyId, database, servers, onDone, onCreated }: {
           <span>Enabled</span>
         </label>
       </div>
+
+      <Field label="Tenant lookup SQL" hint="Optional. One read-only SELECT on the central database; ? is the account id. It returns the account's tenant database name (a column named tenant, or the first column). Without it, questions about an account's own database are refused.">
+        <Textarea rows={3} className="font-mono text-[11px]" value={form.tenantLookupSql} spellCheck={false}
+          onChange={(event) => setForm((current) => ({ ...current, tenantLookupSql: event.target.value }))}
+          placeholder="SELECT tenant_database AS tenant FROM accounts WHERE id = ?" />
+      </Field>
 
       <div className="space-y-2 rounded-md border border-border p-3">
         <div className="text-xs font-medium">Password</div>
@@ -468,7 +479,7 @@ function DatabasesSection({ companyId, databases, servers }: { companyId: string
               <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="font-medium">
                   {database.name}
-                  {database.academyDataSource && <span className="text-muted-foreground"> · academy data source</span>}
+                  {database.academyDataSource && <span className="text-muted-foreground"> · customer data source</span>}
                   {!database.enabled && <span className="text-muted-foreground"> (disabled)</span>}
                 </div>
                 <div className="text-muted-foreground">
@@ -480,7 +491,7 @@ function DatabasesSection({ companyId, databases, servers }: { companyId: string
               <Button size="sm" variant="outline" onClick={() => setEditing(editing === database.id ? null : database.id)}>Edit</Button>
               <Button size="sm" variant="outline" disabled={runTest.isPending} onClick={() => runTest.mutate(database.id)}>Test</Button>
               <Button size="sm" variant="ghost" disabled={remove.isPending || database.academyDataSource}
-                title={database.academyDataSource ? "Choose another academy data source first" : undefined}
+                title={database.academyDataSource ? "Choose another customer data source first" : undefined}
                 onClick={() => { if (window.confirm(`Remove ${database.name} and its saved password?`)) remove.mutate(database.id); }}>
                 Remove
               </Button>
@@ -498,18 +509,18 @@ function DatabasesSection({ companyId, databases, servers }: { companyId: string
   );
 }
 
-function AcademyDataSourcePicker({ companyId, databases, value }: { companyId: string; databases: DatabaseConnection[]; value: string | null }) {
+function CustomerDataSourcePicker({ companyId, databases, value }: { companyId: string; databases: DatabaseConnection[]; value: string | null }) {
   const invalidate = useInvalidate(companyId);
   const onError = useErrorToast();
   const choose = useMutation({
     mutationFn: (databaseId: string | null) => databaseConnectionsApi.setAcademyDataSource(companyId, databaseId),
     onSuccess: () => invalidate(),
-    onError: onError("Couldn’t change the academy data source"),
+    onError: onError("Couldn’t change the customer data source"),
   });
   return (
     <div className="max-w-sm">
-      <Field label="Academy data source" hint="The database customer tools read academy facts from. With none, they answer “unknown”.">
-        <select aria-label="Academy data source" className={SELECT} value={value ?? ""} disabled={choose.isPending}
+      <Field label="Customer data source" hint="The database customer tools read account facts from. With none, they answer “unknown”.">
+        <select aria-label="Customer data source" className={SELECT} value={value ?? ""} disabled={choose.isPending}
           onChange={(event) => choose.mutate(event.target.value || null)}>
           <option value="">None</option>
           {databases.map((database) => <option key={database.id} value={database.id}>{database.name}</option>)}
@@ -519,70 +530,255 @@ function AcademyDataSourcePicker({ companyId, databases, value }: { companyId: s
   );
 }
 
+type ActionRow = { id: string; labelEn: string; labelAr: string; onEn: string; onAr: string; offEn: string; offAr: string };
+type TopicQueryRow = { name: string; scope: "central" | "tenant"; sql: string };
+type TopicRow = { id: string; description: string; queries: TopicQueryRow[] };
+
+function actionRows(actions: PlatformAction[]): ActionRow[] {
+  return actions.map((action) => ({
+    id: action.id,
+    labelEn: action.label.en,
+    labelAr: action.label.ar,
+    onEn: action.warnings?.on?.en ?? "",
+    onAr: action.warnings?.on?.ar ?? "",
+    offEn: action.warnings?.off?.en ?? "",
+    offAr: action.warnings?.off?.ar ?? "",
+  }));
+}
+
+function actionsInput(rows: ActionRow[]): PlatformAction[] {
+  return rows.map((row) => {
+    const on = row.onEn.trim() || row.onAr.trim() ? { en: row.onEn.trim(), ar: row.onAr.trim() } : undefined;
+    const off = row.offEn.trim() || row.offAr.trim() ? { en: row.offEn.trim(), ar: row.offAr.trim() } : undefined;
+    return {
+      id: row.id.trim(),
+      label: { en: row.labelEn.trim(), ar: row.labelAr.trim() },
+      ...(on || off ? { warnings: { ...(on ? { on } : {}), ...(off ? { off } : {}) } } : {}),
+    };
+  });
+}
+
+function topicRows(topics: InfoTopic[]): TopicRow[] {
+  return topics.map((topic) => ({ id: topic.id, description: topic.description, queries: topic.queries.map((query) => ({ ...query })) }));
+}
+
+function topicsInput(rows: TopicRow[]): InfoTopic[] {
+  return rows.map((row) => ({
+    id: row.id.trim(),
+    description: row.description.trim(),
+    queries: row.queries.map((query) => ({ name: query.name.trim(), scope: query.scope, sql: query.sql.trim() })),
+  }));
+}
+
+/** Allowed settings an account owner may change from chat: id, labels and optional warnings. */
+function ActionsEditor({ rows, onChange }: { rows: ActionRow[]; onChange: (rows: ActionRow[]) => void }) {
+  const update = (index: number, key: keyof ActionRow, value: string) =>
+    onChange(rows.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
+  return (
+    <div className="space-y-2 rounded-md border border-border p-3">
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium">Settings an owner may change</div>
+          <p className="text-xs text-muted-foreground">Only these setting ids are sent to the platform, after the verified owner confirms. With none, changes from chat are off.</p>
+        </div>
+        <Button size="sm" variant="outline" disabled={rows.length >= 30}
+          onClick={() => onChange([...rows, { id: "", labelEn: "", labelAr: "", onEn: "", onAr: "", offEn: "", offAr: "" }])}>
+          Add setting
+        </Button>
+      </div>
+      {rows.map((row, index) => (
+        <div key={index} className="space-y-2 rounded-md border border-border p-2">
+          <div className="grid gap-2 sm:grid-cols-3">
+            <Field label="Setting id"><Input value={row.id} onChange={(event) => update(index, "id", event.target.value)} placeholder="renewal_reminder_email" /></Field>
+            <Field label="Label (English)"><Input value={row.labelEn} onChange={(event) => update(index, "labelEn", event.target.value)} /></Field>
+            <Field label="Label (Arabic)"><Input dir="rtl" value={row.labelAr} onChange={(event) => update(index, "labelAr", event.target.value)} /></Field>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Field label="Warning when turning on (English, optional)"><Input value={row.onEn} onChange={(event) => update(index, "onEn", event.target.value)} /></Field>
+            <Field label="Warning when turning on (Arabic, optional)"><Input dir="rtl" value={row.onAr} onChange={(event) => update(index, "onAr", event.target.value)} /></Field>
+            <Field label="Warning when turning off (English, optional)"><Input value={row.offEn} onChange={(event) => update(index, "offEn", event.target.value)} /></Field>
+            <Field label="Warning when turning off (Arabic, optional)"><Input dir="rtl" value={row.offAr} onChange={(event) => update(index, "offAr", event.target.value)} /></Field>
+          </div>
+          <Button size="sm" variant="ghost" onClick={() => onChange(rows.filter((_, i) => i !== index))}>Remove setting</Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Fixed questions the customer tools may answer, each with up to four read-only queries. */
+function InfoTopicsEditor({ rows, onChange }: { rows: TopicRow[]; onChange: (rows: TopicRow[]) => void }) {
+  const updateTopic = (index: number, patch: Partial<TopicRow>) => onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  const updateQuery = (index: number, queryIndex: number, patch: Partial<TopicQueryRow>) =>
+    updateTopic(index, { queries: rows[index]!.queries.map((query, i) => (i === queryIndex ? { ...query, ...patch } : query)) });
+  return (
+    <div className="space-y-2 rounded-md border border-border p-3">
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium">Account facts the customer tools may read</div>
+          <p className="text-xs text-muted-foreground">
+            Each question runs its queries on the customer data source: one read-only SELECT each, with at most one ? (the account id). Personal data in the rows is masked.
+          </p>
+        </div>
+        <Button size="sm" variant="outline" disabled={rows.length >= 12}
+          onClick={() => onChange([...rows, { id: "", description: "", queries: [{ name: "", scope: "central", sql: "" }] }])}>
+          Add question
+        </Button>
+      </div>
+      {rows.map((row, index) => (
+        <div key={index} className="space-y-2 rounded-md border border-border p-2">
+          <div className="grid gap-2 sm:grid-cols-3">
+            <Field label="Question id"><Input value={row.id} onChange={(event) => updateTopic(index, { id: event.target.value })} placeholder="subscription" /></Field>
+            <div className="sm:col-span-2">
+              <Field label="Description (shown to the agent, at most 200 characters)">
+                <Input value={row.description} maxLength={200} onChange={(event) => updateTopic(index, { description: event.target.value })} />
+              </Field>
+            </div>
+          </div>
+          {row.queries.map((query, queryIndex) => (
+            <div key={queryIndex} className="grid gap-2 sm:grid-cols-4">
+              <Field label="Query name"><Input value={query.name} onChange={(event) => updateQuery(index, queryIndex, { name: event.target.value })} /></Field>
+              <Field label="Database">
+                <select aria-label="Query database" className={SELECT} value={query.scope}
+                  onChange={(event) => updateQuery(index, queryIndex, { scope: event.target.value === "tenant" ? "tenant" : "central" })}>
+                  <option value="central">Central</option>
+                  <option value="tenant">The account's own</option>
+                </select>
+              </Field>
+              <div className="sm:col-span-2">
+                <Field label="SQL">
+                  <Textarea rows={2} className="font-mono text-[11px]" spellCheck={false} value={query.sql}
+                    onChange={(event) => updateQuery(index, queryIndex, { sql: event.target.value })} />
+                </Field>
+              </div>
+              <div className="sm:col-span-4">
+                <Button size="sm" variant="ghost" disabled={row.queries.length <= 1}
+                  onClick={() => updateTopic(index, { queries: row.queries.filter((_, i) => i !== queryIndex) })}>
+                  Remove query
+                </Button>
+              </div>
+            </div>
+          ))}
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" disabled={row.queries.length >= 4}
+              onClick={() => updateTopic(index, { queries: [...row.queries, { name: "", scope: "central", sql: "" }] })}>
+              Add query
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => onChange(rows.filter((_, i) => i !== index))}>Remove question</Button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
- * OSARH API: the platform's internal endpoint used for owner-confirmed academy
- * setting changes from chat. The service token is write-only.
+ * Platform API: the customer platform's internal endpoint used for
+ * owner-confirmed account setting changes from chat, plus the platform profile
+ * (how requests are addressed and signed, what an account is called, which
+ * settings may change, how the owner is looked up and which facts the
+ * customer tools may read). The service token and signing secret are write-only.
  */
-function OsarhApiSection({ companyId }: { companyId: string }) {
+function PlatformApiSection({ companyId }: { companyId: string }) {
   const queryClient = useQueryClient();
   const onError = useErrorToast();
-  const connection = useQuery({ queryKey: queryKeys.databaseConnections.osarhApi(companyId), queryFn: () => osarhApiConnectionApi.get(companyId) });
+  const connection = useQuery({ queryKey: queryKeys.databaseConnections.platformApi(companyId), queryFn: () => platformApiConnectionApi.get(companyId) });
   const [baseUrl, setBaseUrl] = useState("");
-  const [testAcademyId, setTestAcademyId] = useState("");
+  const [testAccountId, setTestAccountId] = useState("");
   const [token, setToken] = useState("");
   const [replacingToken, setReplacingToken] = useState(false);
   const [signingSecret, setSigningSecret] = useState("");
   const [replacingSigningSecret, setReplacingSigningSecret] = useState(false);
   const [countryCode, setCountryCode] = useState("966");
-  const [test, setTest] = useState<OsarhApiConnectionTestResult | null>(null);
-  const current: OsarhApiConnection | undefined = connection.data;
+  const [settingsPath, setSettingsPath] = useState("");
+  const [timestampHeader, setTimestampHeader] = useState("");
+  const [signatureHeader, setSignatureHeader] = useState("");
+  const [actorSource, setActorSource] = useState("");
+  const [nounEn, setNounEn] = useState("");
+  const [nounAr, setNounAr] = useState("");
+  const [ownerLookupSql, setOwnerLookupSql] = useState("");
+  const [actions, setActions] = useState<ActionRow[]>([]);
+  const [topics, setTopics] = useState<TopicRow[]>([]);
+  const [test, setTest] = useState<PlatformApiConnectionTestResult | null>(null);
+  const current: PlatformApiConnection | undefined = connection.data;
 
   useEffect(() => {
+    const profile = current?.profile;
     setBaseUrl(current?.baseUrl ?? "");
-    setTestAcademyId(current?.testAcademyId ?? "");
+    setTestAccountId(current?.testAccountId ?? "");
     setCountryCode(current?.defaultCountryCode ?? "966");
-  }, [current?.baseUrl, current?.testAcademyId, current?.defaultCountryCode]);
+    setSettingsPath(profile?.settingsPath ?? "");
+    setTimestampHeader(profile?.timestampHeader ?? "");
+    setSignatureHeader(profile?.signatureHeader ?? "");
+    setActorSource(profile?.actorSource ?? "");
+    setNounEn(profile?.accountNoun.en ?? "");
+    setNounAr(profile?.accountNoun.ar ?? "");
+    setOwnerLookupSql(profile?.ownerLookupSql ?? "");
+    setActions(actionRows(profile?.actions ?? []));
+    setTopics(topicRows(profile?.infoTopics ?? []));
+  }, [current?.updatedAt, current?.baseUrl]);
 
-  const refresh = () => void queryClient.invalidateQueries({ queryKey: queryKeys.databaseConnections.osarhApi(companyId) });
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: queryKeys.databaseConnections.platformApi(companyId) });
   const save = useMutation({
-    mutationFn: (input: Parameters<typeof osarhApiConnectionApi.save>[1]) => osarhApiConnectionApi.save(companyId, input),
+    mutationFn: (input: Parameters<typeof platformApiConnectionApi.save>[1]) => platformApiConnectionApi.save(companyId, input),
     onSuccess: () => { setToken(""); setReplacingToken(false); setSigningSecret(""); setReplacingSigningSecret(false); refresh(); },
-    onError: onError("Couldn’t save the OSARH API connection"),
+    onError: onError("Couldn’t save the platform API connection"),
   });
   const runTest = useMutation({
-    mutationFn: () => osarhApiConnectionApi.test(companyId),
+    mutationFn: () => platformApiConnectionApi.test(companyId),
     onSuccess: (result) => { setTest(result); refresh(); },
-    onError: onError("Couldn’t test the OSARH API connection"),
+    onError: onError("Couldn’t test the platform API connection"),
   });
   const remove = useMutation({
-    mutationFn: () => osarhApiConnectionApi.remove(companyId),
+    mutationFn: () => platformApiConnectionApi.remove(companyId),
     onSuccess: () => { setTest(null); refresh(); },
-    onError: onError("Couldn’t remove the OSARH API connection"),
+    onError: onError("Couldn’t remove the platform API connection"),
   });
   const busy = save.isPending || runTest.isPending || remove.isPending;
   const exists = Boolean(current?.baseUrl);
   const originOf = (value: string | null | undefined) => { try { return value ? new URL(value.trim()).origin : null; } catch { return null; } };
   const originChanged = exists && originOf(baseUrl) !== originOf(current?.baseUrl);
+  const noun = nounEn.trim() || "account";
 
   return (
     <div className="space-y-3">
       <div>
-        <h3 className="text-sm font-semibold">OSARH API</h3>
+        <h3 className="text-sm font-semibold">Platform API</h3>
         <p className="text-xs text-muted-foreground">
-          The platform’s internal endpoint. Customer support uses it to change an academy’s allowed settings after the academy owner confirms. The service token and the signing secret are stored encrypted and never shown again.
+          Your platform’s internal endpoint. Customer support uses it to change an account’s allowed settings after the account owner confirms. The service token and the signing secret are stored encrypted and never shown again.
         </p>
       </div>
       <div className="space-y-3 rounded-md border border-border p-3">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Base URL" hint="For example https://osarh.example.com">
+          <Field label="Base URL" hint="For example https://platform.example.com">
             <Input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://" />
           </Field>
-          <Field label="Test academy id" hint="An academy the Test button reads.">
-            <Input inputMode="numeric" value={testAcademyId} onChange={(event) => setTestAcademyId(event.target.value)} />
+          <Field label="Settings path" hint="Starts with /; {accountId} is replaced by the account id.">
+            <Input value={settingsPath} onChange={(event) => setSettingsPath(event.target.value)} placeholder="/api/accounts/{accountId}/settings" />
+          </Field>
+          <Field label="Timestamp header" hint="Header carrying the request time.">
+            <Input value={timestampHeader} onChange={(event) => setTimestampHeader(event.target.value)} placeholder="X-Signature-Timestamp" />
+          </Field>
+          <Field label="Signature header" hint="Header carrying the HMAC-SHA256 signature.">
+            <Input value={signatureHeader} onChange={(event) => setSignatureHeader(event.target.value)} placeholder="X-Signature" />
+          </Field>
+          <Field label="Actor source" hint="Sent with each change so the platform knows where it came from.">
+            <Input value={actorSource} onChange={(event) => setActorSource(event.target.value)} placeholder="paperclip-chat" />
+          </Field>
+          <Field label={`Test ${noun} id`} hint={`The Test button reads this ${noun}'s settings.`}>
+            <Input inputMode="numeric" value={testAccountId} onChange={(event) => setTestAccountId(event.target.value)} />
           </Field>
           <Field label="Default country code" hint="Country of owner phone numbers saved without a country code.">
             <Input inputMode="numeric" value={countryCode} onChange={(event) => setCountryCode(event.target.value)} />
           </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Account noun (English)" hint="What customers call an account.">
+              <Input value={nounEn} onChange={(event) => setNounEn(event.target.value)} placeholder="account" />
+            </Field>
+            <Field label="Account noun (Arabic)">
+              <Input dir="rtl" value={nounAr} onChange={(event) => setNounAr(event.target.value)} placeholder="الحساب" />
+            </Field>
+          </div>
         </div>
         {originChanged && (
           <p className="text-xs text-muted-foreground">The base URL points to a new server: enter a new service token and signing secret before saving.</p>
@@ -597,7 +793,7 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
             </div>
           ) : (
             <div className="flex items-center gap-2">
-              <Input type="password" autoComplete="new-password" aria-label="OSARH API service token" value={token} onChange={(event) => setToken(event.target.value)} />
+              <Input type="password" autoComplete="new-password" aria-label="Platform API service token" value={token} onChange={(event) => setToken(event.target.value)} />
               {replacingToken && <Button size="sm" variant="ghost" onClick={() => { setReplacingToken(false); setToken(""); }}>Cancel</Button>}
             </div>
           )}
@@ -612,15 +808,30 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
             </div>
           ) : (
             <div className="flex items-center gap-2">
-              <Input type="password" autoComplete="new-password" aria-label="OSARH API signing secret" value={signingSecret} onChange={(event) => setSigningSecret(event.target.value)} />
+              <Input type="password" autoComplete="new-password" aria-label="Platform API signing secret" value={signingSecret} onChange={(event) => setSigningSecret(event.target.value)} />
               {replacingSigningSecret && <Button size="sm" variant="ghost" onClick={() => { setReplacingSigningSecret(false); setSigningSecret(""); }}>Cancel</Button>}
             </div>
           )}
         </div>
+        <ActionsEditor rows={actions} onChange={setActions} />
+        <Field label="Owner lookup SQL"
+          hint="One read-only SELECT on the central database; ? is the account id. It must return the columns id, phone, active and verified. Without it, nobody can change settings from chat.">
+          <Textarea rows={3} className="font-mono text-[11px]" spellCheck={false} value={ownerLookupSql} onChange={(event) => setOwnerLookupSql(event.target.value)}
+            placeholder="SELECT id, phone, is_active AS active, phone_verified AS verified FROM account_owners WHERE account_id = ?" />
+        </Field>
+        <InfoTopicsEditor rows={topics} onChange={setTopics} />
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" disabled={busy} onClick={() => save.mutate({
             baseUrl: baseUrl.trim(),
-            testAcademyId: testAcademyId.trim() || null,
+            settingsPath: settingsPath.trim(),
+            timestampHeader: timestampHeader.trim() || null,
+            signatureHeader: signatureHeader.trim() || null,
+            actorSource: actorSource.trim() || null,
+            accountNoun: nounEn.trim() || nounAr.trim() ? { en: nounEn.trim(), ar: nounAr.trim() } : null,
+            actions: actionsInput(actions),
+            ownerLookupSql: ownerLookupSql.trim() || null,
+            infoTopics: topicsInput(topics),
+            testAccountId: testAccountId.trim() || null,
             defaultCountryCode: countryCode.trim() || null,
             ...(token ? { token } : {}),
             ...(signingSecret ? { signingSecret } : {}),
@@ -630,7 +841,7 @@ function OsarhApiSection({ companyId }: { companyId: string }) {
           {exists && <Button size="sm" variant="outline" disabled={busy} onClick={() => runTest.mutate()}>Test</Button>}
           {exists && (
             <Button size="sm" variant="ghost" disabled={busy}
-              onClick={() => { if (window.confirm("Remove the OSARH API connection and its saved token?")) remove.mutate(); }}>
+              onClick={() => { if (window.confirm("Remove the platform API connection and its saved secrets?")) remove.mutate(); }}>
               Remove
             </Button>
           )}
@@ -665,8 +876,8 @@ export function DatabaseConnectionsSettingsSection({ companyId }: { companyId: s
       </div>
       <ServersSection companyId={companyId} servers={serverList} />
       <DatabasesSection companyId={companyId} databases={databaseList} servers={serverList} />
-      <AcademyDataSourcePicker companyId={companyId} databases={databaseList} value={databases.data?.academyDataSourceId ?? null} />
-      <OsarhApiSection companyId={companyId} />
+      <CustomerDataSourcePicker companyId={companyId} databases={databaseList} value={databases.data?.academyDataSourceId ?? null} />
+      <PlatformApiSection companyId={companyId} />
     </section>
   );
 }

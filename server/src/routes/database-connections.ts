@@ -3,20 +3,20 @@ import type { Db } from "@paperclipai/db";
 import { validate } from "../middleware/validate.js";
 import {
   academyDataSourceSchema,
-  osarhApiConnectionSchema,
+  platformApiConnectionSchema,
   createDatabaseConnectionSchema,
   createServerSchema,
   pinHostKeySchema,
   updateDatabaseConnectionSchema,
   updateServerSchema,
-} from "../services/osarh-db/schemas.js";
-export { academyDataSourceSchema, osarhApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema };
+} from "../services/customer-platform/schemas.js";
+export { academyDataSourceSchema, platformApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema };
 import { assertBoard } from "./authz.js";
 import { connectionManagementGuard, connectionRequestUserId } from "./connection-management-authz.js";
-import type { DatabaseConnectionService } from "../services/osarh-db/connections.js";
-import type { OsarhApiConnectionService } from "../services/osarh-db/osarh-api.js";
-import { verifyOsarhDbSignature, OSARH_DB_SIGNATURE_HEADER, OSARH_DB_TIMESTAMP_HEADER } from "../services/osarh-db/signature.js";
-import { optionalOsarhDbSidecarConfig } from "../services/osarh-db/sidecar-config.js";
+import type { DatabaseConnectionService } from "../services/customer-platform/connections.js";
+import type { PlatformApiConnectionService } from "../services/customer-platform/platform-api.js";
+import { verifyCustomerDbSignature, CUSTOMER_DB_SIGNATURE_HEADER, CUSTOMER_DB_TIMESTAMP_HEADER } from "../services/customer-platform/signature.js";
+import { optionalCustomerDbSidecarConfig } from "../services/customer-platform/sidecar-config.js";
 import { logger } from "../middleware/logger.js";
 
 type RouteConnections = Pick<DatabaseConnectionService,
@@ -32,7 +32,7 @@ type RouteConnections = Pick<DatabaseConnectionService,
  */
 export function databaseConnectionRoutes(db: Db, options: {
   connections: RouteConnections;
-  osarhApi?: Pick<OsarhApiConnectionService, "view" | "save" | "remove" | "test"> | null;
+  platformApi?: Pick<PlatformApiConnectionService, "view" | "save" | "remove" | "test"> | null;
 }) {
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "tool");
@@ -49,7 +49,7 @@ export function databaseConnectionRoutes(db: Db, options: {
 
   // Servers
   router.get("/companies/:companyId/database-servers", ...read("GET /companies/:companyId/database-servers"), async (req, res) => {
-    res.json({ servers: await servers.list(companyId(req)), sidecarConfigured: optionalOsarhDbSidecarConfig() !== null });
+    res.json({ servers: await servers.list(companyId(req)), sidecarConfigured: optionalCustomerDbSidecarConfig() !== null });
   });
   router.post("/companies/:companyId/database-servers", ...configure("POST /companies/:companyId/database-servers"), validate(createServerSchema), async (req, res) => {
     res.status(201).json(await servers.create(companyId(req), req.body, userId(req)));
@@ -75,7 +75,7 @@ export function databaseConnectionRoutes(db: Db, options: {
 
   // Databases
   router.get("/companies/:companyId/database-connections", ...read("GET /companies/:companyId/database-connections"), async (req, res) => {
-    res.json({ ...(await connections.list(companyId(req))), sidecarConfigured: optionalOsarhDbSidecarConfig() !== null });
+    res.json({ ...(await connections.list(companyId(req))), sidecarConfigured: optionalCustomerDbSidecarConfig() !== null });
   });
   router.post("/companies/:companyId/database-connections", ...configure("POST /companies/:companyId/database-connections"), validate(createDatabaseConnectionSchema), async (req, res) => {
     res.status(201).json(await connections.create(companyId(req), req.body, userId(req)));
@@ -90,55 +90,55 @@ export function databaseConnectionRoutes(db: Db, options: {
     res.json(await connections.test(companyId(req), databaseId(req), userId(req)));
   });
 
-  // Academy data source: the one database the customer tools read.
+  // Customer data source: the one database the customer tools read (route name kept for compatibility).
   router.put("/companies/:companyId/academy-data-source", ...configure("PUT /companies/:companyId/academy-data-source"), validate(academyDataSourceSchema), async (req, res) => {
     res.json(await connections.setAcademyDataSource(companyId(req), req.body.databaseId, userId(req)));
   });
 
-  // OSARH API: base URL and service token for owner-confirmed academy setting changes. The token is never returned.
-  const { osarhApi } = options;
-  if (osarhApi) {
-    router.get("/companies/:companyId/osarh-api-connection", ...read("GET /companies/:companyId/osarh-api-connection"), async (req, res) => {
-      res.json(await osarhApi.view(companyId(req)));
+  // Platform API: base URL, secrets and the company's platform profile for owner-confirmed account setting changes. Secrets are never returned.
+  const { platformApi } = options;
+  if (platformApi) {
+    router.get("/companies/:companyId/platform-api-connection", ...read("GET /companies/:companyId/platform-api-connection"), async (req, res) => {
+      res.json(await platformApi.view(companyId(req)));
     });
-    router.put("/companies/:companyId/osarh-api-connection", ...configure("PUT /companies/:companyId/osarh-api-connection"), validate(osarhApiConnectionSchema), async (req, res) => {
-      res.json(await osarhApi.save(companyId(req), req.body, userId(req)));
+    router.put("/companies/:companyId/platform-api-connection", ...configure("PUT /companies/:companyId/platform-api-connection"), validate(platformApiConnectionSchema), async (req, res) => {
+      res.json(await platformApi.save(companyId(req), req.body, userId(req)));
     });
-    router.delete("/companies/:companyId/osarh-api-connection", ...configure("DELETE /companies/:companyId/osarh-api-connection"), async (req, res) => {
-      res.json(await osarhApi.remove(companyId(req), userId(req)));
+    router.delete("/companies/:companyId/platform-api-connection", ...configure("DELETE /companies/:companyId/platform-api-connection"), async (req, res) => {
+      res.json(await platformApi.remove(companyId(req), userId(req)));
     });
-    router.post("/companies/:companyId/osarh-api-connection/test", ...configure("POST /companies/:companyId/osarh-api-connection/test"), async (req, res) => {
-      res.json(await osarhApi.test(companyId(req), userId(req)));
+    router.post("/companies/:companyId/platform-api-connection/test", ...configure("POST /companies/:companyId/platform-api-connection/test"), async (req, res) => {
+      res.json(await platformApi.test(companyId(req), userId(req)));
     });
   }
 
   return router;
 }
 
-export const OSARH_DB_CONFIG_REQUEST_PATH = "/api/osarh-db-sidecar/config-request";
+export const CUSTOMER_DB_CONFIG_REQUEST_PATH = "/api/osarh-db-sidecar/config-request";
 
 /**
  * The database sidecar asks for its servers and databases after a restart.
  * Signed with the sidecar secret; the answer is a push to the sidecar, never a body.
  */
-export function osarhDbSidecarCallbackRoutes(options: {
+export function customerDbSidecarCallbackRoutes(options: {
   connections: Pick<DatabaseConnectionService, "pushAll">;
   configSource?: () => { secret: string } | null;
   now?: () => number;
 }) {
   const router = Router();
-  const configSource = options.configSource ?? optionalOsarhDbSidecarConfig;
+  const configSource = options.configSource ?? optionalCustomerDbSidecarConfig;
   let lastPushAt = 0;
   router.post("/api/osarh-db-sidecar/config-request", async (req, res) => {
     res.set("Cache-Control", "no-store");
     const config = configSource();
     const raw = (req as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.alloc(0);
-    const verdict = verifyOsarhDbSignature({
+    const verdict = verifyCustomerDbSignature({
       secret: config?.secret,
       method: "POST",
-      path: OSARH_DB_CONFIG_REQUEST_PATH,
-      timestamp: req.header(OSARH_DB_TIMESTAMP_HEADER),
-      signature: req.header(OSARH_DB_SIGNATURE_HEADER),
+      path: CUSTOMER_DB_CONFIG_REQUEST_PATH,
+      timestamp: req.header(CUSTOMER_DB_TIMESTAMP_HEADER),
+      signature: req.header(CUSTOMER_DB_SIGNATURE_HEADER),
       body: raw,
       now: options.now?.(),
     });

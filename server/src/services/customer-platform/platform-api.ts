@@ -1,0 +1,814 @@
+import { createHmac } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { companyPlatformApiConnections, type Db, type PlatformApiProfile } from "@paperclipai/db";
+import { unprocessable } from "../../errors.js";
+import { logActivity } from "../activity-log.js";
+import { normalizeAccountId, CustomerDbQueryError } from "./queries.js";
+import { secretFields, type SecretFields } from "./secret-fields.js";
+import { DEFAULT_ACADEMY_COUNTRY_CODE, normalizeCountryCode } from "./phone-numbers.js";
+import { assertConfiguredSql } from "./configured-sql.js";
+
+/**
+ * The company's customer platform API (server to server) behind the customer
+ * account_action tool. Every platform-specific value comes from the company's
+ * profile (see PlatformProfile); the contract shape is fixed:
+ *
+ *   GET  {base}{settingsPath with {accountId}}
+ *        -> { websiteId?, settings: { <id>: { value, available, note? } } }
+ *   POST {base}{settingsPath with {accountId}}
+ *        { setting, value, requestId, actor: { source, managerId, phone } }
+ *        -> { setting, previous, value, changed, sideEffects: [{ key, from, to, note }], auditId }
+ *   Errors: { error: <code>, message }; the platform's message is never relayed.
+ *
+ * Every request carries:
+ *   Authorization: Bearer <token>
+ *   <timestampHeader>: unix seconds
+ *   <signatureHeader>: v1=<hex HMAC-SHA256(signingSecret, "v1\n"+METHOD+"\n"+path(with query)+"\n"+timestamp+"\n"+rawBody)>
+ * where rawBody is the exact bytes sent (empty for GET). Requests never follow
+ * a redirect, so the token cannot leave for another origin.
+ *
+ * The token and the signing secret are company secrets: never returned,
+ * logged or put in an error.
+ */
+
+export interface LocalizedText {
+  en: string;
+  ar: string;
+}
+
+export interface PlatformAction {
+  id: string;
+  label: LocalizedText;
+  warnings?: { on?: LocalizedText; off?: LocalizedText };
+}
+
+export interface InfoTopicQuery {
+  name: string;
+  scope: "central" | "tenant";
+  sql: string;
+}
+
+export interface InfoTopic {
+  id: string;
+  description: string;
+  queries: InfoTopicQuery[];
+}
+
+/** A company's platform profile with every key filled in. */
+export interface PlatformProfile {
+  settingsPath: string | null;
+  timestampHeader: string;
+  signatureHeader: string;
+  actorSource: string;
+  accountNoun: LocalizedText;
+  actions: PlatformAction[];
+  ownerLookupSql: string | null;
+  infoTopics: InfoTopic[];
+}
+
+export const MAX_PLATFORM_ACTIONS = 30;
+export const MAX_INFO_TOPICS = 12;
+export const MAX_INFO_TOPIC_QUERIES = 4;
+export const ACTION_ID = /^[a-z][a-z0-9_]{1,63}$/;
+export const INFO_TOPIC_ID = /^[a-z][a-z0-9_]{1,31}$/;
+const QUERY_NAME = /^[a-z][a-z0-9_]{0,31}$/;
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/;
+const ACTOR_SOURCE = /^[A-Za-z0-9._-]{1,64}$/;
+const RESERVED_HEADERS = new Set(["authorization", "accept", "content-type", "content-length", "host", "connection", "transfer-encoding", "cookie"]);
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/** Generic defaults: no settings path and no actions (account actions off), neutral wording. */
+export const DEFAULT_PLATFORM_PROFILE: PlatformProfile = Object.freeze({
+  settingsPath: null,
+  timestampHeader: "X-Signature-Timestamp",
+  signatureHeader: "X-Signature",
+  actorSource: "paperclip-chat",
+  accountNoun: { en: "account", ar: "الحساب" },
+  actions: [],
+  ownerLookupSql: null,
+  infoTopics: [],
+}) as PlatformProfile;
+
+function localized(value: unknown): LocalizedText | null {
+  const raw = value as { en?: unknown; ar?: unknown } | null;
+  if (!raw || typeof raw !== "object" || typeof raw.en !== "string" || typeof raw.ar !== "string") return null;
+  return { en: raw.en, ar: raw.ar };
+}
+
+/**
+ * The stored profile with defaults for missing keys. Stored values were
+ * checked on save (or written by a migration), so this only fills gaps and
+ * drops malformed entries.
+ */
+export function resolvePlatformProfile(raw: PlatformApiProfile | null | undefined): PlatformProfile {
+  const stored = (raw && typeof raw === "object" ? raw : {}) as PlatformApiProfile;
+  const actions = Array.isArray(stored.actions)
+    ? stored.actions.flatMap((action) => {
+        const label = localized(action?.label);
+        if (!action || typeof action.id !== "string" || !ACTION_ID.test(action.id) || !label) return [];
+        const on = localized(action.warnings?.on);
+        const off = localized(action.warnings?.off);
+        return [{ id: action.id, label, ...(on || off ? { warnings: { ...(on ? { on } : {}), ...(off ? { off } : {}) } } : {}) }];
+      }).slice(0, MAX_PLATFORM_ACTIONS)
+    : [];
+  const infoTopics = Array.isArray(stored.infoTopics)
+    ? stored.infoTopics.flatMap((topic) => {
+        if (!topic || typeof topic.id !== "string" || !INFO_TOPIC_ID.test(topic.id) || !Array.isArray(topic.queries)) return [];
+        const queries = topic.queries.filter((query): query is InfoTopicQuery =>
+          Boolean(query) && typeof query.name === "string" && typeof query.sql === "string" && (query.scope === "central" || query.scope === "tenant"));
+        return queries.length ? [{ id: topic.id, description: typeof topic.description === "string" ? topic.description : "", queries: queries.slice(0, MAX_INFO_TOPIC_QUERIES) }] : [];
+      }).slice(0, MAX_INFO_TOPICS)
+    : [];
+  return {
+    settingsPath: typeof stored.settingsPath === "string" && stored.settingsPath ? stored.settingsPath : null,
+    timestampHeader: typeof stored.timestampHeader === "string" && HEADER_NAME.test(stored.timestampHeader) ? stored.timestampHeader : DEFAULT_PLATFORM_PROFILE.timestampHeader,
+    signatureHeader: typeof stored.signatureHeader === "string" && HEADER_NAME.test(stored.signatureHeader) ? stored.signatureHeader : DEFAULT_PLATFORM_PROFILE.signatureHeader,
+    actorSource: typeof stored.actorSource === "string" && ACTOR_SOURCE.test(stored.actorSource) ? stored.actorSource : DEFAULT_PLATFORM_PROFILE.actorSource,
+    accountNoun: localized(stored.accountNoun) ?? DEFAULT_PLATFORM_PROFILE.accountNoun,
+    actions,
+    ownerLookupSql: typeof stored.ownerLookupSql === "string" && stored.ownerLookupSql.trim() ? stored.ownerLookupSql : null,
+    infoTopics,
+  };
+}
+
+/** Profile fields a save may change; absent keys keep the current value. */
+export interface PlatformProfileInput {
+  settingsPath?: string | null;
+  timestampHeader?: string | null;
+  signatureHeader?: string | null;
+  actorSource?: string | null;
+  accountNoun?: LocalizedText | null;
+  actions?: PlatformAction[] | null;
+  ownerLookupSql?: string | null;
+  infoTopics?: InfoTopic[] | null;
+}
+
+function text(value: unknown, label: string, max: number): string {
+  const result = typeof value === "string" ? value.trim() : "";
+  if (!result) throw unprocessable(`${label} is required`);
+  if (result.length > max) throw unprocessable(`${label} must be at most ${max} characters`);
+  if (CONTROL_CHARS.test(result)) throw unprocessable(`${label} must be plain text on one line`);
+  return result;
+}
+
+function localizedInput(value: unknown, label: string, max: number): LocalizedText {
+  const raw = value as { en?: unknown; ar?: unknown } | null;
+  if (!raw || typeof raw !== "object") throw unprocessable(`${label} needs English and Arabic text`);
+  return { en: text(raw.en, `${label} (English)`, max), ar: text(raw.ar, `${label} (Arabic)`, max) };
+}
+
+/** Path template: starts with "/", contains {accountId} once, no query, fragment, "..", "//" or other braces. */
+export function normalizeSettingsPath(input: unknown): string {
+  const path = typeof input === "string" ? input.trim() : "";
+  if (!path) throw unprocessable("Enter the settings path, for example /api/accounts/{accountId}/settings");
+  if (path.length > 300) throw unprocessable("The settings path must be at most 300 characters");
+  if (!path.startsWith("/")) throw unprocessable("The settings path must start with /");
+  if (path.includes("?") || path.includes("#")) throw unprocessable("The settings path must not contain a query or fragment");
+  if (path.includes("//") || path.split("/").some((segment) => segment === "..")) throw unprocessable("The settings path must not contain // or ..");
+  if (!/^\/[A-Za-z0-9._~%/{}-]*$/.test(path)) throw unprocessable("The settings path may contain only letters, digits, / . _ ~ % - and {accountId}");
+  if (path.split("{accountId}").length !== 2) throw unprocessable("The settings path must contain {accountId} exactly once");
+  if (/[{}]/.test(path.replace("{accountId}", ""))) throw unprocessable("The settings path may contain no placeholder other than {accountId}");
+  return path;
+}
+
+function headerName(value: unknown, label: string): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!HEADER_NAME.test(name)) throw unprocessable(`${label} must be a header name (letters, digits and - only, at most 64)`);
+  if (RESERVED_HEADERS.has(name.toLowerCase())) throw unprocessable(`${label} cannot be ${name}`);
+  return name;
+}
+
+export function normalizePlatformActions(input: unknown): PlatformAction[] {
+  if (!Array.isArray(input)) throw unprocessable("Actions must be a list");
+  if (input.length > MAX_PLATFORM_ACTIONS) throw unprocessable(`At most ${MAX_PLATFORM_ACTIONS} actions`);
+  const seen = new Set<string>();
+  return input.map((raw, index) => {
+    const action = raw as { id?: unknown; label?: unknown; warnings?: { on?: unknown; off?: unknown } | null } | null;
+    const id = typeof action?.id === "string" ? action.id.trim() : "";
+    if (!ACTION_ID.test(id)) throw unprocessable(`Action ${index + 1}: the id must be lower case letters, digits and _ (2 to 64, starting with a letter)`);
+    if (seen.has(id)) throw unprocessable(`Action id ${id} is used twice`);
+    seen.add(id);
+    const label = localizedInput(action?.label, `Action ${id} label`, 200);
+    const warnings = action?.warnings && typeof action.warnings === "object" ? action.warnings : null;
+    const hasText = (value: unknown) => {
+      const item = value as { en?: unknown; ar?: unknown } | null | undefined;
+      return Boolean(item && ((typeof item.en === "string" && item.en.trim()) || (typeof item.ar === "string" && item.ar.trim())));
+    };
+    const on = warnings && hasText(warnings.on) ? localizedInput(warnings.on, `Action ${id} warning when turned on`, 500) : null;
+    const off = warnings && hasText(warnings.off) ? localizedInput(warnings.off, `Action ${id} warning when turned off`, 500) : null;
+    return { id, label, ...(on || off ? { warnings: { ...(on ? { on } : {}), ...(off ? { off } : {}) } } : {}) };
+  });
+}
+
+export function normalizeInfoTopics(input: unknown): InfoTopic[] {
+  if (!Array.isArray(input)) throw unprocessable("Info topics must be a list");
+  if (input.length > MAX_INFO_TOPICS) throw unprocessable(`At most ${MAX_INFO_TOPICS} info topics`);
+  const seen = new Set<string>();
+  return input.map((raw, index) => {
+    const topic = raw as { id?: unknown; description?: unknown; queries?: unknown } | null;
+    const id = typeof topic?.id === "string" ? topic.id.trim() : "";
+    if (!INFO_TOPIC_ID.test(id)) throw unprocessable(`Info topic ${index + 1}: the id must be lower case letters, digits and _ (2 to 32, starting with a letter)`);
+    if (seen.has(id)) throw unprocessable(`Info topic id ${id} is used twice`);
+    seen.add(id);
+    const description = text(topic?.description, `Info topic ${id} description`, 200);
+    if (!Array.isArray(topic?.queries) || topic.queries.length === 0) throw unprocessable(`Info topic ${id} needs at least one query`);
+    if (topic.queries.length > MAX_INFO_TOPIC_QUERIES) throw unprocessable(`Info topic ${id} may have at most ${MAX_INFO_TOPIC_QUERIES} queries`);
+    const names = new Set<string>();
+    const queries = (topic.queries as unknown[]).map((rawQuery, queryIndex) => {
+      const query = rawQuery as { name?: unknown; scope?: unknown; sql?: unknown } | null;
+      const name = typeof query?.name === "string" && query.name.trim() ? query.name.trim() : `query_${queryIndex + 1}`;
+      if (!QUERY_NAME.test(name)) throw unprocessable(`Info topic ${id}: query names must be lower case letters, digits and _`);
+      if (names.has(name)) throw unprocessable(`Info topic ${id}: query name ${name} is used twice`);
+      names.add(name);
+      if (query?.scope !== "central" && query?.scope !== "tenant") throw unprocessable(`Info topic ${id}: query ${name} scope must be central or tenant`);
+      const sql = assertConfiguredSql(query.sql, { label: `Info topic ${id} query ${name}`, placeholders: "at_most_one" });
+      return { name, scope: query.scope, sql } satisfies InfoTopicQuery;
+    });
+    return { id, description, queries };
+  });
+}
+
+/** Apply a save's profile fields to the current profile, checking each one. */
+export function normalizePlatformProfile(input: PlatformProfileInput, current: PlatformProfile): PlatformProfile {
+  const next: PlatformProfile = { ...current };
+  next.settingsPath = normalizeSettingsPath(input.settingsPath === undefined ? current.settingsPath : input.settingsPath);
+  if (input.timestampHeader !== undefined)
+    next.timestampHeader = input.timestampHeader ? headerName(input.timestampHeader, "Timestamp header") : DEFAULT_PLATFORM_PROFILE.timestampHeader;
+  if (input.signatureHeader !== undefined)
+    next.signatureHeader = input.signatureHeader ? headerName(input.signatureHeader, "Signature header") : DEFAULT_PLATFORM_PROFILE.signatureHeader;
+  if (next.timestampHeader.toLowerCase() === next.signatureHeader.toLowerCase()) throw unprocessable("The timestamp and signature headers must differ");
+  if (input.actorSource !== undefined) {
+    const source = typeof input.actorSource === "string" ? input.actorSource.trim() : "";
+    if (source && !ACTOR_SOURCE.test(source)) throw unprocessable("The actor source must be letters, digits, . _ or - (at most 64)");
+    next.actorSource = source || DEFAULT_PLATFORM_PROFILE.actorSource;
+  }
+  if (input.accountNoun !== undefined)
+    next.accountNoun = input.accountNoun ? localizedInput(input.accountNoun, "Account noun", 40) : DEFAULT_PLATFORM_PROFILE.accountNoun;
+  if (input.actions !== undefined) next.actions = input.actions ? normalizePlatformActions(input.actions) : [];
+  if (input.ownerLookupSql !== undefined)
+    next.ownerLookupSql = input.ownerLookupSql && input.ownerLookupSql.trim()
+      ? assertConfiguredSql(input.ownerLookupSql, { label: "Owner lookup SQL", placeholders: "one" })
+      : null;
+  if (input.infoTopics !== undefined) next.infoTopics = input.infoTopics ? normalizeInfoTopics(input.infoTopics) : [];
+  return next;
+}
+
+/** The settings path for one account. */
+export function settingsPathFor(profile: Pick<PlatformProfile, "settingsPath">, accountId: string): string | null {
+  return profile.settingsPath ? profile.settingsPath.replace("{accountId}", normalizeAccountId(accountId)) : null;
+}
+
+export function actionById(profile: Pick<PlatformProfile, "actions">, id: unknown): PlatformAction | null {
+  return typeof id === "string" ? profile.actions.find((action) => action.id === id) ?? null : null;
+}
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const IN_PROGRESS_RETRIES = 3;
+const IN_PROGRESS_DELAY_MS = 1_000;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const ACTOR_PHONE = /^[1-9]\d{7,14}$/;
+
+/** https only (http only for a local development host); no credentials, query or fragment; no trailing slash. */
+export function normalizePlatformBaseUrl(input: unknown): string {
+  const text = typeof input === "string" ? input.trim() : "";
+  if (!text || text.length > 300) throw unprocessable("Enter the platform API base URL, for example https://platform.example.com");
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw unprocessable("The platform API base URL is not a valid URL");
+  }
+  const local = LOCAL_HOSTS.has(url.hostname) || url.hostname.endsWith(".localhost");
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) throw unprocessable("The platform API base URL must use https");
+  if (url.username || url.password) throw unprocessable("The platform API base URL must not contain a user name or password");
+  if (url.search || url.hash) throw unprocessable("The platform API base URL must not contain a query or fragment");
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+/** The signature the platform expects for one request. */
+export function platformSignature(input: { secret: string; method: string; path: string; timestamp: string; body: string }): string {
+  const hmac = createHmac("sha256", input.secret);
+  hmac.update(`v1\n${input.method.toUpperCase()}\n${input.path}\n${input.timestamp}\n`);
+  hmac.update(Buffer.from(input.body, "utf8"));
+  return `v1=${hmac.digest("hex")}`;
+}
+
+export type PlatformApiErrorCode =
+  | "unauthorized"
+  | "website_not_found"
+  | "website_disabled"
+  | "invalid_request"
+  | "unknown_setting"
+  | "not_owner"
+  | "too_many_attempts"
+  | "missing_credentials"
+  | "request_conflict"
+  | "request_in_progress"
+  | "upstream_unavailable"
+  | "rate_limited"
+  | "not_configured"
+  | "unavailable"
+  | "timeout"
+  | "invalid_response"
+  | "failed";
+
+/**
+ * Fixed, customer-safe wording only: never the platform's raw message, a URL
+ * with a token, or a stack. {noun} is the company's account noun.
+ */
+export const PLATFORM_ERROR_MESSAGES: Record<PlatformApiErrorCode, string> = {
+  unauthorized: "The platform refused this connection. The team needs to check the connection settings.",
+  website_not_found: "The platform does not know this {noun}.",
+  website_disabled: "This {noun} is disabled on the platform, so its settings cannot be changed from here.",
+  invalid_request: "The platform refused the request as invalid. The team will need to check it.",
+  unknown_setting: "That setting cannot be changed from here.",
+  not_owner: "The platform did not accept this person as the {noun}'s owner.",
+  too_many_attempts: "Too many attempts just now. Please try again later.",
+  missing_credentials: "This setting cannot be turned on until its required details are saved in the {noun}'s settings.",
+  request_conflict: "This confirmation was already used for a different change. Please make a new request.",
+  request_in_progress: "The platform is still applying this change. Please check again in a moment.",
+  upstream_unavailable: "The platform is temporarily unavailable. Please try again later; a new request will be needed.",
+  rate_limited: "The platform is busy just now. Please try again in a minute.",
+  not_configured: "The connection to the platform is not set up yet.",
+  unavailable: "The platform did not answer.",
+  timeout: "The platform did not answer in time.",
+  invalid_response: "The platform answered in an unexpected format.",
+  failed: "The platform request failed.",
+};
+const CONTRACT_ERROR_CODES = new Set<PlatformApiErrorCode>([
+  "unauthorized", "website_not_found", "website_disabled", "invalid_request", "unknown_setting", "not_owner",
+  "too_many_attempts", "missing_credentials", "request_conflict", "request_in_progress", "upstream_unavailable",
+]);
+
+export function platformApiErrorMessage(code: string, noun: string = DEFAULT_PLATFORM_PROFILE.accountNoun.en): string {
+  const template = PLATFORM_ERROR_MESSAGES[code as PlatformApiErrorCode] ?? PLATFORM_ERROR_MESSAGES.failed;
+  return template.replaceAll("{noun}", noun);
+}
+
+export class PlatformApiError extends Error {
+  constructor(readonly code: PlatformApiErrorCode, readonly status: number | null = null, noun?: string) {
+    super(platformApiErrorMessage(code, noun));
+    this.name = "PlatformApiError";
+  }
+}
+
+/** Map a response status and body to our code; the platform's own message text is ignored. */
+export function platformErrorCodeFor(status: number, body: unknown): PlatformApiErrorCode {
+  const code = (body as { error?: unknown } | null)?.error;
+  if (typeof code === "string" && CONTRACT_ERROR_CODES.has(code as PlatformApiErrorCode)) return code as PlatformApiErrorCode;
+  if (status === 401) return "unauthorized";
+  if (status === 404) return "website_not_found";
+  if (status === 429) return "rate_limited";
+  if (status === 422) return "invalid_request";
+  if (status === 503) return "upstream_unavailable";
+  return status >= 500 ? "unavailable" : "failed";
+}
+
+export interface SelfServiceSettingState {
+  value: boolean;
+  available: boolean;
+  note?: string;
+}
+
+export interface SelfServiceSettings {
+  accountId: string;
+  /** Only the company's allowed actions. */
+  settings: Record<string, SelfServiceSettingState>;
+  /** How many settings the platform returned in all. */
+  total: number;
+}
+
+export interface SelfServiceSideEffect {
+  key: string;
+  from: unknown;
+  to: unknown;
+  note: string | null;
+}
+
+export interface SelfServiceChange {
+  setting: string;
+  previous: boolean | null;
+  value: boolean;
+  changed: boolean;
+  sideEffects: SelfServiceSideEffect[];
+  auditId: string | number | null;
+}
+
+export interface SelfServiceChangeRequest {
+  setting: string;
+  value: boolean;
+  requestId: string;
+  /** phone: the sender's full number, digits only (^[1-9]\d{7,14}$). The source comes from the profile. */
+  actor: { managerId: number; phone: string };
+}
+
+type FetchInit = { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect?: "error" | "follow" | "manual" };
+type FetchLike = (url: string, init: FetchInit) => Promise<{ status: number; ok: boolean; text: () => Promise<string> }>;
+
+function shortText(value: unknown, max = 300): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined;
+}
+
+export function parseSelfServiceSettings(body: unknown, accountId: string, allowedIds: readonly string[], noun?: string): SelfServiceSettings {
+  const raw = body as { websiteId?: unknown; accountId?: unknown; settings?: unknown } | null;
+  if (!raw || typeof raw !== "object" || !raw.settings || typeof raw.settings !== "object" || Array.isArray(raw.settings)) throw new PlatformApiError("invalid_response", null, noun);
+  const echoed = raw.accountId ?? raw.websiteId;
+  if (echoed !== undefined && String(echoed) !== accountId) throw new PlatformApiError("invalid_response", null, noun);
+  const all = raw.settings as Record<string, unknown>;
+  const settings: SelfServiceSettings["settings"] = {};
+  for (const id of allowedIds) {
+    const entry = all[id] as { value?: unknown; available?: unknown; note?: unknown } | undefined;
+    if (!entry || typeof entry !== "object" || typeof entry.value !== "boolean") continue;
+    const note = shortText(entry.note);
+    settings[id] = { value: entry.value, available: entry.available !== false, ...(note ? { note } : {}) };
+  }
+  return { accountId, settings, total: Object.keys(all).length };
+}
+
+export function parseSelfServiceChange(body: unknown, expected: string, noun?: string): SelfServiceChange {
+  const raw = body as Record<string, unknown> | null;
+  if (!raw || typeof raw !== "object" || raw.setting !== expected || typeof raw.value !== "boolean") throw new PlatformApiError("invalid_response", null, noun);
+  const sideEffects = Array.isArray(raw.sideEffects)
+    ? raw.sideEffects.slice(0, 10).flatMap((effect) => {
+        if (!effect || typeof effect !== "object") return [];
+        const item = effect as Record<string, unknown>;
+        const key = shortText(item.key, 80);
+        if (!key) return [];
+        const scalar = (value: unknown) => (typeof value === "boolean" || typeof value === "number" || value === null ? value : typeof value === "string" ? value.slice(0, 80) : null);
+        return [{ key, from: scalar(item.from), to: scalar(item.to), note: shortText(item.note) ?? null }];
+      })
+    : [];
+  const auditId = typeof raw.auditId === "string" || typeof raw.auditId === "number" ? raw.auditId : null;
+  return {
+    setting: expected,
+    previous: typeof raw.previous === "boolean" ? raw.previous : null,
+    value: raw.value,
+    changed: raw.changed === true,
+    sideEffects,
+    auditId,
+  };
+}
+
+export interface PlatformApiCredentials {
+  baseUrl: string;
+  token: string;
+  signingSecret: string;
+  profile: PlatformProfile;
+}
+
+/** One client per call; the secrets stay in this closure and in the request headers only. */
+export function platformApiClient(
+  connection: PlatformApiCredentials,
+  deps: { fetch?: FetchLike; timeoutMs?: number; nowSeconds?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+) {
+  const doFetch: FetchLike = deps.fetch ?? (globalThis.fetch as unknown as FetchLike);
+  const timeoutMs = deps.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const nowSeconds = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const { profile } = connection;
+  const noun = profile.accountNoun.en;
+  const allowedIds = profile.actions.map((action) => action.id);
+
+  async function call(method: "GET" | "POST", accountIdInput: string, body?: unknown): Promise<unknown> {
+    const path = settingsPathFor(profile, accountIdInput);
+    if (!path) throw new PlatformApiError("not_configured", null, noun);
+    const url = new URL(`${connection.baseUrl}${path}`);
+    const rawBody = body === undefined ? "" : JSON.stringify(body);
+    const timestamp = String(Math.trunc(nowSeconds()));
+    const signature = platformSignature({ secret: connection.signingSecret, method, path: `${url.pathname}${url.search}`, timestamp, body: rawBody });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Awaited<ReturnType<FetchLike>>;
+    try {
+      response = await doFetch(url.toString(), {
+        method,
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${connection.token}`,
+          [profile.timestampHeader.toLowerCase()]: timestamp,
+          [profile.signatureHeader.toLowerCase()]: signature,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: rawBody }),
+        // Never follow a redirect: the token and signature must not reach another URL.
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch (error) {
+      throw new PlatformApiError(error instanceof Error && error.name === "AbortError" ? "timeout" : "unavailable", null, noun);
+    } finally {
+      clearTimeout(timer);
+    }
+    let parsed: unknown = null;
+    try {
+      const text = await response.text();
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!response.ok) throw new PlatformApiError(platformErrorCodeFor(response.status, parsed), response.status, noun);
+    return parsed;
+  }
+
+  return {
+    profile,
+    async settings(accountId: string): Promise<SelfServiceSettings> {
+      return parseSelfServiceSettings(await call("GET", accountId), normalizeAccountId(accountId), allowedIds, noun);
+    },
+    /**
+     * Apply one change. request_in_progress is retried with the SAME requestId
+     * a few times; every other error is the caller's to handle. Only the
+     * company's allowed actions may be sent.
+     */
+    async change(accountId: string, request: SelfServiceChangeRequest): Promise<SelfServiceChange> {
+      if (!allowedIds.includes(request.setting)) throw new PlatformApiError("unknown_setting", null, noun);
+      if (!ACTOR_PHONE.test(request.actor.phone)) throw new PlatformApiError("invalid_request", null, noun);
+      const body = {
+        setting: request.setting,
+        value: request.value,
+        requestId: request.requestId,
+        actor: { source: profile.actorSource, managerId: request.actor.managerId, phone: request.actor.phone },
+      };
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return parseSelfServiceChange(await call("POST", accountId, body), request.setting, noun);
+        } catch (error) {
+          if (!(error instanceof PlatformApiError) || error.code !== "request_in_progress" || attempt >= IN_PROGRESS_RETRIES - 1) throw error;
+          await sleep(IN_PROGRESS_DELAY_MS * (attempt + 1));
+        }
+      }
+    },
+  };
+}
+
+export type PlatformApiClient = ReturnType<typeof platformApiClient>;
+
+/** What any API may return about the connection. Never the token or the signing secret. */
+export interface PlatformApiConnectionView {
+  configured: boolean;
+  baseUrl: string | null;
+  token: { saved: boolean };
+  signingSecret: { saved: boolean };
+  testAccountId: string | null;
+  defaultCountryCode: string;
+  profile: PlatformProfile;
+  lastTest: { at: string | null; status: string | null; message: string | null };
+  updatedAt: string | null;
+}
+
+export interface SavePlatformApiConnectionInput extends PlatformProfileInput {
+  baseUrl?: string;
+  token?: string;
+  removeToken?: boolean;
+  signingSecret?: string;
+  removeSigningSecret?: boolean;
+  testAccountId?: string | null;
+  defaultCountryCode?: string | null;
+}
+
+export interface PlatformApiTestResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  settingsCount: number | null;
+}
+
+type ConnectionRow = typeof companyPlatformApiConnections.$inferSelect;
+
+function originOf(baseUrl: string | null | undefined): string | null {
+  if (!baseUrl) return null;
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+function secretInput(value: string | undefined, label: string): string {
+  if (value === undefined) return "";
+  const text = value.trim();
+  if (text.length < 16 || text.length > 512 || /\s/.test(text)) throw unprocessable(`The ${label} must be 16 to 512 characters without spaces`);
+  return text;
+}
+
+/** Only the stored keys, as written by normalizePlatformProfile. */
+function storedProfile(profile: PlatformProfile): PlatformApiProfile {
+  return {
+    settingsPath: profile.settingsPath,
+    timestampHeader: profile.timestampHeader,
+    signatureHeader: profile.signatureHeader,
+    actorSource: profile.actorSource,
+    accountNoun: profile.accountNoun,
+    actions: profile.actions,
+    ownerLookupSql: profile.ownerLookupSql,
+    infoTopics: profile.infoTopics,
+  };
+}
+
+export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFields; fetch?: FetchLike; now?: () => Date } = {}) {
+  const secrets = deps.secrets ?? secretFields(db);
+  const now = deps.now ?? (() => new Date());
+
+  async function row(companyId: string): Promise<ConnectionRow | null> {
+    const [found] = await db.select().from(companyPlatformApiConnections).where(eq(companyPlatformApiConnections.companyId, companyId));
+    return found ?? null;
+  }
+
+  async function view(companyId: string, found?: ConnectionRow | null): Promise<PlatformApiConnectionView> {
+    const current = found === undefined ? await row(companyId) : found;
+    if (!current) {
+      return {
+        configured: false, baseUrl: null, token: { saved: false }, signingSecret: { saved: false }, testAccountId: null,
+        defaultCountryCode: DEFAULT_ACADEMY_COUNTRY_CODE, profile: resolvePlatformProfile(null), lastTest: { at: null, status: null, message: null }, updatedAt: null,
+      };
+    }
+    const active = await secrets.active(companyId, [current.tokenSecretId, current.signingSecretId]);
+    const tokenSaved = Boolean(current.tokenSecretId && active.has(current.tokenSecretId));
+    const signingSaved = Boolean(current.signingSecretId && active.has(current.signingSecretId));
+    const profile = resolvePlatformProfile(current.profile);
+    return {
+      configured: tokenSaved && signingSaved && Boolean(profile.settingsPath),
+      baseUrl: current.baseUrl,
+      token: { saved: tokenSaved },
+      signingSecret: { saved: signingSaved },
+      testAccountId: current.testAcademyId,
+      defaultCountryCode: current.defaultCountryCode ?? DEFAULT_ACADEMY_COUNTRY_CODE,
+      profile,
+      lastTest: { at: current.lastTestAt?.toISOString() ?? null, status: current.lastTestStatus, message: current.lastTestMessage },
+      updatedAt: current.updatedAt.toISOString(),
+    };
+  }
+
+  async function audit(companyId: string, action: string, actorUserId: string | null, details: Record<string, unknown>) {
+    await logActivity(db, {
+      companyId,
+      actorType: actorUserId ? "user" : "system",
+      actorId: actorUserId ?? "system",
+      action,
+      entityType: "platform_api_connection",
+      entityId: companyId,
+      details,
+    });
+  }
+
+  /** Base URL, both secrets and the profile for a server-side call, or null when not fully set up. */
+  async function resolve(companyId: string): Promise<PlatformApiCredentials | null> {
+    const current = await row(companyId);
+    if (!current?.tokenSecretId || !current.signingSecretId) return null;
+    const profile = resolvePlatformProfile(current.profile);
+    if (!profile.settingsPath) return null;
+    try {
+      const [token, signingSecret] = await Promise.all([
+        secrets.resolve(companyId, current.tokenSecretId),
+        secrets.resolve(companyId, current.signingSecretId),
+      ]);
+      return token && signingSecret ? { baseUrl: current.baseUrl, token, signingSecret, profile } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return {
+    view,
+    resolve,
+
+    /** The company's profile (generic defaults when nothing is saved). Never a secret. */
+    async profile(companyId: string): Promise<PlatformProfile> {
+      return resolvePlatformProfile((await row(companyId))?.profile);
+    },
+
+    /** A client for the company, or a PlatformApiError("not_configured"). */
+    async client(companyId: string): Promise<PlatformApiClient> {
+      const connection = await resolve(companyId);
+      if (!connection) throw new PlatformApiError("not_configured", null, (await row(companyId).then((found) => resolvePlatformProfile(found?.profile))).accountNoun.en);
+      return platformApiClient(connection, { fetch: deps.fetch });
+    },
+
+    /** The accounts' country for national-form phone numbers. */
+    async accountCountryCode(companyId: string): Promise<string> {
+      return (await row(companyId))?.defaultCountryCode ?? DEFAULT_ACADEMY_COUNTRY_CODE;
+    },
+
+    async save(companyId: string, input: SavePlatformApiConnectionInput, actorUserId: string | null): Promise<PlatformApiConnectionView> {
+      const current = await row(companyId);
+      const baseUrl = normalizePlatformBaseUrl(input.baseUrl ?? current?.baseUrl);
+      const currentProfile = resolvePlatformProfile(current?.profile);
+      const profile = normalizePlatformProfile(input, currentProfile);
+      const noun = profile.accountNoun.en;
+      const testAccountId = input.testAccountId === undefined
+        ? current?.testAcademyId ?? null
+        : input.testAccountId === null || input.testAccountId === ""
+          ? null
+          : (() => {
+              try {
+                return normalizeAccountId(input.testAccountId);
+              } catch (error) {
+                throw unprocessable(error instanceof CustomerDbQueryError ? `The test ${noun} id must be a positive number` : `The test ${noun} id is invalid`);
+              }
+            })();
+      const defaultCountryCode = input.defaultCountryCode === undefined
+        ? current?.defaultCountryCode ?? null
+        : input.defaultCountryCode === null || input.defaultCountryCode === ""
+          ? null
+          : normalizeCountryCode(input.defaultCountryCode) ?? (() => { throw unprocessable("The default country code must be 1 to 4 digits, for example 966"); })();
+      if (input.token !== undefined && input.removeToken) throw unprocessable("Give a new token or remove the saved one, not both");
+      if (input.signingSecret !== undefined && input.removeSigningSecret) throw unprocessable("Give a new signing secret or remove the saved one, not both");
+      const token = secretInput(input.token, "service token");
+      const signingSecret = secretInput(input.signingSecret, "signing secret");
+
+      // A new origin never inherits the old secrets: both must be given again, and the old ones are deleted.
+      const originChanged = Boolean(current) && originOf(current!.baseUrl) !== originOf(baseUrl);
+      if (originChanged && (!token || !signingSecret))
+        throw unprocessable("The base URL points to a new server: enter a new service token and signing secret with it");
+
+      let tokenSecretId = current?.tokenSecretId ?? null;
+      let signingSecretId = current?.signingSecretId ?? null;
+      const retired: Array<string | null> = [];
+      if (originChanged) {
+        retired.push(tokenSecretId, signingSecretId);
+        tokenSecretId = null;
+        signingSecretId = null;
+      }
+      if (token) tokenSecretId = await secrets.store(companyId, tokenSecretId, "platform_api_token", token, actorUserId);
+      if (signingSecret) signingSecretId = await secrets.store(companyId, signingSecretId, "platform_api_signing_secret", signingSecret, actorUserId);
+      if (input.removeToken && tokenSecretId) {
+        retired.push(tokenSecretId);
+        tokenSecretId = null;
+      }
+      if (input.removeSigningSecret && signingSecretId) {
+        retired.push(signingSecretId);
+        signingSecretId = null;
+      }
+      const values = {
+        baseUrl, tokenSecretId, signingSecretId, testAcademyId: testAccountId, defaultCountryCode,
+        profile: storedProfile(profile), updatedByUserId: actorUserId, updatedAt: now(),
+      };
+      const [saved] = await db
+        .insert(companyPlatformApiConnections)
+        .values({ companyId, ...values })
+        .onConflictDoUpdate({ target: companyPlatformApiConnections.companyId, set: values })
+        .returning();
+      for (const id of retired) await secrets.remove(id);
+      // Never a secret value, and never the saved SQL: only what changed.
+      await audit(companyId, "platform_api_connection.updated", actorUserId, {
+        baseUrlChanged: current?.baseUrl !== baseUrl,
+        originChanged,
+        tokenReplaced: Boolean(token),
+        tokenRemoved: Boolean(input.removeToken) || (originChanged && !token),
+        signingSecretReplaced: Boolean(signingSecret),
+        signingSecretRemoved: Boolean(input.removeSigningSecret),
+        testAccountId,
+        defaultCountryCode,
+        profileChanged: JSON.stringify(storedProfile(currentProfile)) !== JSON.stringify(storedProfile(profile)),
+        actionIds: profile.actions.map((action) => action.id),
+        infoTopicIds: profile.infoTopics.map((topic) => topic.id),
+        ownerLookupConfigured: Boolean(profile.ownerLookupSql),
+      });
+      return view(companyId, saved ?? null);
+    },
+
+    async remove(companyId: string, actorUserId: string | null): Promise<{ removed: boolean }> {
+      const current = await row(companyId);
+      if (!current) return { removed: false };
+      await db.delete(companyPlatformApiConnections).where(eq(companyPlatformApiConnections.companyId, companyId));
+      await secrets.remove(current.tokenSecretId);
+      await secrets.remove(current.signingSecretId);
+      await audit(companyId, "platform_api_connection.removed", actorUserId, {});
+      return { removed: true };
+    },
+
+    /** Read the test account's settings through the signed GET endpoint. */
+    async test(companyId: string, actorUserId: string | null): Promise<PlatformApiTestResult> {
+      const current = await row(companyId);
+      const profile = resolvePlatformProfile(current?.profile);
+      const noun = profile.accountNoun.en;
+      let result: PlatformApiTestResult;
+      if (!current) {
+        result = { ok: false, code: "not_configured", message: platformApiErrorMessage("not_configured", noun), settingsCount: null };
+      } else if (!current.testAcademyId) {
+        result = { ok: false, code: "test_account_missing", message: `Enter a test ${noun} id (one the platform knows) first.`, settingsCount: null };
+      } else {
+        try {
+          const connection = await resolve(companyId);
+          if (!connection) throw new PlatformApiError("not_configured", null, noun);
+          const answer = await platformApiClient(connection, { fetch: deps.fetch }).settings(current.testAcademyId);
+          const count = answer.total;
+          result = { ok: true, code: "ok", message: `Connected. Read ${count} setting${count === 1 ? "" : "s"} for ${noun} ${current.testAcademyId}.`, settingsCount: count };
+        } catch (error) {
+          const code = error instanceof PlatformApiError ? error.code : "failed";
+          result = { ok: false, code, message: platformApiErrorMessage(code, noun), settingsCount: null };
+        }
+      }
+      if (current) {
+        await db
+          .update(companyPlatformApiConnections)
+          .set({ lastTestAt: now(), lastTestStatus: result.ok ? "ok" : "error", lastTestMessage: result.message })
+          .where(eq(companyPlatformApiConnections.companyId, companyId));
+      }
+      await audit(companyId, "platform_api_connection.tested", actorUserId, { ok: result.ok, code: result.code });
+      return result;
+    },
+  };
+}
+
+export type PlatformApiConnectionService = ReturnType<typeof platformApiConnectionService>;

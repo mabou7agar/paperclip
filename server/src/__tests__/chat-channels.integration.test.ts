@@ -1,4 +1,4 @@
-import { databaseConnectionService } from "../services/osarh-db/connections.js";
+import { databaseConnectionService } from "../services/customer-platform/connections.js";
 import { conversationAgentId, endpointServingAgentIds } from "../services/chat-channels/customer-agent.js";
 import { guardSlackFixtureNetwork } from "./helpers/slack-cloud/transport.js";
 import { chatHistoryActionBlocks } from "./helpers/chat-history-proof.js";
@@ -1499,8 +1499,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     await expect(servers.update(fixture.companyId, inner.id, { viaServerId: inner.id }, "owner-user")).rejects.toMatchObject({ status: 422 });
 
     // Databases: two on the inner server, reached through the jump.
-    const osarh = await connections.create(fixture.companyId, { name: "OSARH", serverId: inner.id, host: "10.0.0.5", user: "readonly", password, staffAgentIds: [fixture.assignedAgentId] }, "owner-user");
-    const reporting = await connections.create(fixture.companyId, { name: "Reporting", serverId: inner.id, host: "10.0.0.6", user: "readonly", password }, "owner-user");
+    const osarh = await connections.create(fixture.companyId, { name: "OSARH", serverId: inner.id, host: "10.0.0.5", user: "readonly", centralDatabase: "platform", password, staffAgentIds: [fixture.assignedAgentId] }, "owner-user");
+    const reporting = await connections.create(fixture.companyId, { name: "Reporting", serverId: inner.id, host: "10.0.0.6", user: "readonly", centralDatabase: "reporting", password }, "owner-user");
     for (const value of [jump, inner, osarh, reporting, await connections.list(fixture.companyId), await servers.list(fixture.companyId)]) {
       expect(JSON.stringify(value)).not.toContain(password);
       expect(JSON.stringify(value)).not.toContain("PRIVATE KEY");

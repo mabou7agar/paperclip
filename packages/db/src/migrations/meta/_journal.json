@@ -3270,6 +3270,13 @@
       "when": 1795692726144,
       "tag": "0468_osarh_api_signing_secret",
       "breakpoints": true
+    },
+    {
+      "idx": 469,
+      "version": "7",
+      "when": 1795779126144,
+      "tag": "0469_generic_customer_platform",
+      "breakpoints": true
     }
   ]
 }

@@ -6,9 +6,19 @@ import { logActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { whatsAppCustomerRateLimit } from "../chat-channels/whatsapp/customers.js";
-import { describeClient } from "../chat-channels/client-groups/core.js";
 import type { SupportToolContext } from "./support-tools.js";
 import { chatCustomerRequestOriginId } from "../chat-channels/session-memory.js";
+
+/** What the company calls an account, for the team's task text; generic default "account". */
+export interface AccountNoun {
+  en: string;
+}
+
+const DEFAULT_NOUN: AccountNoun = { en: "account" };
+
+function capitalized(text: string): string {
+  return text ? `${text.charAt(0).toUpperCase()}${text.slice(1)}` : text;
+}
 
 export const CUSTOMER_REQUEST_ACTION = "customer_request.filed";
 
@@ -44,9 +54,10 @@ export function parseCustomerRequest(input: unknown): CustomerRequestInput {
   return { kind, title, details };
 }
 
-export function customerRequestTitle(input: Pick<CustomerRequestInput, "kind" | "title">, academyName: string | null): string {
+/** "[<account name>] Issue: <title>"; without a linked account, no prefix. */
+export function customerRequestTitle(input: Pick<CustomerRequestInput, "kind" | "title">, accountName: string | null): string {
   const label = input.kind === "issue" ? "Issue" : "Feature request";
-  return `${academyName ? `[${academyName}] ` : ""}${label}: ${input.title}`.slice(0, 200);
+  return `${accountName ? `[${accountName}] ` : ""}${label}: ${input.title}`.slice(0, 200);
 }
 
 /** The task description: who asked, from where, and what the team should do next. The customer's own text goes in a quarantined comment. */
@@ -54,13 +65,15 @@ export function customerRequestDescription(input: {
   kind: CustomerRequestInput["kind"];
   context: SupportToolContext;
   sender: Record<string, string>;
+  noun?: AccountNoun;
 }): string {
   const { context, sender } = input;
+  const noun = (input.noun ?? DEFAULT_NOUN).en;
   const lines = [
     input.kind === "issue" ? "A customer reported a problem." : "A customer asked for a feature.",
     "",
-    context.clientGroup ? `Client academy: ${context.clientGroup.academyName}` : "Client academy: not linked to this conversation",
-    ...(context.clientGroup ? [`Academy id: ${context.clientGroup.academyId}`] : []),
+    context.clientGroup ? `Client ${noun}: ${context.clientGroup.academyName}` : `Client ${noun}: not linked to this conversation`,
+    ...(context.clientGroup ? [`${capitalized(noun)} id: ${context.clientGroup.academyId}`] : []),
     `Conversation: ${context.conversation?.label ?? "unknown"}${context.conversation ? ` (${context.conversation.provider})` : ""}`,
     `From task: ${context.issue.identifier ?? context.issue.id}`,
     `Sender: ${sender.Name ?? "unknown"}`,
@@ -76,8 +89,8 @@ export function customerRequestDescription(input: {
   return lines.join("\n");
 }
 
-function customerQuote(input: CustomerRequestInput, context: SupportToolContext): string {
-  const where = context.clientGroup ? ` for ${describeClient(context.clientGroup)}` : "";
+function customerQuote(input: CustomerRequestInput, context: SupportToolContext, noun: string): string {
+  const where = context.clientGroup ? ` for ${context.clientGroup.academyName} (${noun} id ${context.clientGroup.academyId})` : "";
   return [
     `Customer ${input.kind === "issue" ? "problem report" : "feature request"}${where}, as written:`,
     "",
@@ -111,8 +124,9 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
      * normal agent). The task wakes its assignee the way any new assigned
      * task does; nothing else is started.
      */
-    async file(context: SupportToolContext, rawInput: unknown, sender: Record<string, string>): Promise<{ reference: string; issueId: string; replayed: boolean }> {
+    async file(context: SupportToolContext, rawInput: unknown, sender: Record<string, string>, accountNoun: AccountNoun = DEFAULT_NOUN): Promise<{ reference: string; issueId: string; replayed: boolean }> {
       const input = parseCustomerRequest(rawInput);
+      const noun = accountNoun.en;
       if (!context.conversation) throw new CustomerRequestError("no_conversation", "This run is not answering a customer conversation.");
       const setup = context.conversation.endpointSetup ?? {};
       const assigneeAgentId = typeof setup.customerRequestAssigneeAgentId === "string" ? setup.customerRequestAssigneeAgentId : context.conversation.endpointAssignedAgentId;
@@ -127,7 +141,7 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
       let replayed = false;
       const issue = await issues.create(context.companyId, {
         title: customerRequestTitle(input, context.clientGroup?.academyName ?? null),
-        description: customerRequestDescription({ kind: input.kind, context, sender }),
+        description: customerRequestDescription({ kind: input.kind, context, sender, noun: accountNoun }),
         status: input.kind === "feature" ? "backlog" : "todo",
         priority: "medium",
         assigneeAgentId,
@@ -142,7 +156,7 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
         ...(projectId ? { projectId } : {}),
       });
       if (!replayed) {
-        await issues.addComment(issue.id, customerQuote(input, context), {}, {
+        await issues.addComment(issue.id, customerQuote(input, context, noun), {}, {
           authorType: "system",
           metadata: {
             version: 1,
@@ -152,8 +166,8 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
               rows: [
                 { type: "key_value", label: "Kind", value: input.kind === "issue" ? "Problem report" : "Feature request" },
                 ...(context.clientGroup ? [
-                  { type: "key_value", label: "Client academy", value: context.clientGroup.academyName },
-                  { type: "key_value", label: "Academy id", value: context.clientGroup.academyId },
+                  { type: "key_value", label: `Client ${noun}`, value: context.clientGroup.academyName },
+                  { type: "key_value", label: `${capitalized(noun)} id`, value: context.clientGroup.academyId },
                 ] : []),
                 { type: "key_value", label: "Authority", value: "Customer (restricted)" },
               ],
@@ -174,7 +188,7 @@ export function customerRequestService(db: Db, deps: { heartbeat?: IssueAssignme
           entityId: issue.id,
           details: {
             kind: input.kind,
-            academyId: context.clientGroup?.academyId ?? null,
+            accountId: context.clientGroup?.academyId ?? null,
             conversationId: context.conversation.id,
             sourceIssueId: context.issue.id,
           },

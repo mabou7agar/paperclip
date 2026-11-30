@@ -4,25 +4,29 @@ import { activityLog, chatPublications, type Db } from "@paperclipai/db";
 import { logActivity } from "../activity-log.js";
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { projectSafeChatPublication } from "../chat-publication-projection.js";
-import { normalizeAcademyId, OsarhQueryError, type OsarhQueryService } from "./queries.js";
+import { normalizeAccountId, CustomerDbQueryError, type CustomerDbQueryService } from "./queries.js";
 import type { DatabaseConnectionService } from "./connections.js";
 import type { SupportToolContext } from "./support-tools.js";
 import {
-  OSARH_API_ACTOR_SOURCE,
-  OsarhApiError,
-  SELF_SERVICE_SETTING_LABELS,
-  isSelfServiceSettingId,
-  type OsarhApiConnectionService,
+  ACTION_ID,
+  PlatformApiError,
+  actionById,
+  type LocalizedText,
+  type PlatformAction,
+  type PlatformApiConnectionService,
+  type PlatformProfile,
   type SelfServiceChange,
-  type SelfServiceSettingId,
-} from "./osarh-api.js";
-import { singleSender, verifyAcademyOwner, wakeSenders, type OwnerRefusalReason, type WakeSender } from "./owner-verification.js";
+} from "./platform-api.js";
+import { singleSender, verifyAccountOwner, wakeSenders, type OwnerRefusalReason, type WakeSender } from "./owner-verification.js";
 
 /**
- * The customer academy_action tool: list, request, confirm.
+ * The customer account_action tool (also accepted under its old name): list,
+ * request, confirm. Which settings may change, their labels and warnings, how
+ * the owner is looked up and what an account is called all come from the
+ * company's platform profile.
  *
- * - list: the academy's current self-service settings (anyone in the client group).
- * - request: the sender of the wake message must be the academy's verified
+ * - list: the account's current values of the allowed settings (anyone in the client group).
+ * - request: the sender of the wake message must be the account's verified
  *   owner. Paperclip itself posts the fixed confirmation question to the chat
  *   (the normal outbound publication path; the model never supplies or alters
  *   the wording) and records a pending action bound to the conversation, the
@@ -32,41 +36,41 @@ import { singleSender, verifyAcademyOwner, wakeSenders, type OwnerRefusalReason,
  * - confirm: the run must be woken only by messages from the same owner, sent
  *   after the posted question, and the last one's whole text must be a plain
  *   yes (yes, ok, نعم, تمام, ...). "no"/"لا" cancels; anything else changes
- *   nothing. The owner is checked again, then OSARH applies the change with
+ *   nothing. The owner is checked again, then the platform applies the change with
  *   requestId = confirmationId, so a repeated confirm returns the first result.
  *
  * Every request, confirm, cancel and refusal is in the activity log, without
- * phone numbers. The academy always comes from the conversation's client group.
+ * phone numbers. The account always comes from the conversation's client group.
  */
 
-export const ACADEMY_ACTION_REQUESTED = "academy_action.requested";
-export const ACADEMY_ACTION_CONFIRMED = "academy_action.confirmed";
-export const ACADEMY_ACTION_CANCELLED = "academy_action.cancelled";
-export const ACADEMY_ACTION_REFUSED = "academy_action.refused";
-export const ACADEMY_ACTION_FAILED = "academy_action.failed";
-export const ACADEMY_ACTION_ENTITY = "academy_action";
+export const ACCOUNT_ACTION_REQUESTED = "account_action.requested";
+export const ACCOUNT_ACTION_CONFIRMED = "account_action.confirmed";
+export const ACCOUNT_ACTION_CANCELLED = "account_action.cancelled";
+export const ACCOUNT_ACTION_REFUSED = "account_action.refused";
+export const ACCOUNT_ACTION_FAILED = "account_action.failed";
+export const ACCOUNT_ACTION_ENTITY = "account_action";
 export const CONFIRMATION_TTL_MS = 10 * 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const INPUT_KEYS = new Set(["action", "setting", "value", "confirmationId"]);
 
-export class AcademyActionError extends Error {
+export class AccountActionError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
-    this.name = "AcademyActionError";
+    this.name = "AccountActionError";
   }
 }
 
 export type PromptLanguage = "en" | "ar";
 
-export interface PendingAcademyAction {
+export interface PendingAccountAction {
   confirmationId: string;
-  academyId: string;
+  accountId: string;
   conversationId: string;
   senderPrincipalId: string;
   requestCommentId: string;
   requestedAt: string;
   expiresAt: string;
-  setting: SelfServiceSettingId;
+  setting: string;
   value: boolean;
   managerId: number;
   /** The question Paperclip posted to the chat, and when. */
@@ -75,7 +79,7 @@ export interface PendingAcademyAction {
   language: PromptLanguage;
 }
 
-export interface ConfirmedAcademyAction {
+export interface ConfirmedAccountAction {
   confirmationId: string;
   conversationId: string;
   senderPrincipalId: string;
@@ -83,19 +87,19 @@ export interface ConfirmedAcademyAction {
 }
 
 /** Where pending, cancelled and confirmed actions live; the default is the activity log. */
-export interface AcademyActionStore {
-  savePending(context: SupportToolContext, pending: PendingAcademyAction): Promise<void>;
-  findPending(companyId: string, confirmationId: string): Promise<PendingAcademyAction | null>;
+export interface AccountActionStore {
+  savePending(context: SupportToolContext, pending: PendingAccountAction): Promise<void>;
+  findPending(companyId: string, confirmationId: string): Promise<PendingAccountAction | null>;
   /** The most recent request of the conversation (cancelled or not). */
-  latestPending(companyId: string, conversationId: string): Promise<PendingAcademyAction | null>;
+  latestPending(companyId: string, conversationId: string): Promise<PendingAccountAction | null>;
   saveCancelled(context: SupportToolContext, confirmationId: string, details: { reason: string; conversationId: string }): Promise<void>;
   isCancelled(companyId: string, confirmationId: string): Promise<boolean>;
-  saveConfirmed(context: SupportToolContext, confirmed: ConfirmedAcademyAction & { managerId: number; academyId: string }): Promise<void>;
-  findConfirmed(companyId: string, confirmationId: string): Promise<ConfirmedAcademyAction | null>;
+  saveConfirmed(context: SupportToolContext, confirmed: ConfirmedAccountAction & { managerId: number; accountId: string }): Promise<void>;
+  findConfirmed(companyId: string, confirmationId: string): Promise<ConfirmedAccountAction | null>;
   audit(context: SupportToolContext, action: string, entityId: string, details: Record<string, unknown>): Promise<void>;
 }
 
-export function activityLogAcademyActionStore(db: Db): AcademyActionStore {
+export function activityLogAccountActionStore(db: Db): AccountActionStore {
   async function audit(context: SupportToolContext, action: string, entityId: string, details: Record<string, unknown>) {
     await logActivity(db, {
       companyId: context.companyId,
@@ -105,7 +109,7 @@ export function activityLogAcademyActionStore(db: Db): AcademyActionStore {
       runId: context.runId,
       issueId: context.issue.id,
       action,
-      entityType: ACADEMY_ACTION_ENTITY,
+      entityType: ACCOUNT_ACTION_ENTITY,
       entityId,
       details,
     });
@@ -116,7 +120,7 @@ export function activityLogAcademyActionStore(db: Db): AcademyActionStore {
       .from(activityLog)
       .where(and(
         eq(activityLog.companyId, companyId),
-        eq(activityLog.entityType, ACADEMY_ACTION_ENTITY),
+        eq(activityLog.entityType, ACCOUNT_ACTION_ENTITY),
         eq(activityLog.entityId, confirmationId),
         eq(activityLog.action, action),
       ))
@@ -127,10 +131,10 @@ export function activityLogAcademyActionStore(db: Db): AcademyActionStore {
   return {
     audit,
     async savePending(context, pending) {
-      await audit(context, ACADEMY_ACTION_REQUESTED, pending.confirmationId, { ...pending });
+      await audit(context, ACCOUNT_ACTION_REQUESTED, pending.confirmationId, { ...pending });
     },
     async findPending(companyId, confirmationId) {
-      return parsePending(await latest(companyId, confirmationId, ACADEMY_ACTION_REQUESTED));
+      return parsePending(await latest(companyId, confirmationId, ACCOUNT_ACTION_REQUESTED));
     },
     async latestPending(companyId, conversationId) {
       const [row] = await db
@@ -138,8 +142,8 @@ export function activityLogAcademyActionStore(db: Db): AcademyActionStore {
         .from(activityLog)
         .where(and(
           eq(activityLog.companyId, companyId),
-          eq(activityLog.entityType, ACADEMY_ACTION_ENTITY),
-          eq(activityLog.action, ACADEMY_ACTION_REQUESTED),
+          eq(activityLog.entityType, ACCOUNT_ACTION_ENTITY),
+          eq(activityLog.action, ACCOUNT_ACTION_REQUESTED),
           sql`${activityLog.details} ->> 'conversationId' = ${conversationId}`,
         ))
         .orderBy(desc(activityLog.createdAt))
@@ -147,43 +151,52 @@ export function activityLogAcademyActionStore(db: Db): AcademyActionStore {
       return parsePending((row?.details as Record<string, unknown> | null) ?? null);
     },
     async saveCancelled(context, confirmationId, details) {
-      await audit(context, ACADEMY_ACTION_CANCELLED, confirmationId, { ...details });
+      await audit(context, ACCOUNT_ACTION_CANCELLED, confirmationId, { ...details });
     },
     async isCancelled(companyId, confirmationId) {
-      return (await latest(companyId, confirmationId, ACADEMY_ACTION_CANCELLED)) !== null;
+      return (await latest(companyId, confirmationId, ACCOUNT_ACTION_CANCELLED)) !== null;
     },
     async saveConfirmed(context, confirmed) {
-      await audit(context, ACADEMY_ACTION_CONFIRMED, confirmed.confirmationId, { ...confirmed });
+      await audit(context, ACCOUNT_ACTION_CONFIRMED, confirmed.confirmationId, { ...confirmed });
     },
     async findConfirmed(companyId, confirmationId) {
-      const details = await latest(companyId, confirmationId, ACADEMY_ACTION_CONFIRMED);
+      const details = await latest(companyId, confirmationId, ACCOUNT_ACTION_CONFIRMED);
       if (!details || typeof details.conversationId !== "string" || typeof details.senderPrincipalId !== "string" || !details.result) return null;
       return { confirmationId, conversationId: details.conversationId, senderPrincipalId: details.senderPrincipalId, result: details.result as SelfServiceChange };
     },
   };
 }
 
-function parsePending(details: Record<string, unknown> | null): PendingAcademyAction | null {
+function parsePending(details: Record<string, unknown> | null): PendingAccountAction | null {
   if (!details) return null;
-  const { confirmationId, academyId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, promptPublicationId, promptedAt, language } = details;
-  if (typeof confirmationId !== "string" || typeof academyId !== "string" || typeof conversationId !== "string" || typeof senderPrincipalId !== "string"
-    || typeof requestCommentId !== "string" || typeof requestedAt !== "string" || typeof expiresAt !== "string" || !isSelfServiceSettingId(setting)
+  const { confirmationId, accountId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, promptPublicationId, promptedAt, language } = details;
+  if (typeof confirmationId !== "string" || typeof accountId !== "string" || typeof conversationId !== "string" || typeof senderPrincipalId !== "string"
+    || typeof requestCommentId !== "string" || typeof requestedAt !== "string" || typeof expiresAt !== "string" || typeof setting !== "string" || !ACTION_ID.test(setting)
     || typeof value !== "boolean" || typeof managerId !== "number" || typeof promptPublicationId !== "string" || typeof promptedAt !== "string"
     || (language !== "en" && language !== "ar")) return null;
-  return { confirmationId, academyId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, promptPublicationId, promptedAt, language };
+  return { confirmationId, accountId, conversationId, senderPrincipalId, requestCommentId, requestedAt, expiresAt, setting, value, managerId, promptPublicationId, promptedAt, language };
 }
 
-/** The fixed question Paperclip posts, in English and Arabic. The model never supplies or edits it. */
-export function confirmationSentence(setting: SelfServiceSettingId, value: boolean, academyName: string | null): { en: string; ar: string; warning: { en: string; ar: string } | null } {
-  const label = SELF_SERVICE_SETTING_LABELS[setting];
-  const where = academyName ? ` for ${academyName}` : "";
-  const whereAr = academyName ? ` لأكاديمية ${academyName}` : "";
-  const warning = setting === "sms" && value === false
-    ? {
-        en: "Note: turning SMS off also turns off login by mobile number, and turning SMS back on later does not turn mobile login back on.",
-        ar: "تنبيه: إيقاف الرسائل النصية يوقف أيضًا تسجيل الدخول برقم الجوال، وإعادة تشغيل الرسائل لاحقًا لا تعيد تفعيل الدخول بالجوال.",
-      }
-    : null;
+/** "ل" + the noun without its article: الأكاديمية -> لأكاديمية, الحساب -> لحساب. */
+export function arabicForNoun(noun: string): string {
+  const bare = noun.trim().replace(/^ال/u, "");
+  return `ل${bare}`;
+}
+
+/**
+ * The fixed question Paperclip posts, in English and Arabic, from the
+ * company's action label and warning. The model never supplies or edits it.
+ */
+export function confirmationSentence(
+  action: PlatformAction,
+  value: boolean,
+  accountName: string | null,
+  noun: LocalizedText,
+): { en: string; ar: string; warning: LocalizedText | null } {
+  const label = action.label;
+  const where = accountName ? ` for ${accountName}` : "";
+  const whereAr = accountName ? ` ${arabicForNoun(noun.ar)} ${accountName}` : "";
+  const warning = (value ? action.warnings?.on : action.warnings?.off) ?? null;
   const en = `Do you confirm you want to turn ${value ? "ON" : "OFF"} ${label.en}${where}? ${warning ? `${warning.en} ` : ""}Reply "yes" to confirm or "no" to cancel.`;
   const ar = `هل تؤكد ${value ? "تشغيل" : "إيقاف"} ${label.ar}${whereAr}؟ ${warning ? `${warning.ar} ` : ""}اكتب "نعم" للتأكيد أو "لا" للإلغاء.`;
   return { en, ar, warning };
@@ -216,33 +229,48 @@ export function replyIntent(text: string | null | undefined): "yes" | "no" | "ot
   return "other";
 }
 
-const REFUSAL_MESSAGE =
-  "Only the academy's verified owner can change settings from here, from the WhatsApp number saved on the owner's account. " +
-  "Offer to file a request for the team instead (file_customer_request).";
+/** Customer-safe refusal and set-up wording; {noun} is the company's account noun. */
+export const ACCOUNT_ACTION_MESSAGES = {
+  notOwner: "Only the {noun}'s verified owner can change settings from here, from the WhatsApp number saved on the owner's account. Offer to file a request for the team instead (file_customer_request).",
+  noActions: "No settings are set up to be changed from here for this {noun}. Offer to file a request for the team instead (file_customer_request).",
+  ownerLookupMissing: "Changes are not set up yet: owner verification for this {noun} is not configured, so settings cannot be changed from here. Offer to file a request for the team.",
+  noDataSource: "Owner verification is not set up yet, so settings cannot be changed from here. Offer to file a request for the team.",
+  notLinked: "No {noun} is linked to this conversation yet; the team will need to answer.",
+  notAvailable: "That setting is not available for this {noun}",
+  unknownSetting: "That setting cannot be changed from here.",
+  senderHasNoNumber: "WhatsApp did not share this sender's number, so the owner cannot be verified.",
+  managerNotVerified: "The owner account's mobile number is not verified, or the account is inactive.",
+  ambiguousMatch: "More than one owner account matches this number; the team must check it.",
+  noMatch: "This number is not the {noun} owner's verified number.",
+} as const;
+
+function message(key: keyof typeof ACCOUNT_ACTION_MESSAGES, noun: string): string {
+  return ACCOUNT_ACTION_MESSAGES[key].replaceAll("{noun}", noun);
+}
 
 function refusal(code: string, message: string, extra: Record<string, unknown> = {}) {
   return { status: "refused", code, message, ...extra };
 }
 
-export interface AcademyActionInput {
+export interface AccountActionInput {
   action: "list" | "request" | "confirm";
-  setting?: SelfServiceSettingId;
+  setting?: string;
   value?: boolean;
   confirmationId?: string;
 }
 
-export function parseAcademyActionInput(raw: Record<string, unknown>): AcademyActionInput {
+export function parseAccountActionInput(raw: Record<string, unknown>, profile: Pick<PlatformProfile, "actions">): AccountActionInput {
   // Nothing else is accepted: in particular no wording for the question.
-  if (Object.keys(raw).some((key) => !INPUT_KEYS.has(key))) throw new AcademyActionError("invalid_input", "Only action, setting, value and confirmationId are accepted.");
+  if (Object.keys(raw).some((key) => !INPUT_KEYS.has(key))) throw new AccountActionError("invalid_input", "Only action, setting, value and confirmationId are accepted.");
   const action = raw.action;
-  if (action !== "list" && action !== "request" && action !== "confirm") throw new AcademyActionError("invalid_action", "action must be 'list', 'request' or 'confirm'.");
-  if (raw.setting !== undefined && !isSelfServiceSettingId(raw.setting)) throw new AcademyActionError("unknown_setting", "That setting cannot be changed from here.");
-  if (raw.value !== undefined && typeof raw.value !== "boolean") throw new AcademyActionError("invalid_value", "value must be true or false.");
+  if (action !== "list" && action !== "request" && action !== "confirm") throw new AccountActionError("invalid_action", "action must be 'list', 'request' or 'confirm'.");
+  if (raw.setting !== undefined && !actionById(profile, raw.setting)) throw new AccountActionError("unknown_setting", ACCOUNT_ACTION_MESSAGES.unknownSetting);
+  if (raw.value !== undefined && typeof raw.value !== "boolean") throw new AccountActionError("invalid_value", "value must be true or false.");
   if (raw.confirmationId !== undefined && (typeof raw.confirmationId !== "string" || !UUID.test(raw.confirmationId)))
-    throw new AcademyActionError("invalid_confirmation", "confirmationId is not one this tool issued.");
+    throw new AccountActionError("invalid_confirmation", "confirmationId is not one this tool issued.");
   return {
     action,
-    ...(raw.setting !== undefined ? { setting: raw.setting as SelfServiceSettingId } : {}),
+    ...(raw.setting !== undefined ? { setting: raw.setting as string } : {}),
     ...(raw.value !== undefined ? { value: raw.value as boolean } : {}),
     ...(raw.confirmationId !== undefined ? { confirmationId: raw.confirmationId as string } : {}),
   };
@@ -254,7 +282,7 @@ export type PromptPublisher = (context: SupportToolContext, input: { confirmatio
 /** The normal outbound path: a pending chat publication the publication worker delivers. */
 export function chatPromptPublisher(db: Db): PromptPublisher {
   return async (context, input) => {
-    if (!context.conversation) throw new AcademyActionError("no_conversation", "This run is not answering a customer conversation.");
+    if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversation = context.conversation;
     const rows = await db.transaction(async (tx) => {
       await notifyChatPublicationWork(tx);
@@ -265,7 +293,7 @@ export function chatPromptPublisher(db: Db): PromptPublisher {
           endpointId: conversation.endpointId,
           conversationId: conversation.id,
           issueId: context.issue.id,
-          idempotencyKey: `academy-action:${input.confirmationId}`,
+          idempotencyKey: `account-action:${input.confirmationId}`,
           payload: projectSafeChatPublication({ classification: "external", source: "safe_milestone", text: input.text }),
           state: "pending",
         })
@@ -273,89 +301,93 @@ export function chatPromptPublisher(db: Db): PromptPublisher {
         .returning({ id: chatPublications.id, createdAt: chatPublications.createdAt });
     });
     const row = rows[0];
-    if (!row) throw new AcademyActionError("prompt_failed", "The confirmation question could not be sent; try again.");
+    if (!row) throw new AccountActionError("prompt_failed", "The confirmation question could not be sent; try again.");
     return { publicationId: row.id, createdAt: row.createdAt };
   };
 }
 
-export interface AcademyActionDeps {
+export interface AccountActionDeps {
   connections: Pick<DatabaseConnectionService, "academyDataSourceId">;
-  queries: Pick<OsarhQueryService, "run">;
-  osarhApi: Pick<OsarhApiConnectionService, "client" | "academyCountryCode">;
-  store?: AcademyActionStore;
+  queries: Pick<CustomerDbQueryService, "run">;
+  platformApi: Pick<PlatformApiConnectionService, "client" | "accountCountryCode" | "profile">;
+  store?: AccountActionStore;
   publishPrompt?: PromptPublisher;
   senders?: (context: SupportToolContext) => Promise<WakeSender[]>;
   now?: () => Date;
   newId?: () => string;
 }
 
-export function academyActionService(db: Db, deps: AcademyActionDeps) {
-  const store = deps.store ?? activityLogAcademyActionStore(db);
+export function accountActionService(db: Db, deps: AccountActionDeps) {
+  const store = deps.store ?? activityLogAccountActionStore(db);
   const publishPrompt = deps.publishPrompt ?? chatPromptPublisher(db);
   const senders = deps.senders ?? ((context: SupportToolContext) => wakeSenders(db, context));
   const now = deps.now ?? (() => new Date());
   const newId = deps.newId ?? randomUUID;
 
-  function academyOf(context: SupportToolContext): string {
-    if (!context.clientGroup) throw new OsarhQueryError("academy_not_linked", "No academy is linked to this conversation yet; the team will need to answer.");
-    return normalizeAcademyId(context.clientGroup.academyId);
+  function accountOf(context: SupportToolContext, profile: PlatformProfile): string {
+    if (!context.clientGroup) throw new CustomerDbQueryError("account_not_linked", message("notLinked", profile.accountNoun.en));
+    return normalizeAccountId(context.clientGroup.academyId);
   }
 
-  async function ownerOf(context: SupportToolContext, academyId: string, sender: WakeSender | null) {
-    const [databaseId, academyCountryCode] = await Promise.all([
+  async function ownerOf(context: SupportToolContext, profile: PlatformProfile, accountId: string, sender: WakeSender | null) {
+    const [databaseId, accountCountryCode] = await Promise.all([
       deps.connections.academyDataSourceId(context.companyId),
-      deps.osarhApi.academyCountryCode(context.companyId),
+      deps.platformApi.accountCountryCode(context.companyId),
     ]);
-    return verifyAcademyOwner(deps.queries, {
+    return verifyAccountOwner(deps.queries, {
       companyId: context.companyId,
       databaseId,
       actor: { agentId: context.agentId, runId: context.runId, issueId: context.issue.id },
-      academyId,
+      accountId,
       sender,
-      academyCountryCode,
+      ownerLookupSql: profile.ownerLookupSql,
+      accountCountryCode,
     });
   }
 
   async function refuse(context: SupportToolContext, entityId: string, code: string, details: Record<string, unknown>) {
-    await store.audit(context, ACADEMY_ACTION_REFUSED, entityId, { code, conversationId: context.conversation?.id ?? null, academyId: context.clientGroup?.academyId ?? null, ...details });
+    await store.audit(context, ACCOUNT_ACTION_REFUSED, entityId, { code, conversationId: context.conversation?.id ?? null, accountId: context.clientGroup?.academyId ?? null, ...details });
   }
 
-  async function list(context: SupportToolContext) {
-    const academyId = academyOf(context);
-    const client = await deps.osarhApi.client(context.companyId);
-    const answer = await client.settings(academyId);
+  async function list(context: SupportToolContext, profile: PlatformProfile) {
+    const accountId = accountOf(context, profile);
+    const client = await deps.platformApi.client(context.companyId);
+    const answer = await client.settings(accountId);
     return {
       status: "ok",
-      academyId,
+      accountId,
       settings: Object.fromEntries(Object.entries(answer.settings).map(([id, state]) => [id, {
         ...state,
-        label: SELF_SERVICE_SETTING_LABELS[id as SelfServiceSettingId].en,
+        label: actionById(profile, id)?.label.en ?? id,
       }])),
     };
   }
 
-  async function request(context: SupportToolContext, input: AcademyActionInput) {
-    const academyId = academyOf(context);
-    if (!context.conversation) throw new AcademyActionError("no_conversation", "This run is not answering a customer conversation.");
+  async function request(context: SupportToolContext, profile: PlatformProfile, input: AccountActionInput) {
+    const accountId = accountOf(context, profile);
+    const noun = profile.accountNoun.en;
+    if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversationId = context.conversation.id;
-    if (!input.setting || input.value === undefined) throw new AcademyActionError("invalid_request", "A request needs setting and value.");
+    if (!input.setting || input.value === undefined) throw new AccountActionError("invalid_request", "A request needs setting and value.");
     const sender = singleSender(await senders(context), context);
     if (!sender) {
       await refuse(context, conversationId, "no_single_sender", { setting: input.setting, value: input.value });
-      return refusal("not_owner", REFUSAL_MESSAGE, { offerFileRequest: true });
+      return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
     }
-    const owner = await ownerOf(context, academyId, sender);
+    const owner = await ownerOf(context, profile, accountId, sender);
     if (!owner.owner) {
       await refuse(context, conversationId, owner.reason, { setting: input.setting, value: input.value, senderPrincipalId: sender.principalId });
+      if (owner.reason === "owner_lookup_not_configured")
+        return refusal("not_set_up", message("ownerLookupMissing", noun), { offerFileRequest: true });
       if (owner.reason === "no_data_source")
-        return refusal("unavailable", "Owner verification is not set up yet, so settings cannot be changed from here. Offer to file a request for the team.", { offerFileRequest: true });
-      return refusal("not_owner", REFUSAL_MESSAGE, { offerFileRequest: true, reason: publicReason(owner.reason) });
+        return refusal("unavailable", message("noDataSource", noun), { offerFileRequest: true });
+      return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true, reason: publicReason(owner.reason, noun) });
     }
     // Read the current value first: no question for a no-op or an unavailable setting.
-    const client = await deps.osarhApi.client(context.companyId);
-    const current = (await client.settings(academyId)).settings[input.setting];
+    const client = await deps.platformApi.client(context.companyId);
+    const current = (await client.settings(accountId)).settings[input.setting];
     if (current && current.available === false)
-      return refusal("not_available", `That setting is not available for this academy${current.note ? `: ${current.note}` : "."}`);
+      return refusal("not_available", `${message("notAvailable", noun)}${current.note ? `: ${current.note}` : "."}`);
     if (current && current.value === input.value)
       return { status: "unchanged", setting: input.setting, value: input.value, message: "The setting already has that value; nothing to change." };
 
@@ -367,12 +399,12 @@ export function academyActionService(db: Db, deps: AcademyActionDeps) {
     const requestedAt = now();
     const confirmationId = newId();
     const language = promptLanguage(sender.text);
-    const sentence = confirmationSentence(input.setting, input.value, context.clientGroup?.academyName ?? null);
+    const sentence = confirmationSentence(actionById(profile, input.setting)!, input.value, context.clientGroup?.academyName ?? null, profile.accountNoun);
     // Paperclip posts the question itself; the model never supplies or edits it.
     const prompt = await publishPrompt(context, { confirmationId, text: sentence[language] });
-    const pending: PendingAcademyAction = {
+    const pending: PendingAccountAction = {
       confirmationId,
-      academyId,
+      accountId,
       conversationId,
       senderPrincipalId: sender.principalId,
       requestCommentId: sender.commentId,
@@ -400,11 +432,12 @@ export function academyActionService(db: Db, deps: AcademyActionDeps) {
     };
   }
 
-  async function confirm(context: SupportToolContext, input: AcademyActionInput) {
-    const academyId = academyOf(context);
-    if (!context.conversation) throw new AcademyActionError("no_conversation", "This run is not answering a customer conversation.");
+  async function confirm(context: SupportToolContext, profile: PlatformProfile, input: AccountActionInput) {
+    const accountId = accountOf(context, profile);
+    const noun = profile.accountNoun.en;
+    if (!context.conversation) throw new AccountActionError("no_conversation", "This run is not answering a customer conversation.");
     const conversationId = context.conversation.id;
-    if (!input.confirmationId) throw new AcademyActionError("invalid_confirmation", "confirm needs the confirmationId from the request.");
+    if (!input.confirmationId) throw new AccountActionError("invalid_confirmation", "confirm needs the confirmationId from the request.");
     const confirmationId = input.confirmationId;
     const sender = singleSender(await senders(context), context);
 
@@ -413,11 +446,11 @@ export function academyActionService(db: Db, deps: AcademyActionDeps) {
     if (done) {
       if (done.conversationId !== conversationId || !sender || done.senderPrincipalId !== sender.principalId)
         return refusal("confirmation_mismatch", "That confirmation belongs to someone else or another conversation.");
-      return { status: "done", replayed: true, ...done.result, message: changeMessage(done.result) };
+      return { status: "done", replayed: true, ...done.result, message: changeMessage(done.result, profile) };
     }
 
     const pending = await store.findPending(context.companyId, confirmationId);
-    if (!pending || pending.conversationId !== conversationId || pending.academyId !== academyId) {
+    if (!pending || pending.conversationId !== conversationId || pending.accountId !== accountId) {
       await refuse(context, confirmationId, "unknown_confirmation", {});
       return refusal("unknown_confirmation", "That confirmation is not one this conversation issued. Ask the owner again with a new request.");
     }
@@ -457,68 +490,77 @@ export function academyActionService(db: Db, deps: AcademyActionDeps) {
       await refuse(context, confirmationId, "not_confirmed", {});
       return refusal("not_confirmed", "The owner's reply was not a plain yes or no, so nothing was changed. The question stays open until it expires; the owner can reply yes or no.");
     }
-    const owner = await ownerOf(context, academyId, sender);
+    // An admin may have removed the setting from the allow-list since the question was posted.
+    if (!actionById(profile, pending.setting)) {
+      await refuse(context, confirmationId, "unknown_setting", { setting: pending.setting });
+      return refusal("unknown_setting", ACCOUNT_ACTION_MESSAGES.unknownSetting);
+    }
+    const owner = await ownerOf(context, profile, accountId, sender);
     if (!owner.owner || owner.managerId !== pending.managerId) {
       await refuse(context, confirmationId, owner.owner ? "owner_changed" : owner.reason, {});
-      return refusal("not_owner", REFUSAL_MESSAGE, { offerFileRequest: true });
+      return refusal("not_owner", message("notOwner", noun), { offerFileRequest: true });
     }
-    const client = await deps.osarhApi.client(context.companyId);
+    const client = await deps.platformApi.client(context.companyId);
     let result: SelfServiceChange;
     try {
-      result = await client.change(academyId, {
+      result = await client.change(accountId, {
         setting: pending.setting,
         value: pending.value,
         requestId: confirmationId,
-        actor: { source: OSARH_API_ACTOR_SOURCE, managerId: owner.managerId, phone: owner.phone },
+        actor: { managerId: owner.managerId, phone: owner.phone },
       });
     } catch (error) {
-      const code = error instanceof OsarhApiError ? error.code : "failed";
-      await store.audit(context, ACADEMY_ACTION_FAILED, confirmationId, { code, setting: pending.setting, value: pending.value, academyId, conversationId });
+      const code = error instanceof PlatformApiError ? error.code : "failed";
+      await store.audit(context, ACCOUNT_ACTION_FAILED, confirmationId, { code, setting: pending.setting, value: pending.value, accountId, conversationId });
       // These close the confirmation: a later attempt needs a new request (and a new requestId).
       if (code === "upstream_unavailable" || code === "request_conflict" || code === "not_owner" || code === "website_disabled")
         await store.saveCancelled(context, confirmationId, { reason: code, conversationId });
       throw error;
     }
-    await store.saveConfirmed(context, { confirmationId, conversationId, senderPrincipalId: sender.principalId, managerId: owner.managerId, academyId, result });
-    return { status: "done", replayed: false, ...result, message: changeMessage(result) };
+    await store.saveConfirmed(context, { confirmationId, conversationId, senderPrincipalId: sender.principalId, managerId: owner.managerId, accountId, result });
+    return { status: "done", replayed: false, ...result, message: changeMessage(result, profile) };
   }
 
   return {
     async run(context: SupportToolContext, rawArgs: Record<string, unknown>): Promise<Record<string, unknown>> {
-      const input = parseAcademyActionInput(rawArgs);
-      if (input.action === "list") return list(context);
-      if (input.action === "request") return request(context, input);
-      return confirm(context, input);
+      const profile = await deps.platformApi.profile(context.companyId);
+      // No allowed settings: the feature is off for this company.
+      if (profile.actions.length === 0)
+        return refusal("not_set_up", message("noActions", profile.accountNoun.en), { offerFileRequest: true });
+      const input = parseAccountActionInput(rawArgs, profile);
+      if (input.action === "list") return list(context, profile);
+      if (input.action === "request") return request(context, profile, input);
+      return confirm(context, profile, input);
     },
   };
 }
 
-export type AcademyActionService = ReturnType<typeof academyActionService>;
+export type AccountActionService = ReturnType<typeof accountActionService>;
 
 /** A reason the agent may relay; never which number was compared. */
-function publicReason(reason: OwnerRefusalReason): string {
+function publicReason(reason: OwnerRefusalReason, noun: string): string {
   switch (reason) {
     case "sender_has_no_number":
-      return "WhatsApp did not share this sender's number, so the owner cannot be verified.";
+      return message("senderHasNoNumber", noun);
     case "manager_not_verified":
-      return "The owner account's mobile number is not verified, or the account is inactive.";
+      return message("managerNotVerified", noun);
     case "ambiguous_match":
-      return "More than one owner account matches this number; the team must check it.";
+      return message("ambiguousMatch", noun);
     default:
-      return "This number is not the academy owner's verified number.";
+      return message("noMatch", noun);
   }
 }
 
-function changeMessage(result: SelfServiceChange): string {
-  const label = SELF_SERVICE_SETTING_LABELS[result.setting].en;
+function changeMessage(result: SelfServiceChange, profile: Pick<PlatformProfile, "actions">): string {
+  const label = actionById(profile, result.setting)?.label.en ?? result.setting;
   const head = result.changed ? `Done: ${label} is now ${result.value ? "on" : "off"}.` : `${label} was already ${result.value ? "on" : "off"}; nothing changed.`;
   const effects = result.sideEffects.map((effect) => effect.note ?? `${effect.key} changed from ${String(effect.from)} to ${String(effect.to)}`);
   return [head, ...effects].join(" ");
 }
 
 /** Errors the tool may show the model: our own codes and fixed messages only. */
-export function academyActionErrorMessage(error: unknown): string | null {
-  if (error instanceof AcademyActionError) return error.message;
-  if (error instanceof OsarhApiError) return error.message;
+export function accountActionErrorMessage(error: unknown): string | null {
+  if (error instanceof AccountActionError) return error.message;
+  if (error instanceof PlatformApiError) return error.message;
   return null;
 }

@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
-import { osarhDbSignedHeaders } from "../services/osarh-db/signature.js";
+import { customerDbSignedHeaders } from "../services/customer-platform/signature.js";
 
 vi.mock("./connection-management-authz.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./connection-management-authz.js")>()),
@@ -11,7 +11,7 @@ vi.mock("./connection-management-authz.js", async (importOriginal) => ({
   connectionRequestUserId: (req: { actor?: { userId?: string } }) => req.actor?.userId ?? null,
 }));
 
-const { databaseConnectionRoutes, osarhDbSidecarCallbackRoutes } = await import("./database-connections.js");
+const { databaseConnectionRoutes, customerDbSidecarCallbackRoutes } = await import("./database-connections.js");
 
 const COMPANY = "11111111-1111-4111-8111-111111111111";
 const SERVER = "22222222-2222-4222-8222-222222222222";
@@ -27,7 +27,7 @@ const serverView = {
 };
 const databaseView = {
   id: DATABASE, companyId: COMPANY, provider: "osarh_mysql", engine: "mysql", name: "OSARH", serverId: SERVER, host: "10.0.0.5", port: 3306, user: "ro",
-  centralDatabase: "osarh_platform", tenantDatabasePattern: "^x$", statementTimeoutMs: 5000, maxRows: 50, staffAgentIds: [],
+  centralDatabase: "platform", tenantDatabasePattern: "^x$", tenantLookupSql: "", statementTimeoutMs: 5000, maxRows: 50, staffAgentIds: [],
   password: { saved: true }, enabled: true, academyDataSource: false, status: "draft", revision: 2,
   lastTest: { at: null, status: null, message: null }, updatedAt: "2026-11-29T00:00:00Z",
 };
@@ -56,10 +56,16 @@ function fixture(actor: Request["actor"]) {
   const app = express();
   app.use(express.json({ verify: (req, _res, buf) => { (req as unknown as { rawBody: Buffer }).rawBody = buf; } }));
   app.use((req, _res, next) => { req.actor = actor; next(); });
-  app.use("/api", databaseConnectionRoutes({} as Db, { connections: connections as never }));
-  app.use(osarhDbSidecarCallbackRoutes({ connections, configSource: () => ({ secret: "s".repeat(40) }) }));
+  const platformApi = {
+    view: vi.fn().mockResolvedValue({ configured: false, baseUrl: null }),
+    save: vi.fn().mockResolvedValue({ configured: true, baseUrl: "https://platform.example.com" }),
+    remove: vi.fn().mockResolvedValue({ removed: true }),
+    test: vi.fn().mockResolvedValue({ ok: true, code: "ok", message: "Connected.", settingsCount: 2 }),
+  };
+  app.use("/api", databaseConnectionRoutes({} as Db, { connections: connections as never, platformApi: platformApi as never }));
+  app.use(customerDbSidecarCallbackRoutes({ connections, configSource: () => ({ secret: "s".repeat(40) }) }));
   app.use(errorHandler);
-  return { app, connections, servers };
+  return { app, connections, servers, platformApi };
 }
 
 const manager: Request["actor"] = { type: "board", source: "session", userId: "manager", companyIds: [COMPANY] };
@@ -136,6 +142,24 @@ describe("database routes", () => {
     expect((await request(f.app).put(`/api/companies/${COMPANY}/academy-data-source`).send({ databaseId: "not-a-uuid" })).status).toBe(400);
   });
 
+  it("serve the platform API connection under its generic path, profile included, and no longer the old one", async () => {
+    const f = fixture(manager);
+    expect((await request(f.app).get(`/api/companies/${COMPANY}/platform-api-connection`)).status).toBe(200);
+    const profile = {
+      baseUrl: "https://platform.example.com", settingsPath: "/api/accounts/{accountId}/settings", timestampHeader: "X-Time", signatureHeader: "X-Sig",
+      actorSource: "chat", accountNoun: { en: "school", ar: "المدرسة" }, actions: [{ id: "newsletter", label: { en: "newsletter", ar: "النشرة" } }],
+      ownerLookupSql: "SELECT id, phone, active, verified FROM owners WHERE school_id = ?",
+      infoTopics: [{ id: "plan", description: "Plan", queries: [{ name: "plan", scope: "central", sql: "SELECT 1" }] }],
+      testAccountId: "7",
+    };
+    expect((await request(f.app).put(`/api/companies/${COMPANY}/platform-api-connection`).send(profile)).status).toBe(200);
+    expect(f.platformApi.save).toHaveBeenCalledWith(COMPANY, profile, "manager");
+    expect((await request(f.app).put(`/api/companies/${COMPANY}/platform-api-connection`).send({ testAcademyId: "7" })).status).toBe(400);
+    expect((await request(f.app).post(`/api/companies/${COMPANY}/platform-api-connection/test`)).body).toMatchObject({ ok: true });
+    expect((await request(f.app).delete(`/api/companies/${COMPANY}/platform-api-connection`)).body).toEqual({ removed: true });
+    expect((await request(f.app).get(`/api/companies/${COMPANY}/osarh-api-connection`)).status).toBe(404);
+  });
+
   it("refuse unknown fields", async () => {
     const f = fixture(manager);
     expect((await request(f.app).post(`/api/companies/${COMPANY}/database-connections`).send({ host: "db", user: "ro", mysqlPassword: "x" })).status).toBe(400);
@@ -162,11 +186,11 @@ describe("access", () => {
     const unsigned = await request(f.app).post("/api/osarh-db-sidecar/config-request").set("content-type", "application/json").send(body);
     expect(unsigned.status).toBe(401);
     const tampered = await request(f.app).post("/api/osarh-db-sidecar/config-request").set("content-type", "application/json")
-      .set(osarhDbSignedHeaders({ secret: "s".repeat(40), method: "POST", path: "/api/osarh-db-sidecar/config-request", body: JSON.stringify({ reason: "other" }) })).send(body);
+      .set(customerDbSignedHeaders({ secret: "s".repeat(40), method: "POST", path: "/api/osarh-db-sidecar/config-request", body: JSON.stringify({ reason: "other" }) })).send(body);
     expect(tampered.status).toBe(401);
     expect(f.connections.pushAll).not.toHaveBeenCalled();
     const signed = await request(f.app).post("/api/osarh-db-sidecar/config-request").set("content-type", "application/json")
-      .set(osarhDbSignedHeaders({ secret: "s".repeat(40), method: "POST", path: "/api/osarh-db-sidecar/config-request", body })).send(body);
+      .set(customerDbSignedHeaders({ secret: "s".repeat(40), method: "POST", path: "/api/osarh-db-sidecar/config-request", body })).send(body);
     expect(signed.status).toBe(202);
     expect(f.connections.pushAll).toHaveBeenCalledWith("sidecar_request");
   });

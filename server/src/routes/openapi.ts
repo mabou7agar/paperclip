@@ -1,4 +1,4 @@
-import { academyDataSourceSchema, osarhApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema } from "../services/osarh-db/schemas.js";
+import { academyDataSourceSchema, platformApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema } from "../services/customer-platform/schemas.js";
 import { monitoringPolicySchema } from "@paperclipai/shared";
 import { quotaRecoveryRequestSchema, usageHealthPolicySchema, usageHealthQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -2840,6 +2840,7 @@ const databaseConnectionViewSchema = z.object({
   user: z.string(),
   centralDatabase: z.string(),
   tenantDatabasePattern: z.string(),
+  tenantLookupSql: z.string(),
   statementTimeoutMs: z.number().int(),
   maxRows: z.number().int(),
   staffAgentIds: z.array(z.string().uuid()),
@@ -2852,13 +2853,25 @@ const databaseConnectionViewSchema = z.object({
   updatedAt: z.string(),
 });
 const databaseCompanyParams = z.object({ companyId: z.string().uuid() });
-const osarhApiConnectionViewSchema = z.object({
+const localizedTextSchema = z.object({ en: z.string(), ar: z.string() });
+const platformProfileSchema = z.object({
+  settingsPath: z.string().nullable(),
+  timestampHeader: z.string(),
+  signatureHeader: z.string(),
+  actorSource: z.string(),
+  accountNoun: localizedTextSchema,
+  actions: z.array(z.object({ id: z.string(), label: localizedTextSchema, warnings: z.object({ on: localizedTextSchema.optional(), off: localizedTextSchema.optional() }).optional() })),
+  ownerLookupSql: z.string().nullable(),
+  infoTopics: z.array(z.object({ id: z.string(), description: z.string(), queries: z.array(z.object({ name: z.string(), scope: z.enum(["central", "tenant"]), sql: z.string() })) })),
+});
+const platformApiConnectionViewSchema = z.object({
   configured: z.boolean(),
   baseUrl: z.string().nullable(),
   token: z.object({ saved: z.boolean() }),
   signingSecret: z.object({ saved: z.boolean() }),
-  testAcademyId: z.string().nullable(),
+  testAccountId: z.string().nullable(),
   defaultCountryCode: z.string(),
+  profile: platformProfileSchema,
   lastTest: lastTestSchema,
   updatedAt: z.string().nullable(),
 });
@@ -2902,7 +2915,7 @@ const databaseRoutes: Array<{
     params: databaseServerParams, body: pinHostKeySchema, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
   { method: "delete", path: "/api/companies/{companyId}/database-servers/{serverId}/pin-host-key", action: "connections:configure", summary: "Remove a server's pinned host key (databases behind it stop until a new key is pinned)",
     params: databaseServerParams, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
-  { method: "get", path: "/api/companies/{companyId}/database-connections", action: "connections:read", summary: "List the company's read-only databases and its academy data source",
+  { method: "get", path: "/api/companies/{companyId}/database-connections", action: "connections:read", summary: "List the company's read-only databases and its customer data source",
     params: databaseCompanyParams, ok: z.object({ databases: z.array(databaseConnectionViewSchema), academyDataSourceId: z.string().uuid().nullable(), sidecarConfigured: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
   { method: "post", path: "/api/companies/{companyId}/database-connections", action: "connections:configure", summary: "Add a database",
     description: "serverId reaches it through one of the company's servers; null connects directly. host and port are as seen from that server.",
@@ -2910,21 +2923,21 @@ const databaseRoutes: Array<{
   { method: "patch", path: "/api/companies/{companyId}/database-connections/{databaseId}", action: "connections:configure", summary: "Change a database",
     params: databaseConnectionParams, body: updateDatabaseConnectionSchema, ok: databaseConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable } },
   { method: "delete", path: "/api/companies/{companyId}/database-connections/{databaseId}", action: "connections:configure", summary: "Remove a database and its password",
-    description: "Refused while it is the academy data source.",
+    description: "Refused while it is the customer data source.",
     params: databaseConnectionParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } },
   { method: "post", path: "/api/companies/{companyId}/database-connections/{databaseId}/test", action: "connections:configure", summary: "Test a database (connect through its server, SELECT 1, count databases)",
     params: databaseConnectionParams, ok: databaseTestResultSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
   { method: "put", path: "/api/companies/{companyId}/academy-data-source", action: "connections:configure", summary: "Choose the database the customer tools read (null unsets it)",
-    description: "With no academy data source, customer tools answer \"unknown\".",
+    description: "The customer data source. With none, customer tools answer \"unknown\". (The path keeps its original name.)",
     params: databaseCompanyParams, body: academyDataSourceSchema, ok: z.object({ academyDataSourceId: z.string().uuid().nullable() }), errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
-  { method: "get", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:read", summary: "The company's OSARH platform API connection (base URL, whether a token is saved, test academy)",
-    params: databaseCompanyParams, ok: osarhApiConnectionViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden } },
-  { method: "put", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:configure", summary: "Save the OSARH platform API connection",
-    description: "The service token and the request signing secret are write-only: stored as company secrets and never returned. Changing the base URL to another origin requires both again in the same request and deletes the old ones. Academy setting changes from chat use this connection.",
-    params: databaseCompanyParams, body: osarhApiConnectionSchema, ok: osarhApiConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable } },
-  { method: "delete", path: "/api/companies/{companyId}/osarh-api-connection", action: "connections:configure", summary: "Remove the OSARH platform API connection and its token",
+  { method: "get", path: "/api/companies/{companyId}/platform-api-connection", action: "connections:read", summary: "The company's customer platform API connection (base URL, whether the secrets are saved, test account, platform profile)",
+    params: databaseCompanyParams, ok: platformApiConnectionViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "put", path: "/api/companies/{companyId}/platform-api-connection", action: "connections:configure", summary: "Save the customer platform API connection and its profile",
+    description: "The service token and the request signing secret are write-only: stored as company secrets and never returned. Changing the base URL to another origin requires both again in the same request and deletes the old ones. The profile (settings path with {accountId}, signature header names, actor source, account noun, allowed actions, owner lookup SQL, info topics) is checked on save; saved SQL must pass the read-only guard. Account setting changes and facts from chat use this connection.",
+    params: databaseCompanyParams, body: platformApiConnectionSchema, ok: platformApiConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/platform-api-connection", action: "connections:configure", summary: "Remove the customer platform API connection and its secrets",
     params: databaseCompanyParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
-  { method: "post", path: "/api/companies/{companyId}/osarh-api-connection/test", action: "connections:configure", summary: "Test the OSARH platform API connection (reads the test academy's self-service settings)",
+  { method: "post", path: "/api/companies/{companyId}/platform-api-connection/test", action: "connections:configure", summary: "Test the customer platform API connection (reads the test account's settings)",
     params: databaseCompanyParams, ok: z.object({ ok: z.boolean(), code: z.string(), message: z.string(), settingsCount: z.number().int().nullable() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
 ];
 
@@ -11598,8 +11611,8 @@ registerCurrentRoute({
   method: "post",
   path: "/api/mcp/customer-tools",
   tags: ["projects"],
-  summary: "Customer tools (academy_info, file_customer_request, academy_action) for a restricted agent's run",
-  description: "Run-token only. Tools are limited to the agent's restrictedTools allow list; the academy is the conversation's client group, never an argument.",
+  summary: "Customer tools (account_info, file_customer_request, account_action; old names academy_info and academy_action still accepted) for a restricted agent's run",
+  description: "Run-token only. Tools are limited to the agent's restrictedTools allow list; the account is the conversation's client group, never an argument. Descriptions, questions and settings come from the company's platform profile.",
   body: z.object({
     jsonrpc: z.literal("2.0"),
     id: z.union([z.string(), z.number()]).nullable().optional(),
@@ -11613,7 +11626,7 @@ registerCurrentRoute({
   method: "post",
   path: "/api/mcp/database-tools",
   tags: ["projects"],
-  summary: "Read-only OSARH database tools for staff agents an admin allowed on one of the company's databases",
+  summary: "Read-only customer database tools (customer_db_query, customer_db_schema, account_info; old names accepted) for staff agents an admin allowed on one of the company's databases",
   description: "Run-token only. Never offered to restricted agents or in customer-sourced tasks. Queries are guarded, capped, masked and audited.",
   body: z.object({
     jsonrpc: z.literal("2.0"),

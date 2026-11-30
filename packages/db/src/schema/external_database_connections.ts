@@ -9,7 +9,10 @@ export interface ExternalDatabaseConnectionConfig {
   /** Where the database listens, as seen from the chosen server (or from Paperclip's database service when direct). */
   connection: { host: string; port: number; user: string };
   centralDatabase: string;
+  /** Anchored pattern a tenant database name must match; empty means tenant queries are off. */
   tenantDatabasePattern: string;
+  /** Read-only SELECT on the central database, one `?` = account id; its `tenant` (or first) column names the tenant database. Empty means tenant queries are off. */
+  tenantLookupSql?: string;
   statementTimeoutMs: number;
   maxRows: number;
   /** Staff agents an admin allowed to query this database. */
@@ -17,7 +20,7 @@ export interface ExternalDatabaseConnectionConfig {
 }
 
 /**
- * One of a company's read-only external databases (today: OSARH's MySQL),
+ * One of a company's read-only external databases (a customer platform's MySQL),
  * reached through one of the company's servers (`server_id`) or directly.
  * Secrets are referenced, never stored here.
  */
