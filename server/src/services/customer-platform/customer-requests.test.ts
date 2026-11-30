@@ -6,6 +6,8 @@ const issues = vi.hoisted(() => ({ create: vi.fn(), addComment: vi.fn() }));
 const activity = vi.hoisted(() => ({ logActivity: vi.fn() }));
 vi.mock("../issues.js", () => ({ issueService: () => issues }));
 vi.mock("../activity-log.js", () => activity);
+const supportGroup = vi.hoisted(() => ({ recordSupportGroupAlert: vi.fn() }));
+vi.mock("../chat-channels/support-groups/publications.js", () => supportGroup);
 
 const { customerRequestService, customerRequestTitle, parseCustomerRequest, CustomerRequestError } = await import("./customer-requests.js");
 
@@ -33,6 +35,7 @@ beforeEach(() => {
   issues.create.mockReset().mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ id: "new-issue", identifier: "OSA-700", status: input.status, assigneeAgentId: input.assigneeAgentId }));
   issues.addComment.mockReset().mockResolvedValue({ id: "comment" });
   activity.logActivity.mockReset();
+  supportGroup.recordSupportGroupAlert.mockReset().mockResolvedValue("posted");
 });
 
 describe("file_customer_request", () => {
@@ -82,5 +85,32 @@ describe("file_customer_request", () => {
     expect(() => parseCustomerRequest({ kind: "bug", title: "x", details: "y" })).toThrow(CustomerRequestError);
     expect(() => parseCustomerRequest({ kind: "issue", title: "x", details: "y" })).toThrow(/title/);
     expect(customerRequestTitle({ kind: "feature", title: "Reports" }, null)).toBe("Feature request: Reports");
+  });
+
+  it("alerts the support team group once per new request, with the account and sender name but no phone number", async () => {
+    await customerRequestService(dbWithCount(0)).file(context(), { kind: "issue", title: "SMS not sending", details: "رسائل SMS لا تصل" }, sender, { en: "academy" });
+    expect(supportGroup.recordSupportGroupAlert).toHaveBeenCalledTimes(1);
+    const [, alert] = supportGroup.recordSupportGroupAlert.mock.calls[0]!;
+    expect(alert).toEqual({
+      companyId: "co-1",
+      requestIssueId: "new-issue",
+      alert: {
+        reference: "OSA-700", kind: "issue", title: "SMS not sending", details: "رسائل SMS لا تصل",
+        accountNoun: "academy", account: { name: "Test Academy", id: "48" }, senderName: "Sara",
+      },
+    });
+    expect(JSON.stringify(alert)).not.toContain("966500000000");
+  });
+
+  it("does not alert again on a replayed filing, and a failed alert never fails the filing", async () => {
+    issues.create.mockImplementationOnce(async (_companyId: string, input: { onDeduplicated?: () => void }) => {
+      input.onDeduplicated?.();
+      return { id: "new-issue", identifier: "OSA-700" };
+    });
+    expect((await customerRequestService(dbWithCount(0)).file(context(), { kind: "issue", title: "Again", details: "x" }, sender)).replayed).toBe(true);
+    expect(supportGroup.recordSupportGroupAlert).not.toHaveBeenCalled();
+
+    supportGroup.recordSupportGroupAlert.mockRejectedValueOnce(new Error("database unavailable"));
+    await expect(customerRequestService(dbWithCount(0)).file(context(), { kind: "issue", title: "SMS down", details: "x" }, sender)).resolves.toMatchObject({ reference: "OSA-700", replayed: false });
   });
 });

@@ -3,6 +3,7 @@ import { chatConversations, chatPublications, issueComments, issues, type Db } f
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { projectSafeChatPublication } from "../chat-publication-projection.js";
 import { CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX } from "../chat-channels/session-memory.js";
+import { recordSupportGroupCloseNotice } from "../chat-channels/support-groups/publications.js";
 
 /**
  * When the team closes a task filed from a customer chat (file_customer_request),
@@ -100,10 +101,12 @@ export async function recordCustomerRequestOutcome(tx: Connection, before: Issue
   const status = after.status as "done" | "cancelled";
   const arabic = ARABIC.test(reply ?? "") || ARABIC.test(after.title ?? "");
   let payload;
+  let sentReply = reply;
   try {
     payload = safePayload(customerRequestOutcomeText({ status, reference, reply, arabic }));
   } catch {
     // A note the projection refuses never goes out; the standard update does.
+    sentReply = null;
     payload = safePayload(customerRequestOutcomeText({ status, reference, reply: null, arabic }));
   }
   await notifyChatPublicationWork(tx);
@@ -120,5 +123,7 @@ export async function recordCustomerRequestOutcome(tx: Connection, before: Issue
     })
     .onConflictDoNothing()
     .returning({ id: chatPublications.id });
+  // The support team group (if any) hears what the customer was told; once per request.
+  await recordSupportGroupCloseNotice(tx, { companyId: after.companyId, requestIssueId: after.id, reference, status, reply: sentReply });
   return rows.length > 0;
 }

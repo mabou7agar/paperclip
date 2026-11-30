@@ -39,6 +39,7 @@ export function telegramGuidanceCommand(
   )
     return null;
   if (command === "client") return null; // client-group command, handled on its own
+  if (command === "support") return null; // support-team-group command, handled on its own
   if (command === "start") return "start";
   if (command === "task") return "task";
   return "unknown";
@@ -78,7 +79,8 @@ export function createTelegramCommands(options: TelegramCommandsOptions) {
         // continue the same active group/topic task.
         // /client keeps its arguments: "/client <academy name> | <academy id>"
         // introduces the group's client (see ../client-groups).
-        text: command === "/task" && text ? text : command === "/client" && text ? `/client ${text}` : command,
+        // /support keeps its argument too: "/support off", "/support status".
+        text: command === "/task" && text ? text : (command === "/client" || command === "/support") && text ? `${command} ${text}` : command,
         formatted: { type: "root", children: [] },
         raw: event.event.raw,
         author: event.event.user,
