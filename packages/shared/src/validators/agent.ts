@@ -72,6 +72,9 @@ export const createAgentInstructionsBundleSchema = z.object({
 
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
+  // A company member whose default AI account this agent uses for people who
+  // have none of their own (team members in chats). Responsible-user mode only.
+  aiAccountFallbackUserId: z.string().min(1).max(200).optional(),
   phaseRouting: phaseRoutingSchema.optional(),
   executionResponsibility: executionResponsibilitySchema.optional(),
   debug: z.object({

@@ -1,5 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { aiConnectionBindingSchema } from "@paperclipai/shared";
+import { aiAccountUserFor } from "./ai-account-fallback.js";
 import { providerQuotaProbeRepository } from "../repositories/provider-quota-probes.js";
 import { phaseRoutingService } from "./phase-routing.js";
 import { connectionUsageCapsService } from "./connection-usage-caps.js";
@@ -58,7 +59,7 @@ export function connectionCapacityRecoveryService(
             const account = await aiConnectionService(db).select({
               companyId: wait.companyId,
               agentId: agent.id,
-              userId: wait.responsibleUserId,
+              userId: await aiAccountUserFor(db, { companyId: wait.companyId, agentId: agent.id, responsibleUserId: wait.responsibleUserId, binding: binding.data }),
               adapterType: agent.adapterType,
               model: agent.adapterConfig?.model,
               binding: binding.data,
