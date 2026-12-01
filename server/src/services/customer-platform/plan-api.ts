@@ -28,7 +28,12 @@ export const PRICE_PERIODS = ["monthly", "yearly"] as const;
 export type PricePeriod = (typeof PRICE_PERIODS)[number];
 export const PLAN_MODES = ["upgrade", "renew", "new"] as const;
 export type PlanMode = (typeof PLAN_MODES)[number];
-export const ORDER_STATES = ["pending", "paid", "expired", "cancelled", "failed"] as const;
+/**
+ * paid and needs_review (paid but not applied) are final. failed (a declined
+ * attempt), expired and cancelled may still turn into paid while a checkout
+ * opened before expiry completes.
+ */
+export const ORDER_STATES = ["pending", "paid", "expired", "cancelled", "failed", "needs_review"] as const;
 export type PlanOrderState = (typeof ORDER_STATES)[number];
 export const FORCE_PAYMENT_METHODS = ["bank_transfer", "cash", "waived", "other"] as const;
 export type ForcePaymentMethod = (typeof FORCE_PAYMENT_METHODS)[number];
@@ -336,6 +341,16 @@ function paymentBody(payment: ForcePayment | undefined): Record<string, unknown>
   return { method, ...(reference ? { reference } : {}), ...(amount !== null ? { amount } : {}), ...(amount !== null && currency ? { currency } : {}) };
 }
 
+/** The quote staff acted on: the platform refuses with quote_changed when its fresh quote differs. */
+export interface ExpectedQuote {
+  mode: string;
+  total: number;
+}
+
+function expectedBody(expected: ExpectedQuote): { expectedMode: string; expectedTotal: number } {
+  return { expectedMode: expected.mode, expectedTotal: Math.round(expected.total * 100) / 100 };
+}
+
 /** The plan endpoints on top of one company's signed client. */
 export function planApi(client: Pick<PlatformApiClient, "planRequest" | "profile">) {
   const { profile } = client;
@@ -350,17 +365,20 @@ export function planApi(client: Pick<PlatformApiClient, "planRequest" | "profile
       const id = normalizeAccountId(accountId);
       return parsePlanOptions(await client.planRequest("GET", id, "/plan"), id, noun);
     },
-    async paymentLink(accountId: string, input: { requestId: string; packageId: number; pricePeriod: PricePeriod; actor: PlanStaffActor }): Promise<PaymentLink> {
+    async paymentLink(accountId: string, input: { requestId: string; packageId: number; pricePeriod: PricePeriod; expected: ExpectedQuote; actor: PlanStaffActor }): Promise<PaymentLink> {
       checkRequest(input.requestId, input.packageId, input.pricePeriod);
-      const body = { requestId: input.requestId, packageId: input.packageId, pricePeriod: input.pricePeriod, actor: staffActor(profile.actorSource, input.actor, noun) };
+      const body = {
+        requestId: input.requestId, packageId: input.packageId, pricePeriod: input.pricePeriod, ...expectedBody(input.expected),
+        actor: staffActor(profile.actorSource, input.actor, noun),
+      };
       return parsePaymentLink(await client.planRequest("POST", normalizeAccountId(accountId), "/plan-upgrade/payment-link", body), input, noun);
     },
-    async force(accountId: string, input: { requestId: string; packageId: number; pricePeriod: PricePeriod; reason: string; payment?: ForcePayment; actor: PlanStaffActor }): Promise<ForcedUpgrade> {
+    async force(accountId: string, input: { requestId: string; packageId: number; pricePeriod: PricePeriod; expected: ExpectedQuote; reason: string; payment?: ForcePayment; actor: PlanStaffActor }): Promise<ForcedUpgrade> {
       checkRequest(input.requestId, input.packageId, input.pricePeriod);
       const reason = forceReason(input.reason);
       if (!reason) throw new PlatformApiError("invalid_request", null, noun, nounAr);
       const body = {
-        requestId: input.requestId, packageId: input.packageId, pricePeriod: input.pricePeriod, reason,
+        requestId: input.requestId, packageId: input.packageId, pricePeriod: input.pricePeriod, ...expectedBody(input.expected), reason,
         payment: paymentBody(input.payment), actor: staffActor(profile.actorSource, input.actor, noun),
       };
       return parseForcedUpgrade(await client.planRequest("POST", normalizeAccountId(accountId), "/plan-upgrade/force", body), input, noun);

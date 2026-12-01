@@ -418,7 +418,9 @@ export type PlatformApiErrorCode =
   | "no_active_plan_required"
   | "payment_unavailable"
   | "academy_disabled"
-  | "order_not_found";
+  | "order_not_found"
+  | "quote_changed"
+  | "request_failed";
 
 /**
  * Fixed, customer-safe wording only: never the platform's raw message, a URL
@@ -450,6 +452,8 @@ export const PLATFORM_ERROR_MESSAGES: Record<PlatformApiErrorCode, string> = {
   payment_unavailable: "Online payment is not available just now, so no payment link was created. Try again later.",
   academy_disabled: "This {noun} is disabled or being moved on the platform, so its plan cannot be changed from here right now.",
   order_not_found: "The platform does not know that payment link.",
+  quote_changed: "The price or kind of this plan change has changed since it was quoted, so nothing was done.",
+  request_failed: "The platform could not complete the earlier attempt, so nothing was done. A new attempt can be made.",
 };
 
 /**
@@ -464,12 +468,15 @@ export const PLAN_ERROR_MESSAGES_AR: Partial<Record<PlatformApiErrorCode, string
   payment_unavailable: "الدفع الإلكتروني غير متاح حاليًا، لذلك لم يُنشأ رابط دفع. حاول لاحقًا.",
   academy_disabled: "لا يمكن تغيير الباقة من هنا حاليًا لأن {nounAr} في حالة إيقاف أو نقل على المنصة.",
   order_not_found: "رابط الدفع هذا غير معروف لدى المنصة.",
+  quote_changed: "تغيّر سعر أو نوع تغيير الباقة منذ عرضه، لذلك لم يُنفَّذ شيء.",
+  request_failed: "تعذّر على المنصة إكمال المحاولة السابقة، لذلك لم يُنفَّذ شيء. يمكن إجراء محاولة جديدة.",
 };
 
 const CONTRACT_ERROR_CODES = new Set<PlatformApiErrorCode>([
   "unauthorized", "website_not_found", "website_disabled", "invalid_request", "unknown_setting", "not_owner", "staff_not_allowed",
   "too_many_attempts", "missing_credentials", "request_conflict", "request_in_progress", "upstream_unavailable",
   "plan_changes_disabled", "package_not_allowed", "period_not_allowed", "no_active_plan_required", "payment_unavailable", "academy_disabled",
+  "quote_changed", "request_failed",
 ]);
 
 export function platformApiErrorMessage(code: string, noun: string = DEFAULT_PLATFORM_PROFILE.accountNoun.en, nounAr: string = DEFAULT_PLATFORM_PROFILE.accountNoun.ar): string {
@@ -480,10 +487,21 @@ export function platformApiErrorMessage(code: string, noun: string = DEFAULT_PLA
 }
 
 export class PlatformApiError extends Error {
+  /** quote_changed only: the platform's fresh quote (mode and total), checked for shape. */
+  quote?: { mode: string; total: number };
   constructor(readonly code: PlatformApiErrorCode, readonly status: number | null = null, noun?: string, nounAr?: string) {
     super(platformApiErrorMessage(code, noun, nounAr));
     this.name = "PlatformApiError";
   }
+}
+
+/** The fresh quote of a quote_changed answer: {quote: {mode, total}}; undefined when malformed. */
+export function changedQuoteFrom(body: unknown): { mode: string; total: number } | undefined {
+  const quote = (body as { quote?: { mode?: unknown; total?: unknown } } | null)?.quote;
+  if (!quote || typeof quote !== "object") return undefined;
+  const total = typeof quote.total === "string" && /^\d+(?:\.\d+)?$/.test(quote.total) ? Number(quote.total) : quote.total;
+  if (typeof quote.mode !== "string" || !/^[a-z_]{1,20}$/.test(quote.mode) || typeof total !== "number" || !Number.isFinite(total) || total < 0) return undefined;
+  return { mode: quote.mode, total: Math.round(total * 100) / 100 };
 }
 
 /** Map a response status and body to our code; the platform's own message text is ignored. */
@@ -657,7 +675,11 @@ export function platformApiClient(
     } catch {
       parsed = null;
     }
-    if (!response.ok) throw new PlatformApiError(platformErrorCodeFor(response.status, parsed), response.status, noun);
+    if (!response.ok) {
+      const error = new PlatformApiError(platformErrorCodeFor(response.status, parsed), response.status, noun);
+      if (error.code === "quote_changed") error.quote = changedQuoteFrom(parsed);
+      throw error;
+    }
     return parsed;
   }
 
@@ -680,7 +702,11 @@ export function platformApiClient(
         return await send(method, `${base}${suffix}`, body);
       } catch (error) {
         // Re-issue with the Arabic noun so plan errors read in both languages with the company's words.
-        if (error instanceof PlatformApiError && PLAN_ERROR_MESSAGES_AR[error.code]) throw new PlatformApiError(error.code, error.status, noun, nounAr);
+        if (error instanceof PlatformApiError && PLAN_ERROR_MESSAGES_AR[error.code]) {
+          const localized = new PlatformApiError(error.code, error.status, noun, nounAr);
+          if (error.quote) localized.quote = error.quote;
+          throw localized;
+        }
         throw error;
       }
     },

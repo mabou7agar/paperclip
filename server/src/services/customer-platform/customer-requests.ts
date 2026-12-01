@@ -292,6 +292,8 @@ export function customerRequestService(db: Db, deps: {
           accountId,
           accountName: context.clientGroup?.academyName ?? options.accountName?.en ?? null,
           conversationId: context.conversation.id,
+          // Staff-filed: customer messages go to the account's client group (or the support group), not this chat.
+          origin: context.mode === "staff" ? "staff" : "customer",
           packageId: chosen.option.packageId,
           pricePeriod: chosen.price.pricePeriod,
           quote: planQuote(options, chosen),

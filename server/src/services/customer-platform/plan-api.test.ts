@@ -62,7 +62,7 @@ describe("plan errors", () => {
     const message = platformApiErrorMessage("academy_disabled", "academy", "الأكاديمية");
     expect(message).toContain("This academy is disabled");
     expect(message).toContain("الأكاديمية");
-    for (const code of ["plan_changes_disabled", "package_not_allowed", "period_not_allowed", "no_active_plan_required", "payment_unavailable", "academy_disabled", "order_not_found"]) {
+    for (const code of ["plan_changes_disabled", "package_not_allowed", "period_not_allowed", "no_active_plan_required", "payment_unavailable", "academy_disabled", "order_not_found", "quote_changed", "request_failed"]) {
       const text = platformApiErrorMessage(code, "account", "الحساب");
       expect(text).toMatch(/[؀-ۿ]/);
       expect(text).not.toMatch(/osarh|hermes|hermas|paymob/i);
@@ -109,6 +109,7 @@ describe("plan response validation", () => {
     expect(parsePlanOrder(order, "991")).toMatchObject({ state: "paid", end: "2030-01-24" });
     expect(() => parsePlanOrder(order, "992")).toThrow(PlatformApiError);
     expect(() => parsePlanOrder({ ...order, state: "refunded" }, "991")).toThrow(PlatformApiError);
+    expect(parsePlanOrder({ ...order, state: "needs_review" }, "991").state).toBe("needs_review");
   });
 });
 
@@ -134,15 +135,15 @@ describe("signed plan requests", () => {
   it("send the staff actor and the parsed payment, at the derived paths", async () => {
     const { api, calls } = client(profile(), [{ status: 200, body: PLAN }, { status: 201, body: LINK }, { status: 201, body: { status: "applied", orderId: 5, websitePackageId: 77, packageTitle: { ar: "احترافية", en: "Pro" }, pricePeriod: "yearly", start: "2026-12-01", end: "2030-01-24" } }]);
     await api.plan("48");
-    await api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", actor });
-    await api.force("48", { requestId: "1f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", reason: "bank transfer received", payment: { method: "bank_transfer", reference: "TX1", amount: 1035, currency: "SAR" }, actor });
+    await api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", expected: { mode: "upgrade", total: 1035 }, actor });
+    await api.force("48", { requestId: "1f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", expected: { mode: "upgrade", total: 1035 }, reason: "bank transfer received", payment: { method: "bank_transfer", reference: "TX1", amount: 1035, currency: "SAR" }, actor });
     expect(calls.map((call) => `${call.method} ${new URL(call.url).pathname}`)).toEqual([
       "GET /api/internal/academies/48/plan",
       "POST /api/internal/academies/48/plan-upgrade/payment-link",
       "POST /api/internal/academies/48/plan-upgrade/force",
     ]);
     expect(JSON.parse(calls[1]!.body!)).toEqual({
-      requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly",
+      requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", expectedMode: "upgrade", expectedTotal: 1035,
       actor: { source: "paperclip-whatsapp", kind: "staff", staffId: "user-1", staffName: "Sara Admin", phone: "966500000001" },
     });
     expect(JSON.parse(calls[2]!.body!)).toMatchObject({ reason: "bank transfer received", payment: { method: "bank_transfer", reference: "TX1", amount: 1035, currency: "SAR" } });
@@ -150,8 +151,8 @@ describe("signed plan requests", () => {
 
   it("refuses a bad requestId or phone before calling", async () => {
     const { api, calls } = client(profile(), []);
-    await expect(api.paymentLink("48", { requestId: "nope", packageId: 7, pricePeriod: "yearly", actor })).rejects.toMatchObject({ code: "invalid_request" });
-    await expect(api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", actor: { ...actor, phone: "123" } })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(api.paymentLink("48", { requestId: "nope", packageId: 7, pricePeriod: "yearly", expected: { mode: "upgrade", total: 1035 }, actor })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", expected: { mode: "upgrade", total: 1035 }, actor: { ...actor, phone: "123" } })).rejects.toMatchObject({ code: "invalid_request" });
     expect(calls).toHaveLength(0);
   });
 
@@ -160,12 +161,16 @@ describe("signed plan requests", () => {
       { status: 403, body: { error: "plan_changes_disabled", message: "OSARH says no" } },
       { status: 422, body: { error: "package_not_allowed", message: "raw" } },
       { status: 404, body: { error: "not_found", message: "raw" } },
+      { status: 409, body: { error: "quote_changed", message: "raw", quote: { mode: "renew", total: "1200.00" } } },
     ]);
     const disabled = await api.plan("48").catch((error) => error);
     expect(disabled).toMatchObject({ code: "plan_changes_disabled" });
     expect(disabled.message).not.toContain("OSARH");
     expect(disabled.message).toMatch(/[؀-ۿ]/);
-    await expect(api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 9, pricePeriod: "yearly", actor })).rejects.toMatchObject({ code: "package_not_allowed" });
+    await expect(api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 9, pricePeriod: "yearly", expected: { mode: "upgrade", total: 1035 }, actor })).rejects.toMatchObject({ code: "package_not_allowed" });
     await expect(api.order("48", "991")).rejects.toMatchObject({ code: "order_not_found" });
+    const changed = await api.paymentLink("48", { requestId: "0f0e0d0c-0b0a-4908-8706-050403020100", packageId: 7, pricePeriod: "yearly", expected: { mode: "upgrade", total: 1035 }, actor }).catch((error) => error);
+    expect(changed).toMatchObject({ code: "quote_changed", quote: { mode: "renew", total: 1200 } });
+    expect(changed.message).toMatch(/[\u0600-\u06FF]/);
   });
 });

@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
-import { activityLog, authUsers, chatExternalPrincipals, chatIdentityLinks, chatPublications, issues, type Db } from "@paperclipai/db";
+import { activityLog, authUsers, chatEndpointResources, chatExternalPrincipals, chatIdentityLinks, chatPublications, issues, type Db } from "@paperclipai/db";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { projectSafeChatPublication } from "../chat-publication-projection.js";
 import { logger } from "../../middleware/logger.js";
 import { roleRoutingOf } from "../chat-channels/role-routing.js";
-import { recordSupportGroupNotice } from "../chat-channels/support-groups/publications.js";
+import { recordSupportGroupNotice, supportGroupConversation } from "../chat-channels/support-groups/publications.js";
 import { formatMoney, periodLabel, type SupportLocalizedText, type SupportPlanQuote } from "../chat-channels/support-groups/core.js";
 import { CUSTOMER_REPLY_PREFIX, requestOriginChatTarget } from "./customer-request-outcome.js";
 import { ACTOR_PHONE, PlatformApiError, platformApiConnectionService, type PlatformApiConnectionService } from "./platform-api.js";
@@ -55,6 +55,17 @@ export const PLAN_LINK_RESOLVED = "plan_upgrade.link_resolved";
 export const PLAN_FORCE_REQUESTED = "plan_upgrade.force_requested";
 export const PLAN_FORCE_FAILED = "plan_upgrade.force_failed";
 export const PLAN_FORCED = "plan_upgrade.forced";
+/** The link ended unpaid (reported to the group); it is still watched for a late payment. */
+export const PLAN_LINK_ENDED = "plan_upgrade.link_ended";
+/** A declined payment attempt on a still-valid link (reported to the group once per order). */
+export const PLAN_LINK_ATTEMPT_FAILED = "plan_upgrade.link_attempt_failed";
+/** The platform's fresh quote after a quote_changed refusal; the next attempt expects it. */
+export const PLAN_QUOTE_UPDATED = "plan_upgrade.quote_updated";
+/** A request_in_progress answer for one requestId (counted to stop retrying silently). */
+export const PLAN_IN_PROGRESS = "plan_upgrade.in_progress";
+/** After this many in-progress answers spanning at least this long, staff are told the outcome is unknown. */
+export const PLAN_IN_PROGRESS_LIMIT = 3;
+export const PLAN_IN_PROGRESS_SPAN_MS = 10 * 60_000;
 export const PLAN_LINK_TTL_MS = 48 * 60 * 60_000;
 /** After expiry the link is checked for this long more, so a late payment or the platform's "expired" is still seen. */
 export const PLAN_LINK_GRACE_MS = 2 * 60 * 60_000;
@@ -84,6 +95,12 @@ export interface PlanUpgradeRecord {
   packageId: number;
   pricePeriod: PricePeriod;
   quote: SupportPlanQuote;
+  /**
+   * Where the request was filed: a customer's chat, or a team member's chat
+   * (staff mode). Customer messages for a staff-filed request go to the
+   * account's client group, else to the support group for staff to forward.
+   */
+  origin: "customer" | "staff";
 }
 
 export interface PlanActivityRow {
@@ -136,6 +153,7 @@ export function parsePlanUpgradeRecord(details: Record<string, unknown> | null |
     conversationId: details.conversationId,
     packageId: details.packageId,
     pricePeriod: details.pricePeriod as PricePeriod,
+    origin: details.origin === "staff" ? "staff" : "customer",
     quote: {
       current: current && currentTitle ? { title: currentTitle, pricePeriod: stringOrNull(current.pricePeriod), end: stringOrNull(current.end) } : null,
       target: { title: targetTitle, pricePeriod: details.pricePeriod as string },
@@ -193,6 +211,8 @@ export interface PlanUpgradeState {
   paid: boolean;
   forced: Record<string, unknown> | null;
   forceAttempt: ForceAttempt;
+  /** What the next platform call expects: the latest quote_changed quote, else the quote taken at filing. */
+  expected: { mode: string; total: number } | null;
 }
 
 function attemptNumber(details: Record<string, unknown> | null): number {
@@ -226,6 +246,7 @@ export function planUpgradeState(rows: readonly PlanActivityRow[], requestIssueI
   for (const row of of(PLAN_LINK_RESOLVED)) {
     if (typeof row.details?.orderId === "string" && typeof row.details.state === "string") resolved.set(row.details.orderId, row.details.state);
   }
+  const linkEnded = new Set(of(PLAN_LINK_ENDED).map((row) => row.details?.orderId).filter((id): id is string => typeof id === "string"));
   const linkFailed = new Set(of(PLAN_LINK_FAILED).map((row) => row.details?.requestId).filter((id): id is string => typeof id === "string"));
   const latestLink = of(PLAN_LINK_REQUESTED).filter((row) => typeof row.details?.requestId === "string").at(-1);
   let liveLink: SentLink | null = null;
@@ -234,7 +255,7 @@ export function planUpgradeState(rows: readonly PlanActivityRow[], requestIssueI
     const requestId = latestLink.details!.requestId as string;
     const attempt = attemptNumber(latestLink.details);
     const link = sent.get(requestId) ?? null;
-    const ended = link !== null && (resolved.has(link.orderId) || Date.parse(link.expiresAt) <= now.getTime());
+    const ended = link !== null && (resolved.has(link.orderId) || linkEnded.has(link.orderId) || Date.parse(link.expiresAt) <= now.getTime());
     // A link that never reached the customer is not live: the next 4 replays the same request and posts it.
     if (link && !ended && link.published) liveLink = link;
     linkAttempt = linkFailed.has(requestId) || ended
@@ -255,7 +276,11 @@ export function planUpgradeState(rows: readonly PlanActivityRow[], requestIssueI
       ? { requestId: planRequestId(requestIssueId, "force", attempt + 1), attempt: attempt + 1, reuse: false }
       : { requestId, attempt, reuse: true, reason, payment: storedPayment(latestForce.details!.payment) };
   }
-  return { record, liveLink, linkAttempt, paid: [...resolved.values()].includes("paid"), forced, forceAttempt };
+  const updated = of(PLAN_QUOTE_UPDATED).filter((row) => typeof row.details?.mode === "string" && typeof row.details?.total === "number").at(-1);
+  const expected = updated
+    ? { mode: updated.details!.mode as string, total: updated.details!.total as number }
+    : record ? { mode: record.quote.mode, total: record.quote.total } : null;
+  return { record, liveLink, linkAttempt, paid: [...resolved.values()].includes("paid"), forced, forceAttempt, expected };
 }
 
 /** Arabic-Indic and Eastern Arabic-Indic digits as ASCII digits. */
@@ -445,6 +470,118 @@ export interface PlanActionInput {
   endpointSetup: Record<string, unknown> | null;
 }
 
+/** Where a customer message for a request goes. */
+export type CustomerDelivery =
+  | { kind: "chat"; via: "origin" | "client_group"; target: { endpointId: string; conversationId: string; issueId: string } }
+  /** No customer chat: post it in the support group for staff to forward. */
+  | { kind: "relay" };
+
+/** The latest conversation of this company's client group for an account (WhatsApp or Telegram), or null. */
+export async function clientGroupTarget(conn: Conn, companyId: string, accountId: string): Promise<{ endpointId: string; conversationId: string; issueId: string } | null> {
+  const resources = await conn
+    .select({ id: chatEndpointResources.id, endpointId: chatEndpointResources.endpointId })
+    .from(chatEndpointResources)
+    .where(and(
+      eq(chatEndpointResources.companyId, companyId),
+      eq(chatEndpointResources.availability, "available"),
+      sql`${chatEndpointResources.metadata} -> 'clientGroup' ->> 'academyId' = ${accountId}`,
+    ))
+    .limit(5);
+  for (const resource of resources) {
+    const conversation = await supportGroupConversation(conn, { companyId, endpointId: resource.endpointId, resourceId: resource.id });
+    if (conversation) return { endpointId: conversation.endpointId, conversationId: conversation.id, issueId: conversation.issueId };
+  }
+  return null;
+}
+
+/**
+ * A customer-filed request: the chat it came from. A staff-filed request: the
+ * account's client group, else the support group (relay) — never the team
+ * member's own chat, which is not the customer's.
+ */
+export async function customerDelivery(conn: Conn, input: { companyId: string; issue: Pick<IssueRow, "originId">; record: Pick<PlanUpgradeRecord, "origin" | "accountId"> }): Promise<CustomerDelivery | null> {
+  if (input.record.origin === "staff") {
+    const target = await clientGroupTarget(conn, input.companyId, input.record.accountId);
+    return target ? { kind: "chat", via: "client_group", target } : { kind: "relay" };
+  }
+  const target = await requestOriginChatTarget(conn, { companyId: input.companyId, originId: input.issue.originId });
+  return target ? { kind: "chat", via: "origin", target } : null;
+}
+
+/** Post a customer message once (by key): to the customer's chat, or relayed to the support group as staffText. Returns whether something was posted. */
+async function deliverCustomerMessage(
+  conn: Conn,
+  input: { companyId: string; delivery: CustomerDelivery | null; idempotencyKey: string; customerText: string; staffText: string },
+): Promise<boolean> {
+  if (!input.delivery) return false;
+  if (input.delivery.kind === "relay")
+    return recordSupportGroupNotice(conn, { companyId: input.companyId, idempotencyKey: input.idempotencyKey, text: input.staffText });
+  await notifyChatPublicationWork(conn);
+  const rows = await conn
+    .insert(chatPublications)
+    .values({
+      companyId: input.companyId,
+      endpointId: input.delivery.target.endpointId,
+      conversationId: input.delivery.target.conversationId,
+      issueId: input.delivery.target.issueId,
+      idempotencyKey: input.idempotencyKey,
+      payload: projectSafeChatPublication({ classification: "external", source: "safe_milestone", text: input.customerText }),
+      state: "pending",
+    })
+    .onConflictDoNothing()
+    .returning({ id: chatPublications.id });
+  return rows.length > 0;
+}
+
+/**
+ * Close a request whose new plan is active, telling the customer once.
+ * Customer-filed: "Reply to customer:" plus done (the close hook posts it to
+ * their chat). Staff-filed: the close hook tells the team member who filed it,
+ * and the customer message goes to the client group (or the support group to
+ * forward), keyed per request.
+ */
+async function closeWithPlanActive(
+  conn: Conn,
+  svc: ReturnType<typeof issueService>,
+  input: { companyId: string; issue: IssueRow; record: PlanUpgradeRecord; actorUserId: string; packageTitle: SupportLocalizedText; pricePeriod: PricePeriod; end: string | null },
+  /** Given when conn is the caller's transaction. */
+  publications?: ActivityPublication[],
+): Promise<"origin" | "client_group" | "support_group" | "none"> {
+  const reference = input.issue.identifier ?? input.issue.id.slice(0, 8);
+  const customerReply = planActiveCustomerReply({ packageTitle: input.packageTitle, pricePeriod: input.pricePeriod, end: input.end });
+  let where: "origin" | "client_group" | "support_group" | "none" = "origin";
+  let comment = `${CUSTOMER_REPLY_PREFIX} ${customerReply}`;
+  if (input.record.origin === "staff") {
+    const delivery = await customerDelivery(conn, input);
+    const plan = planName(input.packageTitle, input.pricePeriod);
+    await deliverCustomerMessage(conn, {
+      companyId: input.companyId, delivery, idempotencyKey: `plan-upgrade-active:${input.issue.id}`,
+      customerText: `بخصوص طلبك ${reference}: ${customerReply}`,
+      staffText: `${reference}: tell the customer their new plan is active (no customer chat is linked for ${input.record.accountName ?? input.record.accountId}): "${customerReply}"`,
+    });
+    where = delivery?.kind === "chat" ? "client_group" : delivery ? "support_group" : "none";
+    comment = `${CUSTOMER_REPLY_PREFIX} The new plan ${plan.en} is active for ${input.record.accountName ?? input.record.accountId}${input.end ? ` until ${input.end}` : ""}. ${where === "client_group" ? "The customer was told in their group." : "Tell the customer; the message to forward is in the support group."}`;
+  }
+  // With publications the caller holds a transaction (the watcher): write on it and publish after commit.
+  if (publications) {
+    await svc.addComment(input.issue.id, comment, { userId: input.actorUserId }, {}, conn);
+    if (!CLOSED.has(input.issue.status)) await svc.update(input.issue.id, { status: "done", actorUserId: input.actorUserId, companyGuard: input.companyId }, conn, publications);
+  } else {
+    await svc.addComment(input.issue.id, comment, { userId: input.actorUserId });
+    if (!CLOSED.has(input.issue.status)) await svc.update(input.issue.id, { status: "done", actorUserId: input.actorUserId, companyGuard: input.companyId });
+  }
+  return where;
+}
+
+/** Count an in-progress answer; true once it has repeated long enough that staff must check by hand. */
+function inProgressStuck(rows: readonly PlanActivityRow[], requestId: string, now: Date): boolean {
+  const seen = rows.filter((row) => row.action === PLAN_IN_PROGRESS && row.details?.requestId === requestId);
+  if (seen.length + 1 < PLAN_IN_PROGRESS_LIMIT) return false;
+  return now.getTime() - seen[0]!.createdAt.getTime() >= PLAN_IN_PROGRESS_SPAN_MS;
+}
+
+const MODE_WORDS: Record<string, string> = { upgrade: "upgrade (price difference)", renew: "renewal", new: "new subscription" };
+
 /** Actions 4 and 5 of a plan upgrade alert. Each returns the reply for the support group. */
 export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
   const platformApi = deps.platformApi ?? platformApiConnectionService(db);
@@ -452,66 +589,83 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
   const now = deps.now ?? (() => new Date());
   const svc = issueService(db);
 
+  /**
+   * A refused or unconfirmed call: the reply for the group, after recording
+   * what the next attempt needs (a refusal starts a new attempt; quote_changed
+   * also stores the fresh quote; repeated in-progress answers stop being silent).
+   */
+  async function failure(input: PlanActionInput, kind: "link" | "force", requestId: string, rows: readonly PlanActivityRow[], record: PlanUpgradeRecord, error: unknown): Promise<string> {
+    const { issue } = input;
+    const reference = issue.identifier ?? issue.id.slice(0, 8);
+    const code = error instanceof PlatformApiError ? error.code : "failed";
+    const base = { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId };
+    logger.warn({ issueId: issue.id, code, kind }, "plan upgrade call failed");
+    if (code === "request_in_progress") {
+      const stuck = inProgressStuck(rows, requestId, now());
+      await audit(db, { ...base, action: PLAN_IN_PROGRESS, details: { requestId, kind } });
+      if (stuck)
+        return `${reference}: the platform has reported this ${kind === "link" ? "payment link" : "upgrade"} as still in progress for over ${Math.round(PLAN_IN_PROGRESS_SPAN_MS / 60_000)} minutes. Its outcome is unknown: check the ${record.accountName ?? `account ${record.accountId}`} plan and orders before doing anything else. · نتيجة الطلب غير معروفة؛ تحقّق قبل أي إجراء آخر.`;
+    }
+    if (UNCERTAIN_CODES.has(code)) {
+      return kind === "link"
+        ? `${reference}: the payment link could not be confirmed (${platformMessage(error)}). Send 4 again to re-check the same request safely; it never creates a second link.`
+        : `${reference}: the upgrade could not be confirmed (${platformMessage(error)}). It may or may not have been applied. Send 5 again to re-check the same request safely (your earlier reason is reused; it is never applied twice). · لم يتأكد تطبيق الترقية. أرسل 5 مجددًا للتحقق من نفس الطلب.`;
+    }
+    // A refusal (request_failed included): the next attempt is a new request.
+    await audit(db, { ...base, action: kind === "link" ? PLAN_LINK_FAILED : PLAN_FORCE_FAILED, details: { requestId, code } });
+    if (code === "quote_changed") {
+      const quote = error instanceof PlatformApiError ? error.quote : undefined;
+      if (quote) await audit(db, { ...base, action: PLAN_QUOTE_UPDATED, details: { mode: quote.mode, total: quote.total, kind } });
+      const now = quote ? `now ${MODE_WORDS[quote.mode] ?? quote.mode}, ${formatMoney(quote.total, record.quote.currency)} incl. VAT` : "check the plan options for the new price";
+      return `${reference}: the price or kind of this plan change has changed (${now}), so nothing was done. Reply ${kind === "link" ? "4" : "5 <reason>"} again to proceed at the new quote. · تغيّر السعر أو نوع التغيير؛ ردّ مجددًا للمتابعة بالسعر الجديد.`;
+    }
+    return kind === "link" ? `${reference}: no payment link was sent. ${platformMessage(error)}` : `${reference}: the plan was not upgraded. ${platformMessage(error)}`;
+  }
+
   async function sendPaymentLink(input: PlanActionInput): Promise<string> {
     const { issue } = input;
     const reference = issue.identifier ?? issue.id.slice(0, 8);
-    const state = planUpgradeState(await planUpgradeRows(db, input.companyId, issue.id), issue.id, now());
+    const rows = await planUpgradeRows(db, input.companyId, issue.id);
+    const state = planUpgradeState(rows, issue.id, now());
     const record = state.record;
-    if (!record) return PLAN_ACTION_MESSAGES.notPlanUpgrade;
+    if (!record || !state.expected) return PLAN_ACTION_MESSAGES.notPlanUpgrade;
     if (state.forced || state.paid) return `${reference}: the plan was already upgraded; nothing to send. · تمت ترقية الباقة مسبقًا.`;
     if (state.liveLink)
-      return `${reference}: a payment link was already sent to the customer (${formatMoney(state.liveLink.total, state.liveLink.currency)} incl. VAT, valid until ${state.liveLink.expiresAt.slice(0, 16).replace("T", " ")} UTC). It is still open. · تم إرسال رابط دفع للعميل مسبقًا وما زال صالحًا.`;
+      return `${reference}: a payment link was already sent (${formatMoney(state.liveLink.total, state.liveLink.currency)} incl. VAT, valid until ${state.liveLink.expiresAt.slice(0, 16).replace("T", " ")} UTC). It is still open. · تم إرسال رابط دفع مسبقًا وما زال صالحًا.`;
     const phone = await staffPhoneFor(db, { companyId: input.companyId, userId: input.actorUserId, sender: input.sender });
     if (!phone) return PLAN_ACTION_MESSAGES.noPhone;
     const name = await staffName(db, input.actorUserId);
     const attempt = state.linkAttempt;
     if (!attempt.reuse)
-      await audit(db, { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_LINK_REQUESTED, details: { requestId: attempt.requestId, attempt: attempt.attempt, packageId: record.packageId, pricePeriod: record.pricePeriod } });
+      await audit(db, { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_LINK_REQUESTED, details: { requestId: attempt.requestId, attempt: attempt.attempt, packageId: record.packageId, pricePeriod: record.pricePeriod, expected: state.expected } });
     let link;
     try {
       const client = await platformApi.client(input.companyId);
       link = await planApi(client).paymentLink(record.accountId, {
-        requestId: attempt.requestId, packageId: record.packageId, pricePeriod: record.pricePeriod,
+        requestId: attempt.requestId, packageId: record.packageId, pricePeriod: record.pricePeriod, expected: state.expected,
         actor: { staffId: input.actorUserId, staffName: name, phone },
       });
     } catch (error) {
-      const code = error instanceof PlatformApiError ? error.code : "failed";
-      if (!UNCERTAIN_CODES.has(code))
-        await audit(db, { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_LINK_FAILED, details: { requestId: attempt.requestId, code } });
-      logger.warn({ issueId: issue.id, code }, "plan upgrade payment link failed");
-      if (UNCERTAIN_CODES.has(code))
-        return `${reference}: the payment link could not be confirmed (${platformMessage(error)}). Send 4 again to re-check the same request safely; it never creates a second link.`;
-      return `${reference}: no payment link was sent. ${platformMessage(error)}`;
+      return failure(input, "link", attempt.requestId, rows, record, error);
     }
-    const target = await requestOriginChatTarget(db, { companyId: input.companyId, originId: issue.originId });
-    const text = paymentLinkCustomerText({ reference, url: link.url, packageTitle: link.packageTitle, pricePeriod: link.pricePeriod, total: link.total, currency: link.currency });
+    const delivery = await customerDelivery(db, { companyId: input.companyId, issue, record });
+    const total = formatMoney(link.total, link.currency);
+    const customerText = paymentLinkCustomerText({ reference, url: link.url, packageTitle: link.packageTitle, pricePeriod: link.pricePeriod, total: link.total, currency: link.currency });
+    const staffText = `${reference}: no customer chat is linked for ${record.accountName ?? record.accountId}. Send this payment link to the customer: ${link.url} (${total} incl. VAT, valid for 48 hours).`;
     let published = false;
     await db.transaction(async (tx) => {
-      if (target) {
-        await notifyChatPublicationWork(tx);
-        const rows = await tx
-          .insert(chatPublications)
-          .values({
-            companyId: input.companyId,
-            endpointId: target.endpointId,
-            conversationId: target.conversationId,
-            issueId: target.issueId,
-            // One message per order: repeating 4 (a replayed link) posts nothing new.
-            idempotencyKey: `${PLAN_LINK_KEY_PREFIX}${issue.id}:${link.orderId}`,
-            payload: projectSafeChatPublication({ classification: "external", source: "safe_milestone", text }),
-            state: "pending",
-          })
-          .onConflictDoNothing()
-          .returning({ id: chatPublications.id });
-        published = rows.length > 0;
-      }
+      // One message per order: repeating 4 (a replayed link) posts nothing new.
+      published = await deliverCustomerMessage(tx, { companyId: input.companyId, delivery, idempotencyKey: `${PLAN_LINK_KEY_PREFIX}${issue.id}:${link.orderId}`, customerText, staffText });
       // Never the URL (it opens the payment page) and never a number: only what the watcher needs.
       await audit(tx, {
         companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_LINK_SENT,
         details: {
           requestId: attempt.requestId, orderId: link.orderId, expiresAt: link.expiresAt, status: link.status, amount: link.amount, vat: link.vat,
           total: link.total, currency: link.currency, packageTitle: link.packageTitle, pricePeriod: link.pricePeriod, mode: link.mode,
-          sentByUserId: input.actorUserId, accountId: record.accountId, conversationId: target?.conversationId ?? null, published,
+          sentByUserId: input.actorUserId, accountId: record.accountId,
+          delivery: delivery?.kind === "chat" ? delivery.via : delivery?.kind ?? "none",
+          // A replay may find the message already posted: it still reached its destination.
+          published: delivery !== null,
         },
       });
     });
@@ -523,18 +677,22 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
         logger.warn({ err: error, issueId: issue.id }, "plan upgrade request could not be moved to in progress");
       }
     }
-    const total = formatMoney(link.total, link.currency);
-    if (!target)
-      return `${reference}: the payment link was created (${total} incl. VAT, 48 hours), but the customer's chat could not be found, so it was not sent. Send it from Paperclip or ask the customer to message us again.`;
-    return `${reference}: payment link sent to the customer: ${total} incl. VAT, valid for 48 hours. I'll post here when it is paid or expires. · تم إرسال رابط الدفع للعميل (${total} شامل الضريبة، صالح 48 ساعة).`;
+    void published;
+    if (!delivery)
+      return `${reference}: the payment link was created (${total} incl. VAT, 48 hours), but the customer's chat could not be found, so it was not sent. Send 4 again once the customer has messaged us, or send it from Paperclip.`;
+    if (delivery.kind === "relay")
+      return `${reference}: payment link created (${total} incl. VAT, valid for 48 hours). No customer chat is linked, so it is posted above for you to send to the customer. I'll post here when it is paid or expires.`;
+    const where = delivery.via === "client_group" ? "the customer's group" : "the customer";
+    return `${reference}: payment link sent to ${where}: ${total} incl. VAT, valid for 48 hours. I'll post here when it is paid or expires. · تم إرسال رابط الدفع للعميل (${total} شامل الضريبة، صالح 48 ساعة).`;
   }
 
   async function force(input: PlanActionInput, text: string): Promise<string> {
     const { issue } = input;
     const reference = issue.identifier ?? issue.id.slice(0, 8);
-    const state = planUpgradeState(await planUpgradeRows(db, input.companyId, issue.id), issue.id, now());
+    const rows = await planUpgradeRows(db, input.companyId, issue.id);
+    const state = planUpgradeState(rows, issue.id, now());
     const record = state.record;
-    if (!record) return PLAN_ACTION_MESSAGES.notPlanUpgrade;
+    if (!record || !state.expected) return PLAN_ACTION_MESSAGES.notPlanUpgrade;
     if (state.forced || state.paid) return `${reference}: the plan was already upgraded; nothing was changed. · تمت ترقية الباقة مسبقًا.`;
     // Only staff-approval roles (membership or chat roles), and only when the company turned staff approval on.
     const profile = await platformApi.profile(input.companyId);
@@ -556,7 +714,7 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
       attempt = { ...attempt, reason, payment: parseForcePayment(text) };
       await audit(db, {
         companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_FORCE_REQUESTED,
-        details: { requestId: attempt.requestId, attempt: attempt.attempt, reason: attempt.reason, payment: attempt.payment, packageId: record.packageId, pricePeriod: record.pricePeriod, role: member.role },
+        details: { requestId: attempt.requestId, attempt: attempt.attempt, reason: attempt.reason, payment: attempt.payment, packageId: record.packageId, pricePeriod: record.pricePeriod, expected: state.expected, role: member.role },
       });
     }
     const name = await staffName(db, input.actorUserId);
@@ -564,17 +722,11 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
     try {
       const client = await platformApi.client(input.companyId);
       result = await planApi(client).force(record.accountId, {
-        requestId: attempt.requestId, packageId: record.packageId, pricePeriod: record.pricePeriod,
+        requestId: attempt.requestId, packageId: record.packageId, pricePeriod: record.pricePeriod, expected: state.expected,
         reason: attempt.reason!, payment: attempt.payment, actor: { staffId: input.actorUserId, staffName: name, phone },
       });
     } catch (error) {
-      const code = error instanceof PlatformApiError ? error.code : "failed";
-      if (!UNCERTAIN_CODES.has(code))
-        await audit(db, { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_FORCE_FAILED, details: { requestId: attempt.requestId, code } });
-      logger.warn({ issueId: issue.id, code }, "plan upgrade force failed");
-      if (UNCERTAIN_CODES.has(code))
-        return `${reference}: the upgrade could not be confirmed (${platformMessage(error)}). It may or may not have been applied. Send 5 again to re-check the same request safely (your earlier reason is reused; it is never applied twice). · لم يتأكد تطبيق الترقية. أرسل 5 مجددًا للتحقق من نفس الطلب.`;
-      return `${reference}: the plan was not upgraded. ${platformMessage(error)}`;
+      return failure(input, "force", attempt.requestId, rows, record, error);
     }
     await audit(db, {
       companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_FORCED,
@@ -589,17 +741,19 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
     const recorded = [
       METHOD_LABELS[payment.method].en,
       payment.reference ? `ref ${payment.reference}` : null,
-      payment.amount !== undefined ? formatMoney(payment.amount, payment.currency ?? "SAR") : null,
+      // The platform records 0 when no amount was stated.
+      payment.amount !== undefined ? formatMoney(payment.amount, payment.currency ?? "SAR") : "amount 0 (none stated)",
     ].filter(Boolean).join(", ");
     const openLink = state.liveLink ? " A payment link sent earlier is still open: tell the customer not to pay it." : "";
+    let where: Awaited<ReturnType<typeof closeWithPlanActive>>;
     try {
-      await svc.addComment(issue.id, `${CUSTOMER_REPLY_PREFIX} ${planActiveCustomerReply({ packageTitle: result.packageTitle, pricePeriod: result.pricePeriod, end: result.end })}`, { userId: input.actorUserId });
-      if (!CLOSED.has(issue.status)) await svc.update(issue.id, { status: "done", actorUserId: input.actorUserId, companyGuard: issue.companyId });
+      where = await closeWithPlanActive(db, svc, { companyId: input.companyId, issue, record, actorUserId: input.actorUserId, packageTitle: result.packageTitle, pricePeriod: result.pricePeriod, end: result.end });
     } catch (error) {
       logger.warn({ err: error, issueId: issue.id }, "forced plan upgrade applied but the request could not be closed");
       return `${reference}: upgraded now to ${plan.en} (recorded: ${recorded}), but the request could not be closed: close it in Paperclip so the customer is told.${openLink}`;
     }
-    return `${reference}: upgraded now to ${plan.en}${result.end ? ` until ${result.end}` : ""} (recorded: ${recorded}). The customer is being told and the request is closed.${openLink} · تمت الترقية فورًا إلى ${plan.ar}.`;
+    const told = where === "support_group" ? "The message for the customer is posted here to forward" : where === "client_group" ? "The customer is being told in their group" : "The customer is being told";
+    return `${reference}: upgraded now to ${plan.en}${result.end ? ` until ${result.end}` : ""} (recorded: ${recorded}). ${told} and the request is closed.${openLink} · تمت الترقية فورًا إلى ${plan.ar}.`;
   }
 
   return { sendPaymentLink, force };
@@ -617,18 +771,46 @@ export interface PlanLinkCandidate {
   link: SentLink;
 }
 
-export type PlanLinkSweepResult = { examined: number; paid: number; ended: number; pending: number; failed: number };
+export type PlanLinkSweepResult = { examined: number; paid: number; needsReview: number; ended: number; attemptFailed: number; pending: number; failed: number };
+
+/** What one check of a link leads to. */
+export type PlanLinkOutcome =
+  | { kind: "paid" }
+  | { kind: "needs_review" }
+  /** Unpaid past expiry plus grace: tell the group once, keep watching for a late payment. */
+  | { kind: "ended"; lastState: PlanOrderState }
+  /** A declined payment attempt while the link is still valid: tell the group once. */
+  | { kind: "attempt_failed" }
+  | { kind: "wait" };
 
 /**
- * The paid-link watcher. Every couple of minutes: the links sent in the last
- * 48 hours plus the grace period that have no outcome yet are checked with the
- * orders endpoint (outside any transaction). An outcome is applied in its own
- * transaction under a per-order advisory lock that re-checks the outcome was
- * not already recorded, so restarts and concurrent sweeps act once:
+ * Only paid and needs_review are final. failed (a declined card), expired and
+ * cancelled are re-checked until expiry plus grace, since a checkout opened
+ * before expiry can still complete; after that the link is reported as ended
+ * (once) and still watched until the watch window closes, so a late payment
+ * is reported too.
+ */
+export function planLinkOutcome(state: PlanOrderState, expiresAt: string, now: Date): PlanLinkOutcome {
+  if (state === "paid") return { kind: "paid" };
+  if (state === "needs_review") return { kind: "needs_review" };
+  if (now.getTime() > Date.parse(expiresAt) + PLAN_LINK_GRACE_MS) return { kind: "ended", lastState: state };
+  if (state === "failed") return { kind: "attempt_failed" };
+  return { kind: "wait" };
+}
+
+/**
+ * The paid-link watcher. Every couple of minutes each link sent within the
+ * watch window (48 hours, grace, and a day more) that has no final outcome is
+ * checked with the orders endpoint, outside any transaction. A change is
+ * applied in its own transaction under a per-order advisory lock that
+ * re-checks what was already recorded, so restarts and concurrent sweeps act
+ * once (group notices are also keyed per order):
  *
- *   paid                        the request closes done with "Reply to customer:" (new plan active), group notice
- *   expired / cancelled / failed group notice; the request stays open (4 sends a new link)
- *   still pending after expiry + grace: treated as expired.
+ *   paid          final: the request closes with the customer told the plan is active (once), group notice;
+ *                 a request already closed only gets the group notice
+ *   needs_review  final: paid but not applied; group notice, no customer message, request stays open
+ *   failed        a declined attempt: group notice once, the link stays valid and watched
+ *   unpaid after expiry + grace: group notice once ("ended", reply 4 for a new link); still watched
  */
 export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<PlatformApiConnectionService, "client">; now?: () => Date; batchSize?: number } = {}) {
   const platformApi = deps.platformApi ?? platformApiConnectionService(db);
@@ -668,24 +850,26 @@ export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<Platfo
     return [...open.slice(start), ...open.slice(0, start)].slice(0, batchSize);
   }
 
-  /** Apply one outcome exactly once. Returns false when another sweep already recorded it. */
-  async function resolve(candidate: PlanLinkCandidate, state: Exclude<PlanOrderState, "pending">, order: { end: string | null; packageTitle: SupportLocalizedText; pricePeriod: PricePeriod } | null): Promise<boolean> {
+  /** Apply one outcome once. Returns false when it was already recorded (or nothing to do). */
+  async function apply(candidate: PlanLinkCandidate, outcome: Exclude<PlanLinkOutcome, { kind: "wait" }>, order: { end: string | null; packageTitle: SupportLocalizedText; pricePeriod: PricePeriod } | null): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const { link } = candidate;
     const applied = await db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`plan-upgrade-link:${candidate.companyId}:${link.orderId}`}, 0))`);
-      const [already] = await tx
-        .select({ id: activityLog.id })
+      const recorded = await tx
+        .select({ action: activityLog.action, details: activityLog.details, createdAt: activityLog.createdAt })
         .from(activityLog)
         .where(and(
           eq(activityLog.companyId, candidate.companyId),
           eq(activityLog.entityType, PLAN_UPGRADE_ENTITY),
           eq(activityLog.entityId, candidate.requestIssueId),
-          eq(activityLog.action, PLAN_LINK_RESOLVED),
-          sql`${activityLog.details} ->> 'orderId' = ${link.orderId}`,
-        ))
-        .limit(1);
-      if (already) return false;
+          inArray(activityLog.action, [PLAN_LINK_RESOLVED, PLAN_LINK_ENDED, PLAN_UPGRADE_FILED, PLAN_LINK_ATTEMPT_FAILED]),
+        ));
+      const forOrder = (action: string) => recorded.some((row) => row.action === action && (row.details as { orderId?: unknown } | null)?.orderId === link.orderId);
+      if (forOrder(PLAN_LINK_RESOLVED)) return false;
+      if (outcome.kind === "ended" && forOrder(PLAN_LINK_ENDED)) return false;
+      if (outcome.kind === "attempt_failed" && forOrder(PLAN_LINK_ATTEMPT_FAILED)) return false;
+      const record = parsePlanUpgradeRecord((recorded.filter((row) => row.action === PLAN_UPGRADE_FILED).at(-1)?.details as Record<string, unknown> | null) ?? null);
       const [issue] = await tx
         .select()
         .from(issues)
@@ -693,34 +877,56 @@ export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<Platfo
         .for("update");
       const reference = issue?.identifier ?? candidate.requestIssueId.slice(0, 8);
       const open = issue ? !CLOSED.has(issue.status) : false;
-      await audit(tx, {
-        companyId: candidate.companyId, requestIssueId: candidate.requestIssueId, actorUserId: null, action: PLAN_LINK_RESOLVED,
-        details: { orderId: link.orderId, requestId: link.requestId, state, requestWasOpen: open },
-      }, publications);
-      const plan = planName(order?.packageTitle ?? link.packageTitle, order?.pricePeriod ?? link.pricePeriod);
-      if (state === "paid") {
-        if (issue && open) {
-          // Authored by the team member who sent the link, so the close hook tells the customer once.
-          await issuesSvc.addComment(issue.id, `${CUSTOMER_REPLY_PREFIX} ${planActiveCustomerReply({ packageTitle: order?.packageTitle ?? link.packageTitle, pricePeriod: order?.pricePeriod ?? link.pricePeriod, end: order?.end ?? null })}`, { userId: link.sentByUserId }, {}, tx);
-          await issuesSvc.update(issue.id, { status: "done", actorUserId: link.sentByUserId, companyGuard: candidate.companyId }, tx, publications);
+      const packageTitle = order?.packageTitle ?? link.packageTitle;
+      const pricePeriod = order?.pricePeriod ?? link.pricePeriod;
+      const plan = planName(packageTitle, pricePeriod);
+      const total = formatMoney(link.total, link.currency);
+      const base = { companyId: candidate.companyId, requestIssueId: candidate.requestIssueId, actorUserId: null };
+
+      if (outcome.kind === "paid") {
+        await audit(tx, { ...base, action: PLAN_LINK_RESOLVED, details: { orderId: link.orderId, requestId: link.requestId, state: "paid", requestWasOpen: open } }, publications);
+        let told = "the customer is being told";
+        if (issue && open && record) {
+          // Authored by the team member who sent the link, so the close hook posts it once.
+          const where = await closeWithPlanActive(tx, issuesSvc, { companyId: candidate.companyId, issue, record, actorUserId: link.sentByUserId, packageTitle, pricePeriod, end: order?.end ?? null }, publications);
+          told = where === "support_group" ? "the message for the customer is posted here to forward" : where === "client_group" ? "the customer is being told in their group" : told;
         }
         await recordSupportGroupNotice(tx, {
           companyId: candidate.companyId,
           idempotencyKey: `plan-upgrade-paid:${link.orderId}`,
-          text: open
-            ? `${reference}: the customer paid the payment link (${formatMoney(link.total, link.currency)}). The plan ${plan.en} is active; the customer is being told and the request is closed. · دفع العميل رابط الدفع وتم تفعيل الباقة.`
-            : `${reference}: the customer paid the payment link (${formatMoney(link.total, link.currency)}) after the request was closed. Check the ${plan.en} plan and whether a refund is needed. · دفع العميل الرابط بعد إغلاق الطلب.`,
+          text: issue && open
+            ? `${reference}: the customer paid the payment link (${total}). The plan ${plan.en} is active; ${told} and the request is closed. · دفع العميل رابط الدفع وتم تفعيل الباقة.`
+            : `${reference}: the customer paid the payment link (${total}) after the request was closed. Check the ${plan.en} plan and whether a refund is needed. · دفع العميل الرابط بعد إغلاق الطلب.`,
         });
-      } else {
-        const label = state === "expired" ? { en: "expired without payment", ar: "انتهت صلاحيته دون دفع" }
-          : state === "cancelled" ? { en: "was cancelled", ar: "أُلغي" }
-          : { en: "failed", ar: "فشل" };
+        return true;
+      }
+      if (outcome.kind === "needs_review") {
+        await audit(tx, { ...base, action: PLAN_LINK_RESOLVED, details: { orderId: link.orderId, requestId: link.requestId, state: "needs_review", requestWasOpen: open } }, publications);
         await recordSupportGroupNotice(tx, {
           companyId: candidate.companyId,
-          idempotencyKey: `plan-upgrade-link-ended:${link.orderId}`,
-          text: `${reference}: the payment link for ${plan.en} ${label.en}. The request stays open: reply 4 to its alert to send a new link, or 5 <reason> to upgrade now. · رابط الدفع ${label.ar}. الطلب ما زال مفتوحًا.`,
+          idempotencyKey: `plan-upgrade-review:${link.orderId}`,
+          text: `${reference}: payment received (${total}) but NOT applied: needs review. The plan or the link changed after it was sent, so ${plan.en} was not activated. The customer has not been told anything; the request stays open. · تم استلام الدفع لكن لم تُطبَّق الباقة: يحتاج مراجعة.`,
         });
+        return true;
       }
+      if (outcome.kind === "attempt_failed") {
+        await audit(tx, { ...base, action: PLAN_LINK_ATTEMPT_FAILED, details: { orderId: link.orderId, requestId: link.requestId } }, publications);
+        await recordSupportGroupNotice(tx, {
+          companyId: candidate.companyId,
+          idempotencyKey: `plan-upgrade-link-attempt-failed:${link.orderId}`,
+          text: `${reference}: the customer's last payment attempt for ${plan.en} failed. The link is still valid until ${link.expiresAt.slice(0, 16).replace("T", " ")} UTC; they can try again with it. · فشلت آخر محاولة دفع، والرابط ما زال صالحًا.`,
+        });
+        return true;
+      }
+      await audit(tx, { ...base, action: PLAN_LINK_ENDED, details: { orderId: link.orderId, requestId: link.requestId, lastState: outcome.lastState } }, publications);
+      const why = outcome.lastState === "cancelled" ? { en: "was cancelled", ar: "أُلغي" } : { en: "expired without payment", ar: "انتهت صلاحيته دون دفع" };
+      await recordSupportGroupNotice(tx, {
+        companyId: candidate.companyId,
+        idempotencyKey: `plan-upgrade-link-ended:${link.orderId}`,
+        text: open
+          ? `${reference}: the payment link for ${plan.en} ${why.en}. The request stays open: reply 4 to its alert to send a new link, or 5 <reason> to upgrade now. · رابط الدفع ${why.ar}. الطلب ما زال مفتوحًا.`
+          : `${reference}: the payment link for ${plan.en} ${why.en}. · رابط الدفع ${why.ar}.`,
+      });
       return true;
     });
     for (const publication of publications) publishActivity(publication);
@@ -728,33 +934,34 @@ export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<Platfo
   }
 
   async function sweep(signal?: AbortSignal): Promise<PlanLinkSweepResult> {
-    const result: PlanLinkSweepResult = { examined: 0, paid: 0, ended: 0, pending: 0, failed: 0 };
+    const result: PlanLinkSweepResult = { examined: 0, paid: 0, needsReview: 0, ended: 0, attemptFailed: 0, pending: 0, failed: 0 };
     for (const candidate of await candidates()) {
       if (signal?.aborted) break;
       result.examined += 1;
       try {
         let state: PlanOrderState;
-        let order: Parameters<typeof resolve>[2] = null;
+        let order: Parameters<typeof apply>[2] = null;
         try {
           const client = await platformApi.client(candidate.companyId);
           const answer = await planApi(client).order(candidate.link.accountId, candidate.link.orderId);
           state = answer.state;
           order = { end: answer.end, packageTitle: answer.packageTitle, pricePeriod: answer.pricePeriod };
         } catch (error) {
-          if (error instanceof PlatformApiError && error.code === "order_not_found") state = "failed";
+          // An order the platform no longer shows can never be paid: it ends once expiry plus grace has passed.
+          if (error instanceof PlatformApiError && error.code === "order_not_found") state = "cancelled";
           else throw error;
         }
-        if (state === "pending") {
-          if (now().getTime() <= Date.parse(candidate.link.expiresAt) + PLAN_LINK_GRACE_MS) {
-            result.pending += 1;
-            continue;
-          }
-          state = "expired";
+        const outcome = planLinkOutcome(state, candidate.link.expiresAt, now());
+        if (outcome.kind === "wait") {
+          result.pending += 1;
+          continue;
         }
-        if (await resolve(candidate, state, order)) {
-          if (state === "paid") result.paid += 1;
-          else result.ended += 1;
-        }
+        if (await apply(candidate, outcome, order)) {
+          if (outcome.kind === "paid") result.paid += 1;
+          else if (outcome.kind === "needs_review") result.needsReview += 1;
+          else if (outcome.kind === "ended") result.ended += 1;
+          else result.attemptFailed += 1;
+        } else result.pending += 1;
       } catch (error) {
         result.failed += 1;
         logger.warn({ err: error instanceof PlatformApiError ? { code: error.code } : error, requestIssueId: candidate.requestIssueId }, "plan upgrade link check failed");
@@ -763,5 +970,5 @@ export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<Platfo
     return result;
   }
 
-  return { sweep, candidates, resolve };
+  return { sweep, candidates, apply };
 }

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const issues = vi.hoisted(() => ({ update: vi.fn(), addComment: vi.fn() }));
 const activity = vi.hoisted(() => ({ logActivity: vi.fn(), publishActivity: vi.fn() }));
-const notices = vi.hoisted(() => ({ recordSupportGroupNotice: vi.fn() }));
+const notices = vi.hoisted(() => ({ recordSupportGroupNotice: vi.fn(), supportGroupConversation: vi.fn() }));
 const origin = vi.hoisted(() => ({ requestOriginChatTarget: vi.fn() }));
 vi.mock("../issues.js", () => ({ issueService: () => issues }));
 vi.mock("../activity-log.js", () => activity);
@@ -13,6 +13,7 @@ vi.mock("../../middleware/logger.js", () => ({ logger: { warn: vi.fn(), info: vi
 
 const {
   PLAN_FORCE_FAILED, PLAN_FORCE_REQUESTED, PLAN_FORCED, PLAN_LINK_FAILED, PLAN_LINK_REQUESTED, PLAN_LINK_RESOLVED, PLAN_LINK_SENT, PLAN_UPGRADE_FILED,
+  PLAN_LINK_ENDED, PLAN_LINK_ATTEMPT_FAILED, PLAN_QUOTE_UPDATED, PLAN_IN_PROGRESS, planLinkOutcome,
   PLAN_ACTION_MESSAGES, parseForcePayment, paymentLinkCustomerText, planActiveCustomerReply, planRequestId, planUpgradeActions, planUpgradeLinkWatcher, planUpgradeState,
 } = await import("./plan-upgrades.js");
 const { PlatformApiError, resolvePlatformProfile } = await import("./platform-api.js");
@@ -21,7 +22,7 @@ const { projectSafeChatPublication } = await import("../chat-publication-project
 const REQUEST = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const NOW = new Date("2026-12-01T12:00:00Z");
 const RECORD = {
-  requestIssueId: REQUEST, accountId: "48", accountName: "Test Academy", conversationId: "conv-1", packageId: 7, pricePeriod: "yearly",
+  requestIssueId: REQUEST, accountId: "48", accountName: "Test Academy", conversationId: "conv-1", packageId: 7, pricePeriod: "yearly", origin: "customer",
   quote: { current: { title: { en: "Basic", ar: "أساسية" }, pricePeriod: "monthly", end: "2030-01-24" }, target: { title: { en: "Pro", ar: "احترافية" }, pricePeriod: "yearly" }, mode: "upgrade", amount: 900, vat: 135, total: 1035, currency: "SAR", start: "2026-12-01", end: "2030-01-24" },
 };
 const LINK_BODY = {
@@ -74,7 +75,12 @@ function platform(responses: Array<{ status: number; body: unknown } | Error>, o
     const next = responses.shift();
     if (!next) throw new PlatformApiError("unavailable");
     if (next instanceof Error) throw next;
-    if (next.status >= 400) throw new PlatformApiError((next.body as { error: never }).error, next.status);
+    if (next.status >= 400) {
+      const error = new PlatformApiError((next.body as { error: never }).error, next.status);
+      const quote = (next.body as { quote?: { mode: string; total: number } }).quote;
+      if (quote) error.quote = quote;
+      throw error;
+    }
     return next.body;
   });
   return { platformApi: { client: vi.fn(async () => ({ profile, planRequest }) as never), profile: vi.fn(async () => profile) }, requests };
@@ -90,6 +96,7 @@ beforeEach(() => {
   activity.publishActivity.mockReset();
   notices.recordSupportGroupNotice.mockReset().mockResolvedValue(true);
   origin.requestOriginChatTarget.mockReset().mockResolvedValue({ endpointId: "ep-1", conversationId: "conv-9", issueId: "chat-9" });
+  notices.supportGroupConversation.mockReset().mockResolvedValue({ id: "conv-client", endpointId: "ep-wa", issueId: "chat-client" });
 });
 
 const logged = (action: string) => activity.logActivity.mock.calls.map((call) => call[1]).filter((entry) => entry.action === action);
@@ -174,12 +181,12 @@ describe("4: payment link", () => {
     const { db, inserted } = fakeDb([[filed()], [{ name: "Sara" }]]);
     const { platformApi, requests } = platform([{ status: 201, body: LINK_BODY }]);
     const reply = await planUpgradeActions(db, { platformApi, now: () => NOW }).sendPaymentLink({ companyId: "co-1", issue: ISSUE, actorUserId: "staff-1", sender: WA_SENDER, endpointSetup: null });
-    expect(requests[0]).toMatchObject({ method: "POST", suffix: "/plan-upgrade/payment-link", body: { requestId: planRequestId(REQUEST, "link", 0), packageId: 7, pricePeriod: "yearly", actor: { kind: "staff", staffId: "staff-1", staffName: "Sara", phone: "966500000001" } } });
+    expect(requests[0]).toMatchObject({ method: "POST", suffix: "/plan-upgrade/payment-link", body: { requestId: planRequestId(REQUEST, "link", 0), packageId: 7, pricePeriod: "yearly", expectedMode: "upgrade", expectedTotal: 1035, actor: { kind: "staff", staffId: "staff-1", staffName: "Sara", phone: "966500000001" } } });
     expect(inserted).toHaveLength(1);
     expect(inserted[0]).toMatchObject({ conversationId: "conv-9", issueId: "chat-9", idempotencyKey: `plan-upgrade-link:${REQUEST}:991` });
     expect(JSON.stringify(inserted[0]!.payload)).toContain(LINK_BODY.url);
     const sent = logged(PLAN_LINK_SENT)[0];
-    expect(sent.details).toMatchObject({ orderId: "991", sentByUserId: "staff-1", accountId: "48", published: true });
+    expect(sent.details).toMatchObject({ orderId: "991", sentByUserId: "staff-1", accountId: "48", published: true, delivery: "origin" });
     expect(JSON.stringify(sent.details)).not.toContain("plan-pay");
     expect(JSON.stringify(activity.logActivity.mock.calls)).not.toContain("966500000001");
     expect(issues.update).toHaveBeenCalledWith(REQUEST, expect.objectContaining({ status: "in_progress", assigneeUserId: "staff-1", assigneeAgentId: null }));
@@ -260,7 +267,7 @@ describe("5: force", () => {
     const { platformApi, requests } = platform([{ status: 201, body: FORCED_BODY }]);
     const reply = await planUpgradeActions(db, { platformApi, staff: approver, now: () => NOW })
       .force({ companyId: "co-1", issue: ISSUE, actorUserId: "staff-1", sender: WA_SENDER, endpointSetup: null }, "bank transfer ref TX9 1035 SAR call me on 0501234567");
-    expect(requests[0]).toMatchObject({ suffix: "/plan-upgrade/force", body: { requestId: planRequestId(REQUEST, "force", 0), packageId: 7, pricePeriod: "yearly", payment: { method: "bank_transfer", reference: "TX9", amount: 1035, currency: "SAR" } } });
+    expect(requests[0]).toMatchObject({ suffix: "/plan-upgrade/force", body: { requestId: planRequestId(REQUEST, "force", 0), packageId: 7, pricePeriod: "yearly", expectedMode: "upgrade", expectedTotal: 1035, payment: { method: "bank_transfer", reference: "TX9", amount: 1035, currency: "SAR" } } });
     const body = requests[0]!.body as { reason: string };
     expect(body.reason).toContain("bank transfer");
     expect(body.reason).not.toContain("0501234567");
@@ -292,13 +299,29 @@ describe("5: force", () => {
   });
 });
 
+describe("link outcomes", () => {
+  const expires = "2026-12-03T10:00:00.000Z";
+  it("treat only paid and needs_review as final, and re-check the rest until expiry plus grace", () => {
+    expect(planLinkOutcome("paid", expires, new Date("2026-12-10T00:00:00Z"))).toEqual({ kind: "paid" });
+    expect(planLinkOutcome("needs_review", expires, NOW)).toEqual({ kind: "needs_review" });
+    expect(planLinkOutcome("failed", expires, NOW)).toEqual({ kind: "attempt_failed" });
+    expect(planLinkOutcome("expired", expires, NOW)).toEqual({ kind: "wait" });
+    expect(planLinkOutcome("cancelled", expires, new Date("2026-12-03T11:59:00Z"))).toEqual({ kind: "wait" });
+    expect(planLinkOutcome("pending", expires, new Date("2026-12-03T12:01:00Z"))).toEqual({ kind: "ended", lastState: "pending" });
+    expect(planLinkOutcome("failed", expires, new Date("2026-12-03T12:01:00Z"))).toEqual({ kind: "ended", lastState: "failed" });
+  });
+});
+
 describe("paid-link watcher", () => {
   const candidateRow = { companyId: "co-1", entityId: REQUEST, details: sentLink(planRequestId(REQUEST, "link", 0)).details };
   const order = (state: string) => ({ status: 200, body: { orderId: 991, state, packageTitle: { ar: "احترافية", en: "Pro" }, pricePeriod: "yearly", end: "2030-01-24" } });
+  const openIssue = [{ ...(ISSUE as object), status: "in_progress" }];
+  // Selects: candidates (sent, resolved); apply (recorded rows for the request, the request row).
+  const sweep = (selects: unknown[][], state: string, now = NOW) =>
+    planUpgradeLinkWatcher(fakeDb(selects).db, { platformApi: platform([order(state)]).platformApi, now: () => now }).sweep();
 
   it("closes a paid request once, as the member who sent the link, and tells the group", async () => {
-    // candidates: sent rows, resolved rows; resolve: already-resolved check, issue row.
-    const { db, executed } = fakeDb([[candidateRow], [], [], [{ ...(ISSUE as object), status: "in_progress" }]]);
+    const { db, executed } = fakeDb([[candidateRow], [], [filed()], openIssue]);
     const result = await planUpgradeLinkWatcher(db, { platformApi: platform([order("paid")]).platformApi, now: () => NOW }).sweep();
     expect(result).toMatchObject({ examined: 1, paid: 1 });
     expect(executed).toHaveLength(1);
@@ -309,26 +332,65 @@ describe("paid-link watcher", () => {
   });
 
   it("does nothing when another sweep already recorded the outcome", async () => {
-    const { db } = fakeDb([[candidateRow], [], [{ id: "already" }]]);
-    const result = await planUpgradeLinkWatcher(db, { platformApi: platform([order("paid")]).platformApi, now: () => NOW }).sweep();
+    const result = await sweep([[candidateRow], [], [filed(), row(PLAN_LINK_RESOLVED, { orderId: "991", state: "paid" })]], "paid");
     expect(result.paid).toBe(0);
     expect(issues.update).not.toHaveBeenCalled();
     expect(notices.recordSupportGroupNotice).not.toHaveBeenCalled();
   });
 
-  it("skips links whose outcome is recorded, and waits on a pending link until expiry plus grace", async () => {
+  it("skips links with a final outcome, and waits on pending, expired or cancelled links until expiry plus grace", async () => {
     const done = fakeDb([[candidateRow], [{ details: { orderId: "991" } }]]);
     expect((await planUpgradeLinkWatcher(done.db, { platformApi: platform([]).platformApi, now: () => NOW }).sweep()).examined).toBe(0);
-    const waiting = fakeDb([[candidateRow], []]);
-    expect(await planUpgradeLinkWatcher(waiting.db, { platformApi: platform([order("pending")]).platformApi, now: () => NOW }).sweep()).toMatchObject({ pending: 1, ended: 0 });
+    for (const state of ["pending", "expired", "cancelled"])
+      expect(await sweep([[candidateRow], []], state)).toMatchObject({ pending: 1, ended: 0 });
+    expect(logged(PLAN_LINK_RESOLVED)).toHaveLength(0);
+    expect(notices.recordSupportGroupNotice).not.toHaveBeenCalled();
   });
 
-  it("treats a link still pending after expiry plus grace as expired", async () => {
-    const { db } = fakeDb([[candidateRow], [], [], [{ ...(ISSUE as object), status: "in_progress" }]]);
-    const result = await planUpgradeLinkWatcher(db, { platformApi: platform([order("pending")]).platformApi, now: () => new Date("2026-12-03T12:30:00Z") }).sweep();
+  it("reports a declined attempt once while the link stays valid and watched", async () => {
+    const result = await sweep([[candidateRow], [], [filed()], openIssue], "failed");
+    expect(result.attemptFailed).toBe(1);
+    expect(logged(PLAN_LINK_RESOLVED)).toHaveLength(0);
+    expect(logged(PLAN_LINK_ATTEMPT_FAILED)).toHaveLength(1);
+    const notice = notices.recordSupportGroupNotice.mock.calls[0]![1];
+    expect(notice.text).toMatch(/last payment attempt for Pro \(yearly\) failed/);
+    expect(notice.text).toMatch(/still valid until 2026-12-03 10:00 UTC/);
+    expect(notice.text).not.toMatch(/reply 4/i);
+    expect(issues.update).not.toHaveBeenCalled();
+    notices.recordSupportGroupNotice.mockClear();
+    const again = await sweep([[candidateRow], [], [filed(), row(PLAN_LINK_ATTEMPT_FAILED, { orderId: "991" })], openIssue], "failed");
+    expect(again.attemptFailed).toBe(0);
+    expect(notices.recordSupportGroupNotice).not.toHaveBeenCalled();
+  });
+
+  it("reports an unpaid link as ended after expiry plus grace, once, and keeps the request open", async () => {
+    const late = new Date("2026-12-03T13:00:00Z");
+    const result = await sweep([[candidateRow], [], [filed()], openIssue], "expired", late);
     expect(result.ended).toBe(1);
-    expect(logged(PLAN_LINK_RESOLVED)[0].details).toMatchObject({ state: "expired" });
-    expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ idempotencyKey: "plan-upgrade-link-ended:991" }));
+    expect(logged(PLAN_LINK_ENDED)[0].details).toMatchObject({ orderId: "991", lastState: "expired" });
+    expect(logged(PLAN_LINK_RESOLVED)).toHaveLength(0);
+    expect(issues.update).not.toHaveBeenCalled();
+    expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ idempotencyKey: "plan-upgrade-link-ended:991", text: expect.stringMatching(/expired without payment.*reply 4/) }));
+    notices.recordSupportGroupNotice.mockClear();
+    expect((await sweep([[candidateRow], [], [filed(), row(PLAN_LINK_ENDED, { orderId: "991" })], openIssue], "pending", late)).ended).toBe(0);
+    expect(notices.recordSupportGroupNotice).not.toHaveBeenCalled();
+  });
+
+  it("still closes the request and tells the customer when a link reported as ended is paid late", async () => {
+    const late = new Date("2026-12-04T09:00:00Z");
+    const result = await sweep([[candidateRow], [], [filed(), row(PLAN_LINK_ENDED, { orderId: "991", lastState: "expired" })], openIssue], "paid", late);
+    expect(result.paid).toBe(1);
+    expect(issues.addComment).toHaveBeenCalledWith(REQUEST, expect.stringMatching(/^Reply to customer: /), { userId: "staff-1" }, {}, expect.anything());
+    expect(issues.update).toHaveBeenCalledWith(REQUEST, expect.objectContaining({ status: "done" }), expect.anything(), expect.any(Array));
+  });
+
+  it("treats needs_review as final: group told payment was received but not applied, customer told nothing", async () => {
+    const result = await sweep([[candidateRow], [], [filed()], openIssue], "needs_review");
+    expect(result.needsReview).toBe(1);
+    expect(logged(PLAN_LINK_RESOLVED)[0].details).toMatchObject({ state: "needs_review" });
+    expect(issues.addComment).not.toHaveBeenCalled();
+    expect(issues.update).not.toHaveBeenCalled();
+    expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ idempotencyKey: "plan-upgrade-review:991", text: expect.stringMatching(/payment received .* but NOT applied: needs review/) }));
   });
 
   it("checks every open link across sweeps when there are more than one batch", async () => {
@@ -339,20 +401,78 @@ describe("paid-link watcher", () => {
     expect(new Set([...first, ...second])).toEqual(new Set(["1", "2", "3"]));
   });
 
-  it("tells the group about an ended link and leaves the request open", async () => {
-    const { db } = fakeDb([[candidateRow], [], [], [{ ...(ISSUE as object), status: "in_progress" }]]);
-    const late = new Date("2026-12-03T13:00:00Z");
-    const result = await planUpgradeLinkWatcher(db, { platformApi: platform([order("expired")]).platformApi, now: () => late }).sweep();
-    expect(result.ended).toBe(1);
-    expect(issues.update).not.toHaveBeenCalled();
-    expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ idempotencyKey: "plan-upgrade-link-ended:991", text: expect.stringMatching(/expired without payment/) }));
-  });
-
-  it("only notifies the group when a link is paid after the request was closed", async () => {
-    const { db } = fakeDb([[candidateRow], [], [], [{ ...(ISSUE as object), status: "cancelled" }]]);
-    await planUpgradeLinkWatcher(db, { platformApi: platform([order("paid")]).platformApi, now: () => NOW }).sweep();
+  it("only notifies the group when a link is paid after the request was closed (also after expiry)", async () => {
+    await sweep([[candidateRow], [], [filed()], [{ ...(ISSUE as object), status: "cancelled" }]], "paid", new Date("2026-12-04T09:00:00Z"));
     expect(issues.addComment).not.toHaveBeenCalled();
     expect(issues.update).not.toHaveBeenCalled();
     expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ text: expect.stringMatching(/after the request was closed/) }));
+  });
+});
+
+describe("quote changes and stuck requests", () => {
+  const input = { companyId: "co-1", issue: ISSUE, actorUserId: "staff-1", sender: WA_SENDER, endpointSetup: null };
+
+  it("reports a changed quote with the new mode and total, and expects it on the next attempt", async () => {
+    const { db } = fakeDb([[filed()], [{ name: "Sara" }]]);
+    const { platformApi } = platform([{ status: 409, body: { error: "quote_changed", quote: { mode: "renew", total: 1200 } } }]);
+    const reply = await planUpgradeActions(db, { platformApi, now: () => NOW }).sendPaymentLink(input);
+    expect(reply).toMatch(/changed \(now renewal, 1200.00 SAR incl. VAT\)/);
+    expect(reply).toMatch(/Reply 4 again/);
+    expect(logged(PLAN_QUOTE_UPDATED)[0].details).toMatchObject({ mode: "renew", total: 1200 });
+    expect(logged(PLAN_LINK_FAILED)).toHaveLength(1);
+    const first = planRequestId(REQUEST, "link", 0);
+    const next = planUpgradeState([filed(), row(PLAN_LINK_REQUESTED, { requestId: first, attempt: 0 }), row(PLAN_LINK_FAILED, { requestId: first, code: "quote_changed" }), row(PLAN_QUOTE_UPDATED, { mode: "renew", total: 1200 })], REQUEST, NOW);
+    expect(next.expected).toEqual({ mode: "renew", total: 1200 });
+    expect(next.linkAttempt).toMatchObject({ attempt: 1, reuse: false });
+  });
+
+  it("stops retrying silently after repeated in-progress answers over ten minutes", async () => {
+    const first = planRequestId(REQUEST, "link", 0);
+    const earlier = [filed(), row(PLAN_LINK_REQUESTED, { requestId: first, attempt: 0 }),
+      row(PLAN_IN_PROGRESS, { requestId: first }, "2026-12-01T11:45:00Z"), row(PLAN_IN_PROGRESS, { requestId: first }, "2026-12-01T11:50:00Z")];
+    const stuck = fakeDb([earlier, [{ name: "Sara" }]]);
+    const reply = await planUpgradeActions(stuck.db, { platformApi: platform([{ status: 409, body: { error: "request_in_progress" } }]).platformApi, now: () => NOW }).sendPaymentLink(input);
+    expect(reply).toMatch(/outcome is unknown/);
+    const fresh = fakeDb([earlier.slice(0, 3), [{ name: "Sara" }]]);
+    const quiet = await planUpgradeActions(fresh.db, { platformApi: platform([{ status: 409, body: { error: "request_in_progress" } }]).platformApi, now: () => NOW }).sendPaymentLink(input);
+    expect(quiet).toMatch(/could not be confirmed/);
+  });
+
+  it("treats request_failed as a refusal that allows a new attempt", async () => {
+    const { db } = fakeDb([[filed()], [{ name: "Sara" }]]);
+    await planUpgradeActions(db, { platformApi: platform([{ status: 409, body: { error: "request_failed" } }]).platformApi, now: () => NOW }).sendPaymentLink(input);
+    expect(logged(PLAN_LINK_FAILED)[0].details).toMatchObject({ code: "request_failed" });
+  });
+});
+
+describe("staff-filed requests", () => {
+  const staffFiled = () => row(PLAN_UPGRADE_FILED, { ...RECORD, origin: "staff", conversationId: "staff-dm" });
+  const input = { companyId: "co-1", issue: ISSUE, actorUserId: "staff-1", sender: WA_SENDER, endpointSetup: null };
+
+  it("send the payment link to the account's client group, never the staff chat", async () => {
+    const { db, inserted } = fakeDb([[staffFiled()], [{ name: "Sara" }], [{ id: "res-client", endpointId: "ep-wa" }]]);
+    const reply = await planUpgradeActions(db, { platformApi: platform([{ status: 201, body: LINK_BODY }]).platformApi, now: () => NOW }).sendPaymentLink(input);
+    expect(origin.requestOriginChatTarget).not.toHaveBeenCalled();
+    expect(inserted[0]).toMatchObject({ conversationId: "conv-client", issueId: "chat-client" });
+    expect(reply).toMatch(/sent to the customer's group/);
+  });
+
+  it("post the link in the support group for staff to forward when the account has no client group", async () => {
+    const { db, inserted } = fakeDb([[staffFiled()], [{ name: "Sara" }], []]);
+    const reply = await planUpgradeActions(db, { platformApi: platform([{ status: 201, body: LINK_BODY }]).platformApi, now: () => NOW }).sendPaymentLink(input);
+    expect(inserted).toHaveLength(0);
+    expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ idempotencyKey: `plan-upgrade-link:${REQUEST}:991`, text: expect.stringMatching(/Send this payment link to the customer: https:\/\/pay\.example\.com/) }));
+    expect(reply).toMatch(/posted above for you to send/);
+  });
+
+  it("tell the customer the plan is active in their client group, and the filing team member in their chat", async () => {
+    const approver = vi.fn().mockResolvedValue({ userId: "staff-1", name: "Sara", role: "support" });
+    const { db, inserted } = fakeDb([[staffFiled()], [{ name: "Sara" }], [{ id: "res-client", endpointId: "ep-wa" }]]);
+    const reply = await planUpgradeActions(db, { platformApi: platform([{ status: 201, body: FORCED_BODY }]).platformApi, staff: approver, now: () => NOW }).force(input, "waived by owner");
+    expect(inserted[0]).toMatchObject({ conversationId: "conv-client", idempotencyKey: `plan-upgrade-active:${REQUEST}` });
+    expect(JSON.stringify(inserted[0]!.payload)).toContain("Pro (yearly)");
+    expect(issues.addComment).toHaveBeenCalledWith(REQUEST, expect.stringMatching(/^Reply to customer: The new plan Pro \(yearly\) is active for Test Academy.*told in their group/), { userId: "staff-1" });
+    expect(reply).toMatch(/told in their group/);
+    expect(reply).toMatch(/amount 0 \(none stated\)/);
   });
 });

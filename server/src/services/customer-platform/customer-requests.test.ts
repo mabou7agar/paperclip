@@ -209,7 +209,7 @@ describe("plan upgrade requests", () => {
     expect(input.description).toContain("Current plan: Basic (monthly), until 2030-01-24");
     expect(input.description).toContain("reply 4 to its alert");
     expect(planRecords.recordPlanUpgradeFiled).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      record: expect.objectContaining({ requestIssueId: "new-issue", accountId: "48", packageId: 7, pricePeriod: "yearly", conversationId: "conv-1", quote: expect.objectContaining({ total: 1035, mode: "upgrade" }) }),
+      record: expect.objectContaining({ requestIssueId: "new-issue", origin: "customer", accountId: "48", packageId: 7, pricePeriod: "yearly", conversationId: "conv-1", quote: expect.objectContaining({ total: 1035, mode: "upgrade" }) }),
     }));
     const [, alert] = supportGroup.recordSupportGroupAlert.mock.calls[0]!;
     expect(alert.alert).toMatchObject({ kind: "plan_upgrade", plan: { total: 1035, target: { title: { en: "Pro" } } } });
@@ -236,5 +236,6 @@ describe("plan upgrade requests", () => {
     await customerRequestService(dbWithCount(0), { platformApi: api }).file(staff, { kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly", accountId: "48" }, sender, { en: "academy" });
     expect(planRequest).toHaveBeenCalledWith("GET", "48", "/plan");
     expect(issues.create.mock.calls[0]![1].title).toBe("[Test Academy] Plan upgrade: Pro (yearly)");
+    expect(planRecords.recordPlanUpgradeFiled).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ record: expect.objectContaining({ origin: "staff" }) }));
   });
 });
