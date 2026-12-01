@@ -451,6 +451,8 @@ When the executor finishes work, move the source issue to `in_review`. Paperclip
 - approve/sign off with `PATCH /api/issues/:issueId` using `{ "status": "done", "comment": "Approved: ..." }`
 - request changes with `PATCH /api/issues/:issueId` using `{ "status": "in_progress", "comment": "Changes requested: ..." }`
 
+After changes are requested, the executor resubmits with `in_review` (or `done`). Paperclip normally resumes at the stage that requested changes and prefers the same participant. If a stage earlier in policy order is still missing from `executionState.completedStageIds` — for example a review stage inserted after the changes request — that earlier stage runs first, with its participant selected as on a first submission (explicit assignee first, never the executor), and the requesting stage follows once it is approved. Completed stages are not re-run, and the resubmit keeps decisions, `completedStageIds` and review-round counters unchanged.
+
 Agent heartbeat implementations should follow the Paperclip skill's **Execution-policy review/approval wakes** procedure when they are assigned as the active gate participant.
 
 Do not model cross-agent review gates as bridge child issues, freeform comments, ad-hoc `request_confirmation` cards, responder fields, mention grants, or broadened comment/interaction authorization. Those workarounds either split the audit trail away from the source issue or loosen authorization around who may decide. The native execution-stage path keeps the gate, reviewer authority, return assignee, decision row, wake behavior, and audit history on the issue that is actually being reviewed.

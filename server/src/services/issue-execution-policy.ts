@@ -1152,19 +1152,26 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
-  let pendingStage =
-    existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
-      ? currentStage
-      : nextPendingStage(input.policy, existingState);
+  // A resubmit after changes requested resumes at the requesting stage, unless
+  // a stage earlier in policy order is still incomplete (e.g. a review stage
+  // inserted after the changes request). That stage runs first, so approving
+  // the requesting stage cannot close the issue past an unrun review.
+  const resumingStage = existingState?.status === CHANGES_REQUESTED_STATUS ? currentStage : null;
+  const firstIncompleteStage = nextPendingStage(input.policy, existingState);
+  const resumesEarlierStage = Boolean(resumingStage && firstIncompleteStage &&
+    input.policy.stages.indexOf(firstIncompleteStage) < input.policy.stages.indexOf(resumingStage));
+  let pendingStage = resumingStage && !resumesEarlierStage ? resumingStage : firstIncompleteStage;
   if (!pendingStage) return { patch };
 
+  // The requesting stage's participant is preferred only on that same stage.
+  const preferredParticipant = (stage: IssueExecutionStage) =>
+    existingState?.status === CHANGES_REQUESTED_STATUS && (!resumesEarlierStage || stage.id === resumingStage?.id)
+      ? explicitAssignee ?? existingState.currentParticipant ?? null
+      : explicitAssignee;
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
-    preferred:
-      existingState?.status === CHANGES_REQUESTED_STATUS
-        ? explicitAssignee ?? existingState.currentParticipant ?? null
-        : explicitAssignee,
+    preferred: preferredParticipant(pendingStage),
     exclude: returnAssignee,
   });
   while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
@@ -1186,10 +1193,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       return { patch };
     }
     participant = selectStageParticipant(pendingStage, {
-      preferred:
-        existingState?.status === CHANGES_REQUESTED_STATUS
-          ? explicitAssignee ?? existingState.currentParticipant ?? null
-          : explicitAssignee,
+      preferred: preferredParticipant(pendingStage),
       exclude: returnAssignee,
     });
   }

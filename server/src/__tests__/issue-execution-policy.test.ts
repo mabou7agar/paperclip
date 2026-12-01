@@ -1546,6 +1546,205 @@ describe("issue execution policy transitions", () => {
     });
   });
 
+  describe("resubmit after changes requested resumes at the first incomplete stage", () => {
+    // Review (completed) → inserted review → approval (requested changes). The
+    // inserted stage lists the approver too, so a carried-over preference for
+    // the requesting stage's participant would be visible.
+    const decisionId = "44444444-4444-4444-8444-444444444444";
+
+    function insertedStagePolicy() {
+      return makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        {
+          type: "review",
+          participants: [
+            { type: "agent", agentId: ctoAgentId },
+            { type: "user", userId: ctoUserId },
+          ],
+        },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ]);
+    }
+
+    function changesRequestedAt(policy: IssueExecutionPolicy, completedStageIds: string[]): IssueExecutionState {
+      return {
+        status: "changes_requested",
+        currentStageId: policy.stages[2].id,
+        currentStageIndex: 2,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", agentId: null, userId: ctoUserId },
+        returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+        reviewRequest: null,
+        completedStageIds,
+        lastDecisionId: decisionId,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 2,
+      };
+    }
+
+    function resubmit(policy: IssueExecutionPolicy, state: IssueExecutionState, requestedStatus: "in_review" | "done") {
+      return applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: state,
+        },
+        policy,
+        requestedStatus,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "Addressed the requested changes",
+      });
+    }
+
+    it("routes to an earlier inserted stage and keeps completed stages and counters (T1)", () => {
+      const policy = insertedStagePolicy();
+      const result = resubmit(policy, changesRequestedAt(policy, [policy.stages[0].id]), "in_review");
+
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeAgentId).toBe(ctoAgentId);
+      expect(result.patch.assigneeUserId).toBeNull();
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[1].id,
+        currentStageIndex: 1,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        completedStageIds: [policy.stages[0].id],
+        changesRequestedCount: 2,
+        lastDecisionId: decisionId,
+        lastDecisionOutcome: "changes_requested",
+      });
+      expect(result.decision).toBeUndefined();
+    });
+
+    it("routes on to the requesting stage after the inserted stage is approved, without completing (T2)", () => {
+      const policy = insertedStagePolicy();
+      const resubmitted = resubmit(policy, changesRequestedAt(policy, [policy.stages[0].id]), "in_review");
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: ctoAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: resubmitted.patch.executionState as IssueExecutionState,
+        },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: ctoAgentId },
+        commentBody: "Inserted review approved",
+      });
+
+      expect(result.decision).toMatchObject({ stageId: policy.stages[1].id, outcome: "approved" });
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeUserId).toBe(ctoUserId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[2].id,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: ctoUserId },
+        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+      });
+    });
+
+    it("still resumes at the requesting stage with the same participant when no earlier stage is incomplete (T3)", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        {
+          type: "approval",
+          participants: [
+            { type: "user", userId: boardUserId },
+            { type: "user", userId: ctoUserId },
+          ],
+        },
+      ]);
+      const result = resubmit(policy, {
+        status: "changes_requested",
+        currentStageId: policy.stages[1].id,
+        currentStageIndex: 1,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", agentId: null, userId: ctoUserId },
+        returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [policy.stages[0].id],
+        lastDecisionId: decisionId,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 1,
+      }, "in_review");
+
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeUserId).toBe(ctoUserId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[1].id,
+        currentParticipant: { type: "user", userId: ctoUserId },
+        completedStageIds: [policy.stages[0].id],
+        changesRequestedCount: 1,
+      });
+    });
+
+    it("does not re-run completed stages before the requesting stage (T4)", () => {
+      const policy = insertedStagePolicy();
+      const result = resubmit(
+        policy,
+        changesRequestedAt(policy, [policy.stages[0].id, policy.stages[1].id]),
+        "in_review",
+      );
+
+      expect(result.patch.assigneeUserId).toBe(ctoUserId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[2].id,
+        currentParticipant: { type: "user", userId: ctoUserId },
+        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+        changesRequestedCount: 2,
+      });
+    });
+
+    it("enters the earlier incomplete stage on a done resubmit and does not close the issue (T5)", () => {
+      const policy = insertedStagePolicy();
+      const result = resubmit(policy, changesRequestedAt(policy, [policy.stages[0].id]), "done");
+
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeAgentId).toBe(ctoAgentId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[1].id,
+        completedStageIds: [policy.stages[0].id],
+        changesRequestedCount: 2,
+      });
+      expect(result.decision).toBeUndefined();
+    });
+
+    it("honors an explicit assignee on the earlier stage", () => {
+      const policy = insertedStagePolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: changesRequestedAt(policy, [policy.stages[0].id]),
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: { assigneeUserId: ctoUserId },
+        actor: { agentId: coderAgentId },
+        commentBody: "Addressed the requested changes",
+      });
+
+      expect(result.patch.assigneeUserId).toBe(ctoUserId);
+      expect(result.patch.executionState).toMatchObject({
+        currentStageId: policy.stages[1].id,
+        currentParticipant: { type: "user", userId: ctoUserId },
+      });
+    });
+  });
+
   describe("user participants", () => {
     it("handles user-type reviewer participant correctly", () => {
       const policy = makePolicy([
