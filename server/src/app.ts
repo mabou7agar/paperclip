@@ -658,8 +658,8 @@ export async function createApp(
   // customer and staff tools agents reach over MCP.
   const databaseConnections = databaseConnectionService(db);
   const customerDbQueries = customerDbQueryService(db, { connections: databaseConnections });
-  const customerRequests = customerRequestService(db, { heartbeat: connectionIntentHeartbeat });
   const platformApiConnection = platformApiConnectionService(db);
+  const customerRequests = customerRequestService(db, { heartbeat: connectionIntentHeartbeat, platformApi: platformApiConnection });
   const accountActions = accountActionService(db, { connections: databaseConnections, queries: customerDbQueries, platformApi: platformApiConnection });
   app.use(customerDbSidecarCallbackRoutes({ connections: databaseConnections }));
   if (optionalCustomerDbSidecarConfig()) void databaseConnections.pushAll("startup");

@@ -282,6 +282,7 @@ export {
   companyPlatformApiConnections,
   type PlatformApiProfile,
   type PlatformStaffApproval,
+  type PlatformPlanChanges,
   type PlatformActionDefinition,
   type PlatformInfoTopic,
   type PlatformInfoTopicQuery,

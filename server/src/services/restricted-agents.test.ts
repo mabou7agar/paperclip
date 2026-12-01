@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import { assertLowTrustWorkspaceIsolation, isLowTrustSourcedIssue, isRestrictedSafeRun } from "./low-trust-runtime-containment.js";
-import { isRestrictedSafeAgent, restrictedToolAllowList } from "./restricted-agents.js";
+import { RESTRICTED_SAFE_TOOL_NAMES, isRestrictedSafeAgent, restrictedToolAllowList } from "./restricted-agents.js";
 import { conversationAgentId, endpointServesAgent, endpointServingAgentIds } from "./chat-channels/customer-agent.js";
 import { customerAgentGuidance, customerNeutralLine, staffAgentGuidance, withCustomerAgentGuidance, withStaffAgentGuidance } from "./chat-channels/customer-agent-guidance.js";
 import { customerMilestoneText } from "./chat-run-publications.js";
@@ -50,6 +50,11 @@ describe("restricted agents", () => {
     expect(staffAgentGuidance()).toMatch(/customer_db_query/);
     expect(staffAgentGuidance()).toMatch(/look it up yourself right away/);
     expect(customerAgentGuidance()).not.toContain("customer_db_query");
+  });
+
+  it("keeps an agent allowed plan_options restricted-safe", () => {
+    expect(RESTRICTED_SAFE_TOOL_NAMES.has("plan_options")).toBe(true);
+    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "plan_options", "file_customer_request"] } } })).toBe(true);
   });
 
   it("keeps an agent allowed ask_database_admin (staff mode only) restricted-safe", () => {
@@ -137,6 +142,17 @@ describe("customer-facing messages", () => {
     expect(customerAgentGuidance()).not.toMatch(/Herm[ae]s/i);
     // Customer guidance never mentions the staff-only tool.
     expect(customerAgentGuidance()).not.toContain("ask_database_admin");
+  });
+
+  it("tells both sections to read plan options, file the chosen plan upgrade at once, and never promise the change", () => {
+    for (const text of [customerAgentGuidance(), staffAgentGuidance()]) {
+      expect(text).toContain("plan_options");
+      expect(text).toMatch(/kind \"plan_upgrade\"|kind "plan_upgrade"/);
+      expect(text).toContain("packageId and pricePeriod");
+      expect(text).toMatch(/immediately call file_customer_request/);
+      expect(text).toMatch(/never say the plan has changed/i);
+    }
+    expect(staffAgentGuidance()).toMatch(/plan_options with its accountId/);
   });
 
   it("gives staff mode its own section: team member, any account, topics, confirmation, the administrator, no secrets or code", () => {

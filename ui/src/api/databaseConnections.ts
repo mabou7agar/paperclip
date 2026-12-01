@@ -159,6 +159,7 @@ export interface PlatformProfile {
   accountLookupSql?: string | null;
   infoTopics: InfoTopic[];
   staffApproval: { enabled: boolean; roles: string[] };
+  planChanges?: { enabled: boolean; basePath: string | null };
 }
 
 /** The company's customer platform API connection. The service token and signing secret are never returned. */
@@ -192,6 +193,7 @@ export interface SavePlatformApiConnectionInput {
   accountLookupSql?: string | null;
   infoTopics?: InfoTopic[] | null;
   staffApproval?: { enabled: boolean; roles: string[] } | null;
+  planChanges?: { enabled: boolean; basePath?: string | null } | null;
 }
 
 export interface PlatformApiConnectionTestResult {

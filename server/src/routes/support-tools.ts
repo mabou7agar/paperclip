@@ -13,6 +13,7 @@ import {
   ACCOUNT_INFO_TOOL_NAME,
   ASK_DATABASE_ADMIN_TOOL_NAME,
   FIND_ACCOUNT_TOOL_NAME,
+  PLAN_OPTIONS_TOOL_NAME,
   CUSTOMER_DB_QUERY_TOOL_NAME,
   CUSTOMER_DB_SCHEMA_TOOL_NAME,
   CUSTOMER_TOOL_NAMES,
@@ -29,6 +30,7 @@ import {
 } from "../services/customer-platform/support-tools.js";
 import { likeSearchTerm, searchParams } from "../services/customer-platform/configured-sql.js";
 import { isLowTrustSourcedIssue } from "../services/low-trust-runtime-containment.js";
+import { planApi, type PlanOptions } from "../services/customer-platform/plan-api.js";
 
 export const CUSTOMER_TOOLS_MCP_PATH = "/mcp/customer-tools";
 export const DATABASE_TOOLS_MCP_PATH = "/mcp/database-tools";
@@ -86,13 +88,38 @@ export function customerToolsFor(context: SupportToolContext, profile: PlatformP
   const mode = context.mode === "staff" ? "staff" : "customer";
   for (const name of context.allowedTools) {
     if (!CUSTOMER_TOOL_NAMES.includes(name) || seen.has(name)) continue;
-    const tool = customerToolFor(name, profile, mode);
+    const tool = customerToolFor(name, profile, mode, context.allowedTools);
     if (tool) {
       tools.push(tool);
       seen.add(name);
     }
   }
   return tools;
+}
+
+/** The plan_options answer: the current plan and every priced option, flat, for the agent to present. */
+export function planOptionsAnswer(plan: PlanOptions): Record<string, unknown> {
+  return {
+    status: "ok",
+    accountId: plan.accountId,
+    accountName: plan.accountName,
+    currency: plan.currency,
+    current: plan.current,
+    options: plan.options.flatMap((option) => option.pricePeriods.map((price) => ({
+      packageId: option.packageId,
+      title: option.title,
+      pricePeriod: price.pricePeriod,
+      mode: price.mode,
+      amount: price.amount,
+      vat: price.vat,
+      total: price.total,
+      start: price.start,
+      end: price.end,
+    }))),
+    note: plan.options.length === 0
+      ? "There are no plans to upgrade or renew to from here; offer to pass the question to the team."
+      : "total is what they pay, VAT included. Nothing has changed; file kind 'plan_upgrade' with the chosen packageId and pricePeriod once they agree.",
+  };
 }
 
 /** Add the optional `database` argument (by name) when the agent may query more than one database. */
@@ -150,8 +177,8 @@ export function supportToolRoutes(db: Db, options: {
   customerRequests: ReturnType<typeof customerRequestService>;
   /** Absent: account_action answers that it is not available on this instance. */
   accountActions?: Pick<AccountActionService, "run"> | null;
-  /** The company's platform profile (noun, actions, info topics); absent means generic defaults. */
-  platformApi?: Pick<PlatformApiConnectionService, "profile"> | null;
+  /** The company's platform profile (noun, actions, info topics) and signed client; absent means generic defaults. */
+  platformApi?: Pick<PlatformApiConnectionService, "profile"> & Partial<Pick<PlatformApiConnectionService, "client">> | null;
 }) {
   const router = Router();
   const { connections, queries, customerRequests, accountActions, platformApi } = options;
@@ -210,6 +237,17 @@ export function supportToolRoutes(db: Db, options: {
           const asked = await customerRequests.askDatabaseAdmin(context, args, sender.rows, profile.accountNoun);
           return { reference: asked.reference, message: "Sent to the database administrator. Give the team member the reference and tell them the answer will be posted in this chat." };
         }
+        if (name === PLAN_OPTIONS_TOOL_NAME) {
+          // Customer mode: the client group's account only. Staff mode: the validated accountId.
+          const keys = Object.keys(args);
+          if (keys.some((key) => !(staffMode && key === "accountId"))) throw new CustomerDbQueryError("invalid_input", staffMode ? "Only accountId is accepted." : "No arguments are accepted.");
+          const accountId = staffMode
+            ? normalizeAccountId(args.accountId)
+            : context.clientGroup ? normalizeAccountId(context.clientGroup.academyId) : null;
+          if (!accountId) throw new CustomerDbQueryError("account_not_linked", `No ${noun} is linked to this conversation yet; the team will need to answer.`);
+          if (!platformApi?.client) throw new CustomerDbQueryError("plan_options_unavailable", "Plan options cannot be read from here yet; offer to pass the question to the team.");
+          return planOptionsAnswer(await planApi(await platformApi.client(context.companyId)).plan(accountId));
+        }
         if (name === ACCOUNT_INFO_TOOL_NAME) {
           // Bound by Paperclip from the conversation's client group; never from the arguments.
           if (!context.clientGroup) throw new CustomerDbQueryError("account_not_linked", `No ${noun} is linked to this conversation yet; the team will need to answer.`);
@@ -226,6 +264,15 @@ export function supportToolRoutes(db: Db, options: {
         }
         const sender = await wakeCommentSender(db, context);
         const filed = await customerRequests.file(context, args, sender.rows, profile.accountNoun);
+        if (filed.plan) {
+          const { quote } = filed.plan;
+          return {
+            reference: filed.reference,
+            kind: "plan_upgrade",
+            plan: { title: quote.target.title, pricePeriod: filed.plan.pricePeriod, mode: quote.mode, total: quote.total, currency: quote.currency },
+            message: "Filed for the team. Share the reference and tell them the team will send a payment link or confirm the change in this chat. The plan has NOT changed yet: never say it is active or promise when.",
+          };
+        }
         return { reference: filed.reference, kind: args.kind, message: "Filed for the team. Share the reference with the customer and tell them they will get an update in this chat when it is finished. Never promise that someone will call or contact them." };
       },
     });

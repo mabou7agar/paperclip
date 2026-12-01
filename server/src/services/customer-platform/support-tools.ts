@@ -27,9 +27,11 @@ export const FILE_CUSTOMER_REQUEST_TOOL_NAME = "file_customer_request";
 export const ASK_DATABASE_ADMIN_TOOL_NAME = "ask_database_admin";
 /** Staff mode only: find accounts by name or domain with the company's account lookup. */
 export const FIND_ACCOUNT_TOOL_NAME = "find_account";
+/** The account's current plan and the plans it could upgrade or renew to, with totals (read only). */
+export const PLAN_OPTIONS_TOOL_NAME = "plan_options";
 export type CustomerToolName =
-  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME | typeof FIND_ACCOUNT_TOOL_NAME
-  | typeof CUSTOMER_DB_QUERY_TOOL_NAME | typeof CUSTOMER_DB_SCHEMA_TOOL_NAME;
+  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME
+  | typeof FIND_ACCOUNT_TOOL_NAME | typeof PLAN_OPTIONS_TOOL_NAME | typeof CUSTOMER_DB_QUERY_TOOL_NAME | typeof CUSTOMER_DB_SCHEMA_TOOL_NAME;
 
 /**
  * Old tool names still accepted (in restrictedTools.allow and in tool calls)
@@ -43,7 +45,7 @@ export const CUSTOMER_TOOL_ALIASES: Readonly<Record<string, CustomerToolName>> =
 
 /** Tools a customer-facing (restricted) agent may hold: canonical names and their old aliases. */
 export const CUSTOMER_TOOL_NAMES = [
-  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME,
+  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME, PLAN_OPTIONS_TOOL_NAME,
   // Read-only database lookups: staff mode only (team chats), never listed in customer mode.
   "customer_db_query", "customer_db_schema",
   ...Object.keys(CUSTOMER_TOOL_ALIASES),
@@ -61,7 +63,8 @@ export const STAFF_TOOL_ALIASES: Readonly<Record<string, StaffToolName>> = Objec
 });
 
 export function canonicalCustomerTool(name: unknown): CustomerToolName | null {
-  if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME || name === FIND_ACCOUNT_TOOL_NAME) return name;
+  if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME
+    || name === FIND_ACCOUNT_TOOL_NAME || name === PLAN_OPTIONS_TOOL_NAME) return name;
   if (name === CUSTOMER_DB_QUERY_TOOL_NAME || name === CUSTOMER_DB_SCHEMA_TOOL_NAME) return name;
   return typeof name === "string" ? CUSTOMER_TOOL_ALIASES[name] ?? null : null;
 }
@@ -102,6 +105,7 @@ export function accountInfoTool(profile: Pick<PlatformProfile, "infoTopics" | "a
   };
 }
 
+/** The request tool without plan upgrades (plan_options not allowed for this agent). */
 export const FILE_CUSTOMER_REQUEST_TOOL: McpTool = {
   name: FILE_CUSTOMER_REQUEST_TOOL_NAME,
   description:
@@ -118,6 +122,51 @@ export const FILE_CUSTOMER_REQUEST_TOOL: McpTool = {
     additionalProperties: false,
   },
 };
+
+/**
+ * The request tool with plan upgrades: kind 'plan_upgrade' takes the
+ * packageId and pricePeriod of an option plan_options listed (checked again
+ * against the live options when filed). Staff mode also takes the accountId.
+ */
+export function fileCustomerRequestTool(profile: Pick<PlatformProfile, "accountNoun">, mode: SupportToolMode = "customer"): McpTool {
+  const noun = profile.accountNoun.en;
+  return {
+    name: FILE_CUSTOMER_REQUEST_TOOL_NAME,
+    description:
+      "File a request for the team. kind: 'issue' for something broken, 'feature' for something new (give a short title and the details in the customer's words), " +
+      `or 'plan_upgrade' when they chose a plan from plan_options and agreed: give its packageId and pricePeriod${mode === "staff" ? ` and the ${noun} id (accountId)` : ""} (title and details optional; details is any note in their words). ` +
+      "Returns a reference to share; they get an update in this chat when the team finishes it. A plan upgrade is not active until the team acts: never say it has changed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["issue", "feature", "plan_upgrade"] },
+        title: { type: "string", maxLength: 120 },
+        details: { type: "string", maxLength: 4000 },
+        packageId: { type: "integer", minimum: 1 },
+        pricePeriod: { type: "string", enum: ["monthly", "yearly"] },
+        ...(mode === "staff" ? { accountId: ACCOUNT_ID_SCHEMA } : {}),
+      },
+      required: ["kind"],
+      additionalProperties: false,
+    },
+  };
+}
+
+/** The plan options of the conversation's account (customer mode) or of the account the team member names (staff mode). */
+export function planOptionsTool(profile: Pick<PlatformProfile, "accountNoun">, mode: SupportToolMode = "customer"): McpTool {
+  const noun = profile.accountNoun.en;
+  return {
+    name: PLAN_OPTIONS_TOOL_NAME,
+    description:
+      `The ${mode === "staff" ? `${noun} (accountId)` : `conversation's ${noun}`} current plan and the plans it can upgrade or renew to. ` +
+      "Each option has packageId, pricePeriod (monthly or yearly), mode (upgrade = the price difference until the current end date, renew = next period, new = new subscription), " +
+      "amount, vat and total (what the customer pays, VAT included) and the new start and end dates. Read only; nothing changes. " +
+      "Tell them the options and totals; when they choose one and agree, file it with file_customer_request kind 'plan_upgrade'.",
+    inputSchema: mode === "staff"
+      ? { type: "object", properties: { accountId: ACCOUNT_ID_SCHEMA }, required: ["accountId"], additionalProperties: false }
+      : { type: "object", properties: {}, required: [], additionalProperties: false },
+  };
+}
 
 /** Read or change the account's allowed settings, built from the company's action list. */
 export function accountActionTool(profile: Pick<PlatformProfile, "actions" | "accountNoun"> & Partial<Pick<PlatformProfile, "staffApproval">>, name: string = ACCOUNT_ACTION_TOOL_NAME): McpTool {
@@ -220,11 +269,14 @@ export function askDatabaseAdminTool(profile: Pick<PlatformProfile, "accountNoun
  * account_action take an accountId and ask_database_admin is offered; in
  * customer mode (client groups, customers' chats) staff-only tools never are.
  */
-export function customerToolFor(name: string, profile: PlatformProfile, mode: SupportToolMode = "customer"): McpTool | null {
+export function customerToolFor(name: string, profile: PlatformProfile, mode: SupportToolMode = "customer", allowed: readonly string[] = []): McpTool | null {
   const canonical = canonicalCustomerTool(name);
   if (canonical === ACCOUNT_INFO_TOOL_NAME) return mode === "staff" ? { ...staffAccountInfoTool(profile), name } : accountInfoTool(profile, name);
   if (canonical === ACCOUNT_ACTION_TOOL_NAME) return mode === "staff" ? staffAccountActionTool(profile, name) : accountActionTool(profile, name);
-  if (canonical === FILE_CUSTOMER_REQUEST_TOOL_NAME) return FILE_CUSTOMER_REQUEST_TOOL;
+  // Plan upgrades are offered only to an agent that may also read the plan options, and only when the company turned plan changes on.
+  if (canonical === FILE_CUSTOMER_REQUEST_TOOL_NAME)
+    return allowed.includes(PLAN_OPTIONS_TOOL_NAME) && profile.planChanges.enabled ? fileCustomerRequestTool(profile, mode) : FILE_CUSTOMER_REQUEST_TOOL;
+  if (canonical === PLAN_OPTIONS_TOOL_NAME) return profile.planChanges.enabled ? planOptionsTool(profile, mode) : null;
   if (canonical === ASK_DATABASE_ADMIN_TOOL_NAME) return mode === "staff" ? askDatabaseAdminTool(profile) : null;
   if (canonical === FIND_ACCOUNT_TOOL_NAME) return mode === "staff" ? findAccountTool(profile) : null;
   if (canonical === CUSTOMER_DB_QUERY_TOOL_NAME) return mode === "staff" ? customerDbQueryTool(profile) : null;

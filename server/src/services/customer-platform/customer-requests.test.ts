@@ -8,8 +8,11 @@ vi.mock("../issues.js", () => ({ issueService: () => issues }));
 vi.mock("../activity-log.js", () => activity);
 const supportGroup = vi.hoisted(() => ({ recordSupportGroupAlert: vi.fn() }));
 vi.mock("../chat-channels/support-groups/publications.js", () => supportGroup);
+const planRecords = vi.hoisted(() => ({ recordPlanUpgradeFiled: vi.fn() }));
+vi.mock("./plan-upgrades.js", () => planRecords);
 
 const { customerRequestService, customerRequestTitle, parseCustomerRequest, parseDatabaseAdminQuestion, CustomerRequestError, DATABASE_ADMIN_QUESTION_MARKER } = await import("./customer-requests.js");
+const { resolvePlatformProfile } = await import("./platform-api.js");
 
 function context(overrides: Partial<SupportToolContext> = {}): SupportToolContext {
   return {
@@ -36,6 +39,7 @@ beforeEach(() => {
   issues.addComment.mockReset().mockResolvedValue({ id: "comment" });
   activity.logActivity.mockReset();
   supportGroup.recordSupportGroupAlert.mockReset().mockResolvedValue("posted");
+  planRecords.recordPlanUpgradeFiled.mockReset().mockResolvedValue(undefined);
 });
 
 describe("file_customer_request", () => {
@@ -168,5 +172,70 @@ describe("ask_database_admin (staff mode)", () => {
     expect(() => parseDatabaseAdminQuestion({ question: "Why is login slow?", sql: "SELECT 1" })).toThrow(/Only accountId and question/);
     expect(parseDatabaseAdminQuestion({ question: "  Why is login slow?  " })).toEqual({ accountId: null, question: "Why is login slow?" });
     expect(issues.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("plan upgrade requests", () => {
+  const PLAN = {
+    websiteId: 48, academyName: { ar: "أكاديمية الاختبار", en: "Test Academy" }, currency: "SAR",
+    current: { packageId: 5, title: { ar: "أساسية", en: "Basic" }, pricePeriod: "monthly", start: "2023-10-09", end: "2030-01-24", isTrial: false },
+    options: [{ packageId: 7, title: { ar: "احترافية", en: "Pro" }, pricePeriods: [
+      { pricePeriod: "yearly", mode: "upgrade", amount: 900, vat: 135, total: 1035, start: "2026-12-01", end: "2030-01-24" },
+    ] }],
+  };
+  function platformApi(body: unknown = PLAN) {
+    const profile = resolvePlatformProfile({ settingsPath: "/api/a/{accountId}/settings", planChanges: { enabled: true } });
+    const planRequest = vi.fn(async (_method: string, accountId: string) => ({ ...(body as object), websiteId: Number(accountId) }));
+    return { api: { client: vi.fn(async () => ({ profile, planRequest }) as never) }, planRequest };
+  }
+
+  it("validates the chosen option and keeps the account out of customer-mode arguments", () => {
+    expect(parseCustomerRequest({ kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly", accountId: "999" })).toEqual({ kind: "plan_upgrade", title: "", details: "", packageId: 7, pricePeriod: "yearly" });
+    expect(parseCustomerRequest({ kind: "plan_upgrade", packageId: "7", pricePeriod: "monthly", accountId: "77" }, "staff")).toMatchObject({ packageId: 7, accountId: "77" });
+    expect(() => parseCustomerRequest({ kind: "plan_upgrade", pricePeriod: "yearly" })).toThrow(/packageId/);
+    expect(() => parseCustomerRequest({ kind: "plan_upgrade", packageId: 7, pricePeriod: "weekly" })).toThrow(/pricePeriod/);
+    expect(() => parseCustomerRequest({ kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly", accountId: "x" }, "staff")).toThrow(/accountId/);
+  });
+
+  it("files an unassigned todo task with the live quote, records it and alerts with the plan details", async () => {
+    const { api, planRequest } = platformApi();
+    const heartbeat = { wakeup: vi.fn() };
+    const result = await customerRequestService(dbWithCount(0), { heartbeat, platformApi: api }).file(context(), { kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly", details: "نريد الباقة السنوية" }, sender, { en: "academy" });
+    expect(planRequest).toHaveBeenCalledWith("GET", "48", "/plan");
+    const [, input] = issues.create.mock.calls[0]!;
+    expect(input).toMatchObject({ title: "[Test Academy] Plan upgrade: Pro (yearly)", status: "todo", originId: "chat_conversation:conv-1" });
+    expect(input).not.toHaveProperty("assigneeAgentId");
+    expect(input.description).toContain("Total: 1035.00 SAR including VAT");
+    expect(input.description).toContain("Current plan: Basic (monthly), until 2030-01-24");
+    expect(input.description).toContain("reply 4 to its alert");
+    expect(planRecords.recordPlanUpgradeFiled).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      record: expect.objectContaining({ requestIssueId: "new-issue", origin: "customer", accountId: "48", packageId: 7, pricePeriod: "yearly", conversationId: "conv-1", quote: expect.objectContaining({ total: 1035, mode: "upgrade" }) }),
+    }));
+    const [, alert] = supportGroup.recordSupportGroupAlert.mock.calls[0]!;
+    expect(alert.alert).toMatchObject({ kind: "plan_upgrade", plan: { total: 1035, target: { title: { en: "Pro" } } } });
+    expect(result.plan).toMatchObject({ packageId: 7 });
+    expect(heartbeat.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("refuses an option the platform does not offer now, and an unlinked customer chat", async () => {
+    const { api } = platformApi();
+    await expect(customerRequestService(dbWithCount(0), { platformApi: api }).file(context(), { kind: "plan_upgrade", packageId: 7, pricePeriod: "monthly" }, sender))
+      .rejects.toMatchObject({ code: "option_not_offered" });
+    await expect(customerRequestService(dbWithCount(0), { platformApi: api }).file(context({ clientGroup: null }), { kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly", accountId: "48" }, sender))
+      .rejects.toMatchObject({ code: "account_required" });
+    await expect(customerRequestService(dbWithCount(0)).file(context(), { kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly" }, sender))
+      .rejects.toMatchObject({ code: "plan_changes_unavailable" });
+    expect(issues.create).not.toHaveBeenCalled();
+  });
+
+  it("in staff mode needs the accountId and names the account from the platform", async () => {
+    const { api, planRequest } = platformApi();
+    const staff = context({ mode: "staff", clientGroup: null });
+    await expect(customerRequestService(dbWithCount(0), { platformApi: api }).file(staff, { kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly" }, sender))
+      .rejects.toMatchObject({ code: "account_required" });
+    await customerRequestService(dbWithCount(0), { platformApi: api }).file(staff, { kind: "plan_upgrade", packageId: 7, pricePeriod: "yearly", accountId: "48" }, sender, { en: "academy" });
+    expect(planRequest).toHaveBeenCalledWith("GET", "48", "/plan");
+    expect(issues.create.mock.calls[0]![1].title).toBe("[Test Academy] Plan upgrade: Pro (yearly)");
+    expect(planRecords.recordPlanUpgradeFiled).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ record: expect.objectContaining({ origin: "staff" }) }));
   });
 });

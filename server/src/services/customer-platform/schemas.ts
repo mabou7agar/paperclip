@@ -95,4 +95,8 @@ export const platformApiConnectionSchema = z.object({
     enabled: z.boolean(),
     roles: z.array(z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/)).max(10),
   }).strict().nullable().optional(),
+  planChanges: z.object({
+    enabled: z.boolean(),
+    basePath: z.string().trim().max(300).nullable().optional(),
+  }).strict().nullable().optional(),
 }).strict();

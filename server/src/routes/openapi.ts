@@ -2865,6 +2865,7 @@ const platformProfileSchema = z.object({
   infoTopics: z.array(z.object({ id: z.string(), description: z.string(), queries: z.array(z.object({ name: z.string(), scope: z.enum(["central", "tenant"]), sql: z.string() })) })),
   accountLookupSql: z.string().nullable(),
   staffApproval: z.object({ enabled: z.boolean(), roles: z.array(z.string()) }),
+  planChanges: z.object({ enabled: z.boolean(), basePath: z.string().nullable() }),
 });
 const platformApiConnectionViewSchema = z.object({
   configured: z.boolean(),

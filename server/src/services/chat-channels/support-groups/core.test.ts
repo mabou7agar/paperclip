@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  PLAN_SUPPORT_ACTIONS_LINE,
   SUPPORT_ACTIONS_LINE,
   parseSupportAlertAction,
   parseSupportGroupCommand,
@@ -54,7 +55,7 @@ describe("support alert actions", () => {
   });
 
   it("refuses unknown numbers, extra text on 1 or 3, and 2 without a reply", () => {
-    expect(parseSupportAlertAction("4")).toEqual({ kind: "invalid", reason: "unknown" });
+    expect(parseSupportAlertAction("6")).toEqual({ kind: "invalid", reason: "unknown" });
     expect(parseSupportAlertAction("12")).toEqual({ kind: "invalid", reason: "unknown" });
     expect(parseSupportAlertAction("who has this?")).toEqual({ kind: "invalid", reason: "unknown" });
     expect(parseSupportAlertAction("1 tomorrow")).toEqual({ kind: "invalid", reason: "unknown" });
@@ -108,5 +109,47 @@ describe("support alert text", () => {
       .toBe('OSA-700 closed (done). The customer was told: "Fixed, try again.".');
     expect(supportClosedText({ reference: "OSA-700", status: "cancelled", reply: null }))
       .toBe("OSA-700 closed (cancelled). The customer was told: the standard update.");
+  });
+});
+
+describe("plan upgrade alerts", () => {
+  it("parse 4 and 5 <text>, with Arabic digits and a leading mention", () => {
+    expect(parseSupportAlertAction("4")).toEqual({ kind: "payment_link" });
+    expect(parseSupportAlertAction("@bot ٤")).toEqual({ kind: "payment_link" });
+    expect(parseSupportAlertAction("4 now")).toEqual({ kind: "invalid", reason: "unknown" });
+    expect(parseSupportAlertAction("5 bank transfer ref 12345 1035 SAR")).toEqual({ kind: "force", text: "bank transfer ref 12345 1035 SAR" });
+    expect(parseSupportAlertAction("٥ تحويل بنكي مرجع ٤٤٥٥")).toEqual({ kind: "force", text: "تحويل بنكي مرجع ٤٤٥٥" });
+    expect(parseSupportAlertAction("5")).toEqual({ kind: "invalid", reason: "missing_reason" });
+    expect(parseSupportAlertAction("5 ok")).toEqual({ kind: "invalid", reason: "missing_reason" });
+    expect(parseSupportAlertAction("6")).toEqual({ kind: "invalid", reason: "unknown" });
+    expect(parseSupportAlertAction("55")).toEqual({ kind: "invalid", reason: "unknown" });
+  });
+
+  it("show the current and requested plan, the total with VAT and mode, and the extended actions", () => {
+    const text = supportAlertText({
+      reference: "OSA-800", kind: "plan_upgrade", title: "", details: "please call 0501234567", accountNoun: "academy",
+      account: { name: "Test Academy", id: "48" }, senderName: "Sara",
+      plan: {
+        current: { title: { en: "Basic", ar: "أساسية" }, pricePeriod: "monthly", end: "2030-01-24" },
+        target: { title: { en: "Pro", ar: "احترافية" }, pricePeriod: "yearly" },
+        mode: "upgrade", amount: 900, vat: 135, total: 1035, currency: "SAR", start: "2026-12-01", end: "2030-01-24",
+      },
+    });
+    expect(text).toContain("Plan upgrade");
+    expect(text).toContain("Basic");
+    expect(text).toContain("Pro (سنوي · yearly)");
+    expect(text).toContain("1035.00 SAR (900.00 SAR + VAT 135.00 SAR)");
+    expect(text).toContain("upgrade (price difference");
+    expect(text).toContain(PLAN_SUPPORT_ACTIONS_LINE.en);
+    expect(text).toContain(PLAN_SUPPORT_ACTIONS_LINE.ar);
+    expect(text).not.toContain("0501234567");
+    expect(PLAN_SUPPORT_ACTIONS_LINE.en).toContain("4 = send the payment link");
+    expect(PLAN_SUPPORT_ACTIONS_LINE.en).toContain("5 <reason / payment info> = upgrade now");
+  });
+
+  it("leave problem and feature alerts with the 1/2/3 line only", () => {
+    const text = supportAlertText({ reference: "OSA-1", kind: "issue", title: "SMS", details: "x", accountNoun: "academy", account: null, senderName: null });
+    expect(text).toContain(SUPPORT_ACTIONS_LINE.en);
+    expect(text).not.toContain("4 = send the payment link");
   });
 });
