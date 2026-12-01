@@ -28,7 +28,8 @@ export const ASK_DATABASE_ADMIN_TOOL_NAME = "ask_database_admin";
 /** Staff mode only: find accounts by name or domain with the company's account lookup. */
 export const FIND_ACCOUNT_TOOL_NAME = "find_account";
 export type CustomerToolName =
-  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME | typeof FIND_ACCOUNT_TOOL_NAME;
+  | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME | typeof FIND_ACCOUNT_TOOL_NAME
+  | typeof CUSTOMER_DB_QUERY_TOOL_NAME | typeof CUSTOMER_DB_SCHEMA_TOOL_NAME;
 
 /**
  * Old tool names still accepted (in restrictedTools.allow and in tool calls)
@@ -42,7 +43,10 @@ export const CUSTOMER_TOOL_ALIASES: Readonly<Record<string, CustomerToolName>> =
 
 /** Tools a customer-facing (restricted) agent may hold: canonical names and their old aliases. */
 export const CUSTOMER_TOOL_NAMES = [
-  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME, ...Object.keys(CUSTOMER_TOOL_ALIASES),
+  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME,
+  // Read-only database lookups: staff mode only (team chats), never listed in customer mode.
+  "customer_db_query", "customer_db_schema",
+  ...Object.keys(CUSTOMER_TOOL_ALIASES),
 ] as readonly string[];
 
 /** Canonical staff database tool names. */
@@ -58,6 +62,7 @@ export const STAFF_TOOL_ALIASES: Readonly<Record<string, StaffToolName>> = Objec
 
 export function canonicalCustomerTool(name: unknown): CustomerToolName | null {
   if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME || name === FIND_ACCOUNT_TOOL_NAME) return name;
+  if (name === CUSTOMER_DB_QUERY_TOOL_NAME || name === CUSTOMER_DB_SCHEMA_TOOL_NAME) return name;
   return typeof name === "string" ? CUSTOMER_TOOL_ALIASES[name] ?? null : null;
 }
 
@@ -222,6 +227,8 @@ export function customerToolFor(name: string, profile: PlatformProfile, mode: Su
   if (canonical === FILE_CUSTOMER_REQUEST_TOOL_NAME) return FILE_CUSTOMER_REQUEST_TOOL;
   if (canonical === ASK_DATABASE_ADMIN_TOOL_NAME) return mode === "staff" ? askDatabaseAdminTool(profile) : null;
   if (canonical === FIND_ACCOUNT_TOOL_NAME) return mode === "staff" ? findAccountTool(profile) : null;
+  if (canonical === CUSTOMER_DB_QUERY_TOOL_NAME) return mode === "staff" ? customerDbQueryTool(profile) : null;
+  if (canonical === CUSTOMER_DB_SCHEMA_TOOL_NAME) return mode === "staff" ? customerDbSchemaTool(profile) : null;
   return null;
 }
 
@@ -243,16 +250,18 @@ export function customerDbQueryTool(profile: Pick<PlatformProfile, "accountNoun"
   return {
     name: CUSTOMER_DB_QUERY_TOOL_NAME,
     description:
-      `Run one read-only SELECT (or WITH ... SELECT) in one ${profile.accountNoun.en}'s own (tenant) database. Use ? placeholders with params. ` +
-      "At most 50 rows and 5 seconds; personal data is masked; every query is audited. Other databases, server schemas, writes and locks are refused.",
+      `Run one read-only SELECT (or WITH ... SELECT). scope 'tenant' (default) runs in one ${profile.accountNoun.en}'s own database and needs accountId; ` +
+      `scope 'central' runs in the central platform database (plans, subscriptions, domains, and records shared between ${profile.accountNoun.en}s); filter it by the ${profile.accountNoun.en} id yourself. ` +
+      "Use ? placeholders with params. At most 50 rows and 5 seconds; personal data is masked; every query is audited. Other databases, server schemas, writes and locks are refused.",
     inputSchema: {
       type: "object",
       properties: {
+        scope: { type: "string", enum: ["tenant", "central"] },
         accountId: ACCOUNT_ID_SCHEMA,
         sql: { type: "string", maxLength: 5000 },
         params: { type: "array", maxItems: 20, items: { type: ["string", "number", "boolean", "null"] } },
       },
-      required: ["accountId", "sql"],
+      required: ["sql"],
       additionalProperties: false,
     },
   };
