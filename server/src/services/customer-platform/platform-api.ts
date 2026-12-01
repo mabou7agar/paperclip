@@ -68,6 +68,20 @@ export interface PlatformProfile {
   staffApproval: { enabled: boolean; roles: string[] };
   /** Plan upgrades from chat; off until the company turns them on. */
   planChanges: PlanChangesSettings;
+  /** Email delivery lookup (mail_status); null means not set up. */
+  mailLookup: MailLookupSettings | null;
+}
+
+/**
+ * Saved SQL for the mail_status tool, run on the central database with the
+ * address fingerprint (sha256 of the trimmed, lower-cased address) so no
+ * address is ever sent to the database or shown.
+ * messagesSql: the first ? is the fingerprint, every later ? the account id (null when none was given).
+ * blocksSql: every ? is the fingerprint.
+ */
+export interface MailLookupSettings {
+  messagesSql: string;
+  blocksSql: string | null;
 }
 
 export interface PlanChangesSettings {
@@ -102,6 +116,7 @@ export const DEFAULT_PLATFORM_PROFILE: PlatformProfile = Object.freeze({
   accountLookupSql: null,
   staffApproval: { enabled: false, roles: ["owner"] },
   planChanges: { enabled: false, basePath: null },
+  mailLookup: null,
 }) as PlatformProfile;
 
 function localized(value: unknown): LocalizedText | null {
@@ -146,6 +161,23 @@ export function resolvePlatformProfile(raw: PlatformApiProfile | null | undefine
     accountLookupSql: typeof stored.accountLookupSql === "string" && stored.accountLookupSql.trim() ? stored.accountLookupSql : null,
     staffApproval: resolveStaffApproval(stored.staffApproval),
     planChanges: resolvePlanChanges(stored.planChanges),
+    mailLookup: resolveMailLookup(stored.mailLookup),
+  };
+}
+
+function resolveMailLookup(raw: unknown): MailLookupSettings | null {
+  const value = raw as { messagesSql?: unknown; blocksSql?: unknown } | null | undefined;
+  if (!value || typeof value.messagesSql !== "string" || !value.messagesSql.trim()) return null;
+  return { messagesSql: value.messagesSql, blocksSql: typeof value.blocksSql === "string" && value.blocksSql.trim() ? value.blocksSql : null };
+}
+
+function normalizeMailLookup(input: { messagesSql?: unknown; blocksSql?: unknown }): MailLookupSettings | null {
+  const messages = typeof input.messagesSql === "string" ? input.messagesSql.trim() : "";
+  if (!messages) return null;
+  const blocks = typeof input.blocksSql === "string" ? input.blocksSql.trim() : "";
+  return {
+    messagesSql: assertConfiguredSql(messages, { label: "Mail messages SQL", placeholders: "one_to_four" }),
+    blocksSql: blocks ? assertConfiguredSql(blocks, { label: "Mail blocks SQL", placeholders: "one_to_four" }) : null,
   };
 }
 
@@ -211,6 +243,7 @@ export interface PlatformProfileInput {
   accountLookupSql?: string | null;
   staffApproval?: { enabled: boolean; roles: string[] } | null;
   planChanges?: { enabled: boolean; basePath?: string | null } | null;
+  mailLookup?: { messagesSql?: string | null; blocksSql?: string | null } | null;
 }
 
 function text(value: unknown, label: string, max: number): string {
@@ -332,6 +365,7 @@ export function normalizePlatformProfile(input: PlatformProfileInput, current: P
     next.staffApproval = input.staffApproval ? normalizeStaffApproval(input.staffApproval) : { ...DEFAULT_PLATFORM_PROFILE.staffApproval, roles: [...DEFAULT_PLATFORM_PROFILE.staffApproval.roles] };
   if (input.planChanges !== undefined)
     next.planChanges = input.planChanges ? normalizePlanChanges(input.planChanges) : { ...DEFAULT_PLATFORM_PROFILE.planChanges };
+  if (input.mailLookup !== undefined) next.mailLookup = input.mailLookup ? normalizeMailLookup(input.mailLookup) : null;
   return next;
 }
 
@@ -811,6 +845,7 @@ function storedProfile(profile: PlatformProfile): PlatformApiProfile {
     accountLookupSql: profile.accountLookupSql,
     staffApproval: profile.staffApproval,
     planChanges: profile.planChanges,
+    mailLookup: profile.mailLookup,
   };
 }
 
@@ -974,6 +1009,7 @@ export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFie
         ownerLookupConfigured: Boolean(profile.ownerLookupSql),
         staffApproval: profile.staffApproval,
         planChanges: profile.planChanges,
+        mailLookupConfigured: Boolean(profile.mailLookup),
       });
       return view(companyId, saved ?? null);
     },

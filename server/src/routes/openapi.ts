@@ -2866,6 +2866,7 @@ const platformProfileSchema = z.object({
   accountLookupSql: z.string().nullable(),
   staffApproval: z.object({ enabled: z.boolean(), roles: z.array(z.string()) }),
   planChanges: z.object({ enabled: z.boolean(), basePath: z.string().nullable() }),
+  mailLookup: z.object({ messagesSql: z.string(), blocksSql: z.string().nullable() }).nullable(),
 });
 const platformApiConnectionViewSchema = z.object({
   configured: z.boolean(),

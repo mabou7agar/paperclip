@@ -54,6 +54,8 @@ export interface PlatformApiProfile {
   staffApproval?: PlatformStaffApproval;
   /** Plan upgrades from chat (plan options, payment links, forced upgrades); off by default. */
   planChanges?: PlatformPlanChanges;
+  /** Email delivery lookup (mail_status): central-database SELECTs by address fingerprint; absent means not set up. */
+  mailLookup?: { messagesSql: string; blocksSql: string | null } | null;
 }
 
 export interface PlatformPlanChanges {

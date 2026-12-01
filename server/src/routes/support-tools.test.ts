@@ -432,3 +432,90 @@ describe("plan_options", () => {
     expect(planRequest).toHaveBeenCalledWith("GET", "77", "/plan");
   });
 });
+
+describe("mail_status", () => {
+  const MAIL_PROFILE = resolvePlatformProfile({
+    ...PROFILE,
+    mailLookup: {
+      messagesSql: "SELECT purpose, status, failure_details, created_at FROM outbound_mail WHERE recipient_hash = ? AND (? IS NULL OR website_id = ?) ORDER BY id DESC LIMIT 20",
+      blocksSql: "SELECT stream, suppressed, changed_at FROM mail_suppressions WHERE recipient_hash = ?",
+    },
+  });
+  const ALL = ["account_info", "file_customer_request", "account_action", "ask_database_admin"];
+  const staffContext = (overrides: Partial<SupportToolContext> = {}) => context({
+    mode: "staff", allowedTools: ALL, clientGroup: null,
+    issue: { ...context().issue, sourceTrust: null },
+    conversation: { ...context().conversation!, isDirectMessage: true, label: "Sara" },
+    ...overrides,
+  });
+  function mailFixture(profile = MAIL_PROFILE) {
+    const f = fixture();
+    f.platformApi.profile.mockResolvedValue(profile);
+    return f;
+  }
+  const names = async (app: express.Express) =>
+    (await request(app).post("/api/mcp/customer-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" })).body.result.tools.map((tool: { name: string }) => tool.name);
+
+  it("is listed only when the company set up the mail lookup", async () => {
+    contextRef.value = context({ allowedTools: ["account_info", "mail_status"] });
+    expect(await names(mailFixture(PROFILE).app)).toEqual(["account_info"]);
+    expect(await names(mailFixture().app)).toEqual(["account_info", "mail_status"]);
+  });
+
+  it("customer mode: sends only the fingerprint, binds the conversation's account and ignores any other", async () => {
+    const { createHash } = await import("node:crypto");
+    const expected = createHash("sha256").update("sara@example.com").digest("hex");
+    contextRef.value = context({ allowedTools: ["mail_status"] });
+    const f = mailFixture();
+    f.queries.run
+      .mockResolvedValueOnce({ columns: ["purpose", "status", "failure_details", "created_at"], rows: [["auth", "suppressed", "{\"reason\":\"HardBounce\"}", "2026-12-01 10:00:00"]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 2 })
+      .mockResolvedValueOnce({ columns: ["stream", "suppressed", "changed_at"], rows: [["outbound", 1, "2026-11-30 09:00:00"]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 1 });
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "  Sara@Example.com " }));
+    expect(res.body.result.structuredContent).toMatchObject({
+      status: "ok", accountId: "48", emailCount: 1,
+      emails: [{ purpose: "auth", status: "suppressed", failure_details: { reason: "HardBounce" } }],
+      blocks: [{ stream: "outbound", suppressed: 1 }],
+    });
+    expect(f.queries.run).toHaveBeenNthCalledWith(1, expect.objectContaining({ scope: "central", databaseId: SOURCE, params: [expected, 48, 48], tool: "mail_status" }));
+    expect(f.queries.run).toHaveBeenNthCalledWith(2, expect.objectContaining({ scope: "central", params: [expected] }));
+    expect(JSON.stringify(f.queries.run.mock.calls)).not.toContain("example.com");
+    expect(JSON.stringify(res.body)).not.toContain("example.com");
+
+    const other = await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "sara@example.com", accountId: "999" }));
+    expect(other.body.result.isError).toBe(true);
+  });
+
+  it("customer mode: no blocks lookup when the account sent nothing to the address", async () => {
+    contextRef.value = context({ allowedTools: ["mail_status"] });
+    const f = mailFixture();
+    f.queries.run.mockResolvedValue({ columns: ["status"], rows: [], rowCount: 0, truncated: false, maskedColumns: [], durationMs: 1 });
+    const res = await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "someone@else.org" }));
+    expect(res.body.result.structuredContent).toMatchObject({ emailCount: 0, blocks: null });
+    expect(f.queries.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("customer mode without a linked account, or a bad address, is refused before any query", async () => {
+    contextRef.value = context({ allowedTools: ["mail_status"], clientGroup: null });
+    const f = mailFixture();
+    const unlinked = await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "sara@example.com" }));
+    expect(unlinked.body.result.isError).toBe(true);
+    contextRef.value = context({ allowedTools: ["mail_status"] });
+    const bad = await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "not an email" }));
+    expect(bad.body.result.isError).toBe(true);
+    expect(f.queries.run).not.toHaveBeenCalled();
+  });
+
+  it("staff mode: any account or none, and always checks blocks", async () => {
+    contextRef.value = staffContext({ allowedTools: [...ALL, "mail_status"] });
+    const f = mailFixture();
+    f.queries.run.mockResolvedValue({ columns: ["status"], rows: [], rowCount: 0, truncated: false, maskedColumns: [], durationMs: 1 });
+    const list = (await request(f.app).post("/api/mcp/customer-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" })).body.result.tools;
+    expect(list.find((tool: { name: string }) => tool.name === "mail_status").inputSchema.properties).toHaveProperty("accountId");
+    await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "sara@example.com" }));
+    expect(f.queries.run).toHaveBeenNthCalledWith(1, expect.objectContaining({ params: [expect.any(String), null, null], accountId: null }));
+    expect(f.queries.run).toHaveBeenCalledTimes(2);
+    f.queries.run.mockClear();
+    await request(f.app).post("/api/mcp/customer-tools").send(call("mail_status", { email: "sara@example.com", accountId: "6359" }));
+    expect(f.queries.run).toHaveBeenNthCalledWith(1, expect.objectContaining({ params: [expect.any(String), 6359, 6359], accountId: "6359" }));
+  });
+});
