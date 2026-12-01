@@ -13,6 +13,7 @@ import {
   ACCOUNT_INFO_TOOL_NAME,
   ASK_DATABASE_ADMIN_TOOL_NAME,
   FIND_ACCOUNT_TOOL_NAME,
+  CUSTOMER_DB_QUERY_TOOL_NAME,
   CUSTOMER_DB_SCHEMA_TOOL_NAME,
   CUSTOMER_TOOL_NAMES,
   canonicalCustomerTool,
@@ -122,6 +123,27 @@ function staffAccountId(args: Record<string, unknown>): string {
   return normalizeAccountId(args.accountId ?? args.academyId);
 }
 
+/** One read-only staff query: scope "central" (no account) or "tenant" (the named account's database). */
+async function runStaffQuery(queries: CustomerDbQueryService, input: {
+  companyId: string; databaseId: string; actor: { agentId: string; runId: string; issueId: string }; args: Record<string, unknown>; tool: string;
+}) {
+  const scope = input.args.scope === "central" ? "central" : "tenant";
+  const params = Array.isArray(input.args.params) ? (input.args.params as Array<string | number | boolean | null>) : [];
+  const answer = await queries.run({
+    companyId: input.companyId, databaseId: input.databaseId, actor: input.actor,
+    accountId: scope === "tenant" ? staffAccountId(input.args) : null, scope,
+    sql: String(input.args.sql ?? ""), params, tool: input.tool,
+  });
+  return { ...answer } as ToolResult;
+}
+
+async function staffSchema(queries: CustomerDbQueryService, input: {
+  companyId: string; databaseId: string; actor: { agentId: string; runId: string; issueId: string }; args: Record<string, unknown>;
+}) {
+  const scope = input.args.scope === "central" ? "central" : "tenant";
+  return { ...(await queries.schema({ companyId: input.companyId, databaseId: input.databaseId, actor: input.actor, scope, accountId: scope === "tenant" ? staffAccountId(input.args) : null })) } as ToolResult;
+}
+
 export function supportToolRoutes(db: Db, options: {
   connections: Pick<DatabaseConnectionService, "academyDataSourceId" | "staffDatabases" | "resolveStaffDatabase">;
   queries: CustomerDbQueryService;
@@ -172,6 +194,15 @@ export function supportToolRoutes(db: Db, options: {
           const matches = found.rows.slice(0, 10).map((row) => Object.fromEntries(found.columns.map((column, index) => [column, row[index] ?? null])));
           return { status: "ok", count: matches.length, truncated: found.truncated || found.rows.length > 10, matches };
         }
+        if (name === CUSTOMER_DB_QUERY_TOOL_NAME || name === CUSTOMER_DB_SCHEMA_TOOL_NAME) {
+          // Listed only in staff mode; checked again here. The company's customer data source, read-only.
+          if (!staffMode) throw forbidden("Tool is unavailable");
+          const databaseId = await connections.academyDataSourceId(context.companyId);
+          if (!databaseId) throw new CustomerDbQueryError("data_source_unavailable", `The ${noun} data source is not set up.`);
+          return name === CUSTOMER_DB_QUERY_TOOL_NAME
+            ? runStaffQuery(queries, { companyId: context.companyId, databaseId, actor, args, tool: "staff_mode_db_query" })
+            : staffSchema(queries, { companyId: context.companyId, databaseId, actor, args });
+        }
         if (name === ASK_DATABASE_ADMIN_TOOL_NAME) {
           // Listed only in staff mode; checked again here.
           if (!staffMode) throw forbidden("Tool is unavailable");
@@ -216,16 +247,8 @@ export function supportToolRoutes(db: Db, options: {
         const { id: databaseId } = await connections.resolveStaffDatabase(context.companyId, context.agentId, args.database);
         if (name === ACCOUNT_INFO_TOOL_NAME)
           return { ...(await answerInfoTopic(queries, { companyId: context.companyId, databaseId, actor, accountId: staffAccountId(args), topic: topicOf(profile, args.question), tool: "staff_account_info" })) };
-        if (name === CUSTOMER_DB_SCHEMA_TOOL_NAME) {
-          const scope = args.scope === "central" ? "central" : "tenant";
-          return { ...(await queries.schema({ companyId: context.companyId, databaseId, actor, scope, accountId: scope === "tenant" ? staffAccountId(args) : null })) } as ToolResult;
-        }
-        const params = Array.isArray(args.params) ? (args.params as Array<string | number | boolean | null>) : [];
-        const answer = await queries.run({
-          companyId: context.companyId, databaseId, actor, accountId: staffAccountId(args), scope: "tenant",
-          sql: String(args.sql ?? ""), params, tool: "customer_db_query",
-        });
-        return { ...answer } as ToolResult;
+        if (name === CUSTOMER_DB_SCHEMA_TOOL_NAME) return staffSchema(queries, { companyId: context.companyId, databaseId, actor, args });
+        return runStaffQuery(queries, { companyId: context.companyId, databaseId, actor, args, tool: "customer_db_query" });
       },
     });
   });

@@ -17,7 +17,7 @@
 export const RESTRICTED_SAFE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "account_info", "file_customer_request", "account_action",
   // Staff mode only (role-routed team chats); never offered in customer mode.
-  "ask_database_admin", "find_account",
+  "ask_database_admin", "find_account", "customer_db_query", "customer_db_schema",
   // Old names, accepted until every customer agent's allow list uses the new ones.
   "academy_info", "academy_action",
 ]);
