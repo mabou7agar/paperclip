@@ -202,6 +202,15 @@ describe("staff database tools", () => {
     expect(f.queries.run).not.toHaveBeenCalled();
   });
 
+  it("lets the database tools query the central database", async () => {
+    const f = fixture();
+    contextRef.value = staff();
+    f.allowed.push(MAIN);
+    f.queries.run.mockResolvedValue(rows);
+    await request(f.app).post("/api/mcp/database-tools").send(call("customer_db_query", { scope: "central", sql: "SELECT id FROM packages LIMIT 1" }));
+    expect(f.queries.run).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "central", accountId: null, tool: "customer_db_query" }));
+  });
+
   it("use the only allowed database without a database argument", async () => {
     const f = fixture();
     contextRef.value = staff();
@@ -327,6 +336,29 @@ describe("staff mode (role-routed team chats)", () => {
     contextRef.value = context({ allowedTools: [...ALL, "find_account"] });
     expect((await listNames(f.app)).map((tool) => tool.name)).not.toContain("find_account");
     const refused = await request(f.app).post("/api/mcp/customer-tools").send(call("find_account", { query: "منسوج" }));
+    expect(refused.body.result.isError).toBe(true);
+    expect(f.queries.run).not.toHaveBeenCalled();
+  });
+
+  it("offers read-only database lookups in staff mode only: central and tenant scope", async () => {
+    const f = fixture();
+    const allowed = [...ALL, "customer_db_query", "customer_db_schema"];
+    contextRef.value = staffContext({ allowedTools: allowed });
+    const names = (await listNames(f.app)).map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["customer_db_query", "customer_db_schema"]));
+    f.queries.run.mockResolvedValue({ columns: ["status"], rows: [["pending"]], rowCount: 1, truncated: false, maskedColumns: [], durationMs: 2 });
+    const central = await request(f.app).post("/api/mcp/customer-tools").send(call("customer_db_query", { scope: "central", sql: "SELECT status FROM share_courses WHERE shared_by_website_id = ? LIMIT 5", params: [6242] }));
+    expect(central.body.result.structuredContent).toMatchObject({ rows: [["pending"]] });
+    expect(f.queries.run).toHaveBeenLastCalledWith(expect.objectContaining({ databaseId: SOURCE, scope: "central", accountId: null, params: [6242], tool: "staff_mode_db_query" }));
+    await request(f.app).post("/api/mcp/customer-tools").send(call("customer_db_query", { accountId: "77", sql: "SELECT id FROM users LIMIT 1" }));
+    expect(f.queries.run).toHaveBeenLastCalledWith(expect.objectContaining({ databaseId: SOURCE, scope: "tenant", accountId: "77" }));
+    await request(f.app).post("/api/mcp/customer-tools").send(call("customer_db_schema", { scope: "central" }));
+    expect(f.queries.schema).toHaveBeenLastCalledWith(expect.objectContaining({ databaseId: SOURCE, scope: "central", accountId: null }));
+
+    f.queries.run.mockClear();
+    contextRef.value = context({ allowedTools: allowed });
+    expect((await listNames(f.app)).map((tool) => tool.name)).not.toContain("customer_db_query");
+    const refused = await request(f.app).post("/api/mcp/customer-tools").send(call("customer_db_query", { scope: "central", sql: "SELECT 1" }));
     expect(refused.body.result.isError).toBe(true);
     expect(f.queries.run).not.toHaveBeenCalled();
   });

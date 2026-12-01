@@ -42,7 +42,14 @@ describe("restricted agents", () => {
   it("treats the new tool names like the old ones, and still accepts the old ones", () => {
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "file_customer_request", "account_action"] } } })).toBe(true);
     expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "academy_action"] } } })).toBe(true);
-    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "customer_db_query"] } } })).toBe(false);
+    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "customer_db_execute"] } } })).toBe(false);
+  });
+
+  it("keeps an agent allowed the staff-mode lookups (read-only queries, schema) restricted-safe", () => {
+    expect(isRestrictedSafeAgent({ adapterType: "claude_local", adapterConfig: { restrictedTools: { allow: ["account_info", "customer_db_query", "customer_db_schema"] } } })).toBe(true);
+    expect(staffAgentGuidance()).toMatch(/customer_db_query/);
+    expect(staffAgentGuidance()).toMatch(/look it up yourself right away/);
+    expect(customerAgentGuidance()).not.toContain("customer_db_query");
   });
 
   it("keeps an agent allowed plan_options restricted-safe", () => {
