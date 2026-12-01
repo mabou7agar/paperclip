@@ -29,7 +29,6 @@ import {
   type AiConnectionBinding,
   type AiConnectionList,
   aiConnectionPoolConfigSchema,
-  aiProviderSchema,
 } from "@paperclipai/shared";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
@@ -37,7 +36,6 @@ import { accessService } from "../services/access.js";
 import { logActivity } from "../services/activity-log.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { hasOwnAiDefault, lendAiAccount, listAiAccountSponsors, stopLendingAiAccount } from "../services/ai-account-sponsors.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -414,65 +412,6 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       res.json({ ok: true });
     },
   );
-  // A person lends their own default account to one agent, for that agent's
-  // runs on behalf of people who have no default of their own (team members in
-  // chats). Only a signed-in person can lend, and only their own account.
-  router.get("/companies/:companyId/ai-account-sponsors", managementGuard("connections:read", "GET /companies/:companyId/ai-account-sponsors", { personal: true }), async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertBoard(req);
-    assertCompanyAccess(req, companyId);
-    res.json({ sponsors: await listAiAccountSponsors(db, companyId) });
-  });
-  router.put("/companies/:companyId/ai-account-sponsors", managementGuard("connections:configure", "PUT /companies/:companyId/ai-account-sponsors", { personal: true }), async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertBoard(req);
-    assertCompanyAccess(req, companyId);
-    const userId = getActorInfo(req).actorId;
-    if (!userId || userId === "local-board") throw forbidden("Sign in to lend your account");
-    if (req.actor.memberships?.some((m) => m.companyId === companyId && m.membershipRole === "viewer"))
-      throw forbidden("Viewers cannot lend accounts");
-    const input = z.object({ agentId: z.string().uuid(), provider: aiProviderSchema }).strict().safeParse(req.body);
-    if (!input.success) throw unprocessable("Choose an agent and a provider");
-    const [agent] = await db.select({ id: agents.id }).from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.id, input.data.agentId))).limit(1);
-    if (!agent) throw notFound("Agent not found");
-    if (!(await hasOwnAiDefault(db, companyId, userId, input.data.provider)))
-      throw unprocessable("Choose your own default account for this provider first");
-    await lendAiAccount(db, { companyId, agentId: agent.id, provider: input.data.provider, sponsorUserId: userId });
-    await logActivity(db, {
-      companyId,
-      ...connectionRequestActor(req),
-      action: "ai_account.lent",
-      entityType: "agent",
-      entityId: agent.id,
-      details: { provider: input.data.provider },
-    });
-    res.json({ ok: true, agentId: agent.id, provider: input.data.provider, sponsorUserId: userId });
-  });
-  router.delete("/companies/:companyId/ai-account-sponsors/:agentId/:provider", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-account-sponsors/:agentId/:provider", { personal: true }), async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertBoard(req);
-    assertCompanyAccess(req, companyId);
-    const input = z.object({ agentId: z.string().uuid(), provider: aiProviderSchema }).safeParse(req.params);
-    if (!input.success) throw unprocessable("Choose an agent and a provider");
-    const userId = getActorInfo(req).actorId;
-    const current = (await listAiAccountSponsors(db, companyId))
-      .find((row) => row.agentId === input.data.agentId && row.provider === input.data.provider);
-    if (!current) return res.json({ ok: true, removed: false });
-    // The lender, or anyone who manages AI connections, may stop the loan.
-    if (current.sponsorUserId !== userId && !(await canManageAiConnections(db, req, companyId)))
-      throw forbidden("Only the account owner or a connections manager can stop this");
-    await stopLendingAiAccount(db, { companyId, ...input.data });
-    await logActivity(db, {
-      companyId,
-      ...connectionRequestActor(req),
-      action: "ai_account.lending_stopped",
-      entityType: "agent",
-      entityId: input.data.agentId,
-      details: { provider: input.data.provider },
-    });
-    res.json({ ok: true, removed: true });
-  });
   router.get("/companies/:companyId/ai-connections/login/:sessionId/setup", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/login/:sessionId/setup", { personal: true }), async (req, res) => {
     const [session] = await db.select().from(adapterAuthSessions).where(and(
       eq(adapterAuthSessions.companyId, req.params.companyId as string),

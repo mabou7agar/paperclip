@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { aiConnectionBindingSchema } from "@paperclipai/shared";
-import { aiAccountUserFor } from "./ai-account-sponsors.js";
+import { aiAccountUserFor } from "./ai-account-fallback.js";
 import { providerQuotaProbeRepository } from "../repositories/provider-quota-probes.js";
 import { phaseRoutingService } from "./phase-routing.js";
 import { connectionUsageCapsService } from "./connection-usage-caps.js";

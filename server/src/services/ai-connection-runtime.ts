@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { type Db, companySecrets, connectionGrants } from "@paperclipai/db";
-import { aiAccountUserFor } from "./ai-account-sponsors.js";
+import { aiAccountUserFor } from "./ai-account-fallback.js";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema, aiRoutingHarness,
