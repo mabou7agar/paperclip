@@ -124,6 +124,9 @@ describe("customer-facing messages", () => {
     expect(customerAgentGuidance()).not.toMatch(/osarh/i);
     expect(customerAgentGuidance()).toMatch(/their own plain yes/);
     expect(customerAgentGuidance()).toMatch(/Never call request again for a yes or no/);
+    expect(customerAgentGuidance()).toMatch(/As soon as they agree, call file_customer_request/);
+    expect(customerAgentGuidance()).toMatch(/never your reasoning/);
+    expect(staffAgentGuidance()).toMatch(/never your reasoning/);
     expect(customerAgentGuidance()).not.toMatch(/Herm[ae]s/i);
     // Customer guidance never mentions the staff-only tool.
     expect(customerAgentGuidance()).not.toContain("ask_database_admin");
