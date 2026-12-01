@@ -99,4 +99,8 @@ export const platformApiConnectionSchema = z.object({
     enabled: z.boolean(),
     basePath: z.string().trim().max(300).nullable().optional(),
   }).strict().nullable().optional(),
+  mailLookup: z.object({
+    messagesSql: z.string().trim().max(5000).nullable().optional(),
+    blocksSql: z.string().trim().max(5000).nullable().optional(),
+  }).strict().nullable().optional(),
 }).strict();

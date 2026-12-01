@@ -29,9 +29,12 @@ export const ASK_DATABASE_ADMIN_TOOL_NAME = "ask_database_admin";
 export const FIND_ACCOUNT_TOOL_NAME = "find_account";
 /** The account's current plan and the plans it could upgrade or renew to, with totals (read only). */
 export const PLAN_OPTIONS_TOOL_NAME = "plan_options";
+/** Recent emails to one address and whether the address is blocked (read only, by address fingerprint). */
+export const MAIL_STATUS_TOOL_NAME = "mail_status";
 export type CustomerToolName =
   | typeof ACCOUNT_INFO_TOOL_NAME | typeof ACCOUNT_ACTION_TOOL_NAME | typeof FILE_CUSTOMER_REQUEST_TOOL_NAME | typeof ASK_DATABASE_ADMIN_TOOL_NAME
-  | typeof FIND_ACCOUNT_TOOL_NAME | typeof PLAN_OPTIONS_TOOL_NAME | typeof CUSTOMER_DB_QUERY_TOOL_NAME | typeof CUSTOMER_DB_SCHEMA_TOOL_NAME;
+  | typeof FIND_ACCOUNT_TOOL_NAME | typeof PLAN_OPTIONS_TOOL_NAME | typeof CUSTOMER_DB_QUERY_TOOL_NAME | typeof CUSTOMER_DB_SCHEMA_TOOL_NAME
+  | typeof MAIL_STATUS_TOOL_NAME;
 
 /**
  * Old tool names still accepted (in restrictedTools.allow and in tool calls)
@@ -45,7 +48,7 @@ export const CUSTOMER_TOOL_ALIASES: Readonly<Record<string, CustomerToolName>> =
 
 /** Tools a customer-facing (restricted) agent may hold: canonical names and their old aliases. */
 export const CUSTOMER_TOOL_NAMES = [
-  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME, PLAN_OPTIONS_TOOL_NAME,
+  ACCOUNT_INFO_TOOL_NAME, FILE_CUSTOMER_REQUEST_TOOL_NAME, ACCOUNT_ACTION_TOOL_NAME, ASK_DATABASE_ADMIN_TOOL_NAME, FIND_ACCOUNT_TOOL_NAME, PLAN_OPTIONS_TOOL_NAME, MAIL_STATUS_TOOL_NAME,
   // Read-only database lookups: staff mode only (team chats), never listed in customer mode.
   "customer_db_query", "customer_db_schema",
   ...Object.keys(CUSTOMER_TOOL_ALIASES),
@@ -64,7 +67,7 @@ export const STAFF_TOOL_ALIASES: Readonly<Record<string, StaffToolName>> = Objec
 
 export function canonicalCustomerTool(name: unknown): CustomerToolName | null {
   if (name === ACCOUNT_INFO_TOOL_NAME || name === ACCOUNT_ACTION_TOOL_NAME || name === FILE_CUSTOMER_REQUEST_TOOL_NAME || name === ASK_DATABASE_ADMIN_TOOL_NAME
-    || name === FIND_ACCOUNT_TOOL_NAME || name === PLAN_OPTIONS_TOOL_NAME) return name;
+    || name === FIND_ACCOUNT_TOOL_NAME || name === PLAN_OPTIONS_TOOL_NAME || name === MAIL_STATUS_TOOL_NAME) return name;
   if (name === CUSTOMER_DB_QUERY_TOOL_NAME || name === CUSTOMER_DB_SCHEMA_TOOL_NAME) return name;
   return typeof name === "string" ? CUSTOMER_TOOL_ALIASES[name] ?? null : null;
 }
@@ -165,6 +168,33 @@ export function planOptionsTool(profile: Pick<PlatformProfile, "accountNoun">, m
     inputSchema: mode === "staff"
       ? { type: "object", properties: { accountId: ACCOUNT_ID_SCHEMA }, required: ["accountId"], additionalProperties: false }
       : { type: "object", properties: {}, required: [], additionalProperties: false },
+  };
+}
+
+/**
+ * Email delivery for one address: its recent emails (purpose, status, times,
+ * failure reason) and whether sending to it is blocked. Customer mode sees
+ * only emails sent for the conversation's own account; staff mode may name
+ * an account or look across all of them.
+ */
+export function mailStatusTool(profile: Pick<PlatformProfile, "accountNoun">, mode: SupportToolMode = "customer"): McpTool {
+  const noun = profile.accountNoun.en;
+  return {
+    name: MAIL_STATUS_TOOL_NAME,
+    description:
+      `Check whether emails (login codes, notifications, announcements) reached one email address${mode === "staff" ? `; accountId optionally limits it to one ${noun}` : ` for this conversation's ${noun}`}. ` +
+      "Returns the most recent emails with purpose, status (delivered, bounced, suppressed = blocked by the mail provider, temporary_failure, complained, queued...), their times and the failure reason, " +
+      "plus whether sending to the address is blocked or paused and why (a reason such as invalid_address means the address failed the address check, so emails to it are skipped). The address is never stored or returned. Read only; nothing changes. " +
+      "Explain the result in plain words: for example a blocked address after a bounce means the provider stopped sending to it, so they should check the spelling or use another address and the team can unblock it once fixed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        email: { type: "string", minLength: 3, maxLength: 254 },
+        ...(mode === "staff" ? { accountId: ACCOUNT_ID_SCHEMA } : {}),
+      },
+      required: ["email"],
+      additionalProperties: false,
+    },
   };
 }
 
@@ -277,6 +307,7 @@ export function customerToolFor(name: string, profile: PlatformProfile, mode: Su
   if (canonical === FILE_CUSTOMER_REQUEST_TOOL_NAME)
     return allowed.includes(PLAN_OPTIONS_TOOL_NAME) && profile.planChanges.enabled ? fileCustomerRequestTool(profile, mode) : FILE_CUSTOMER_REQUEST_TOOL;
   if (canonical === PLAN_OPTIONS_TOOL_NAME) return profile.planChanges.enabled ? planOptionsTool(profile, mode) : null;
+  if (canonical === MAIL_STATUS_TOOL_NAME) return profile.mailLookup ? mailStatusTool(profile, mode) : null;
   if (canonical === ASK_DATABASE_ADMIN_TOOL_NAME) return mode === "staff" ? askDatabaseAdminTool(profile) : null;
   if (canonical === FIND_ACCOUNT_TOOL_NAME) return mode === "staff" ? findAccountTool(profile) : null;
   if (canonical === CUSTOMER_DB_QUERY_TOOL_NAME) return mode === "staff" ? customerDbQueryTool(profile) : null;

@@ -14,6 +14,7 @@ import {
   ASK_DATABASE_ADMIN_TOOL_NAME,
   FIND_ACCOUNT_TOOL_NAME,
   PLAN_OPTIONS_TOOL_NAME,
+  MAIL_STATUS_TOOL_NAME,
   CUSTOMER_DB_QUERY_TOOL_NAME,
   CUSTOMER_DB_SCHEMA_TOOL_NAME,
   CUSTOMER_TOOL_NAMES,
@@ -31,6 +32,7 @@ import {
 import { likeSearchTerm, searchParams } from "../services/customer-platform/configured-sql.js";
 import { isLowTrustSourcedIssue } from "../services/low-trust-runtime-containment.js";
 import { planApi, type PlanOptions } from "../services/customer-platform/plan-api.js";
+import { mailStatusAnswer } from "../services/customer-platform/mail-status.js";
 
 export const CUSTOMER_TOOLS_MCP_PATH = "/mcp/customer-tools";
 export const DATABASE_TOOLS_MCP_PATH = "/mcp/database-tools";
@@ -236,6 +238,22 @@ export function supportToolRoutes(db: Db, options: {
           const sender = await wakeCommentSender(db, context);
           const asked = await customerRequests.askDatabaseAdmin(context, args, sender.rows, profile.accountNoun);
           return { reference: asked.reference, message: "Sent to the database administrator. Give the team member the reference and tell them the answer will be posted in this chat." };
+        }
+        if (name === MAIL_STATUS_TOOL_NAME) {
+          // Customer mode: the client group's account only. Staff mode: an optional validated accountId.
+          const keys = Object.keys(args);
+          if (keys.some((key) => key !== "email" && !(staffMode && key === "accountId")))
+            throw new CustomerDbQueryError("invalid_input", staffMode ? "Only email and accountId are accepted." : "Only email is accepted.");
+          if (!profile.mailLookup) throw new CustomerDbQueryError("mail_status_unavailable", "Email delivery cannot be checked from here yet; offer to pass the question to the team.");
+          const accountId = staffMode
+            ? (args.accountId === undefined || args.accountId === null || args.accountId === "" ? null : normalizeAccountId(args.accountId))
+            : context.clientGroup ? normalizeAccountId(context.clientGroup.academyId) : null;
+          if (!staffMode && !accountId) throw new CustomerDbQueryError("account_not_linked", `No ${noun} is linked to this conversation yet; the team will need to answer.`);
+          const databaseId = await connections.academyDataSourceId(context.companyId);
+          if (!databaseId) throw new CustomerDbQueryError("data_source_unavailable", `The ${noun} data source is not set up.`);
+          return mailStatusAnswer(queries, {
+            companyId: context.companyId, databaseId, actor, lookup: profile.mailLookup, email: args.email, accountId, mode: staffMode ? "staff" : "customer",
+          });
         }
         if (name === PLAN_OPTIONS_TOOL_NAME) {
           // Customer mode: the client group's account only. Staff mode: the validated accountId.
