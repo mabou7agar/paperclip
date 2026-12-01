@@ -59,7 +59,13 @@ export const PLAN_LINK_TTL_MS = 48 * 60 * 60_000;
 /** After expiry the link is checked for this long more, so a late payment or the platform's "expired" is still seen. */
 export const PLAN_LINK_GRACE_MS = 2 * 60 * 60_000;
 export const PLAN_LINK_SWEEP_INTERVAL_MS = 2 * 60_000;
-export const PLAN_LINK_SWEEP_BATCH = 25;
+export const PLAN_LINK_SWEEP_BATCH = 50;
+/**
+ * How long a link stays a candidate: well past expiry plus grace, so the
+ * "still pending after expiry + grace" fallback and a late payment are seen
+ * even if either side was down around the expiry.
+ */
+export const PLAN_LINK_WATCH_MS = PLAN_LINK_TTL_MS + PLAN_LINK_GRACE_MS + 24 * 60 * 60_000;
 export const PLAN_LINK_KEY_PREFIX = "plan-upgrade-link:";
 
 /** Errors after which the platform may or may not have acted: the same attempt (same requestId and body) is retried. */
@@ -152,6 +158,8 @@ export interface SentLink {
   pricePeriod: PricePeriod;
   sentByUserId: string;
   accountId: string;
+  /** False when the customer's chat could not be found: the link never reached the customer. */
+  published: boolean;
 }
 
 function parseSentLink(details: Record<string, unknown> | null): SentLink | null {
@@ -164,6 +172,7 @@ function parseSentLink(details: Record<string, unknown> | null): SentLink | null
   return {
     requestId: details.requestId, orderId: details.orderId, expiresAt: details.expiresAt, total, currency: details.currency,
     packageTitle: title, pricePeriod: details.pricePeriod as PricePeriod, sentByUserId: details.sentByUserId, accountId: details.accountId,
+    published: details.published !== false,
   };
 }
 
@@ -226,7 +235,8 @@ export function planUpgradeState(rows: readonly PlanActivityRow[], requestIssueI
     const attempt = attemptNumber(latestLink.details);
     const link = sent.get(requestId) ?? null;
     const ended = link !== null && (resolved.has(link.orderId) || Date.parse(link.expiresAt) <= now.getTime());
-    if (link && !ended) liveLink = link;
+    // A link that never reached the customer is not live: the next 4 replays the same request and posts it.
+    if (link && !ended && link.published) liveLink = link;
     linkAttempt = linkFailed.has(requestId) || ended
       ? { requestId: planRequestId(requestIssueId, "link", attempt + 1), attempt: attempt + 1, reuse: false }
       : { requestId, attempt, reuse: true };
@@ -258,11 +268,13 @@ const AR_START = "(?:^|[\\s(،,])";
 const METHOD_PATTERNS: Array<[ForcePaymentMethod, RegExp]> = [
   ["bank_transfer", new RegExp(`\\bbank\\s*transfer\\b|\\bwire\\s*transfer\\b|تحويل\\s*بنكي|حوال[ةه]\\s*بنكي[ةه]?`, "i")],
   ["cash", new RegExp(`\\bcash\\b|${AR_START}(?:كاش|نقد(?:ا|ًا|اً|ي)?)${AR_END}`, "i")],
-  ["waived", new RegExp(`\\bwaived?\\b|\\bfree\\b|\\bno\\s+charge\\b|${AR_START}(?:مجان(?:ي|ا|ًا|اً|ية)?|إعفاء|اعفاء|بدون\\s+مقابل)${AR_END}`, "i")],
+  ["waived", new RegExp(`\\bwaived?\\b|\\bno\\s+charge\\b|${AR_START}(?:مجان(?:ي|ا|ًا|اً|ية)?|إعفاء|اعفاء|بدون\\s+مقابل)${AR_END}`, "i")],
 ];
 const REFERENCE = /(?:\bref(?:erence)?\b\.?|مرجع|رقم\s+العملية)\s*(?:no\.?|number|رقم)?\s*[:#=]?\s*([A-Za-z0-9][A-Za-z0-9/_-]{1,63})/i;
+/** A reference must contain a digit: "ref owner" is not one. */
+const HAS_DIGIT = /\d/;
 const NUMBER = "(\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,7}(?:\\.\\d{1,2})?)";
-const CURRENCY_WORD = "(?:SAR|SR|S\\.R\\.?|ريال(?:ا|اً)?|ر\\.س\\.?)";
+const CURRENCY_WORD = "(?:(?:SAR|SR|S\\.R\\.?)(?![A-Za-z])|ريال(?:ا|اً)?|ر\\.س\\.?)";
 const AMOUNT_AFTER = new RegExp(`(?<![\\d.,])${NUMBER}\\s*${CURRENCY_WORD}`, "gi");
 const AMOUNT_BEFORE = new RegExp(`${CURRENCY_WORD}\\s*${NUMBER}(?![\\d.,])`, "gi");
 
@@ -276,7 +288,8 @@ export function parseForcePayment(text: string): ForcePayment {
   const value = asciiDigits(text.normalize("NFKC"));
   const methods = METHOD_PATTERNS.filter(([, pattern]) => pattern.test(value)).map(([method]) => method);
   const method: ForcePaymentMethod = methods.length === 1 ? methods[0]! : "other";
-  const reference = REFERENCE.exec(value)?.[1];
+  const candidate = REFERENCE.exec(value)?.[1];
+  const reference = candidate && HAS_DIGIT.test(candidate) ? candidate : undefined;
   const amounts = new Set<number>();
   for (const pattern of [AMOUNT_AFTER, AMOUNT_BEFORE]) {
     for (const match of value.matchAll(pattern)) {
@@ -466,6 +479,8 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
       if (!UNCERTAIN_CODES.has(code))
         await audit(db, { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_LINK_FAILED, details: { requestId: attempt.requestId, code } });
       logger.warn({ issueId: issue.id, code }, "plan upgrade payment link failed");
+      if (UNCERTAIN_CODES.has(code))
+        return `${reference}: the payment link could not be confirmed (${platformMessage(error)}). Send 4 again to re-check the same request safely; it never creates a second link.`;
       return `${reference}: no payment link was sent. ${platformMessage(error)}`;
     }
     const target = await requestOriginChatTarget(db, { companyId: input.companyId, originId: issue.originId });
@@ -557,8 +572,9 @@ export function planUpgradeActions(db: Db, deps: PlanActionDeps = {}) {
       if (!UNCERTAIN_CODES.has(code))
         await audit(db, { companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_FORCE_FAILED, details: { requestId: attempt.requestId, code } });
       logger.warn({ issueId: issue.id, code }, "plan upgrade force failed");
-      const retry = UNCERTAIN_CODES.has(code) ? " Send 5 again to retry the same request (your earlier reason is reused)." : "";
-      return `${reference}: the plan was not upgraded. ${platformMessage(error)}${retry}`;
+      if (UNCERTAIN_CODES.has(code))
+        return `${reference}: the upgrade could not be confirmed (${platformMessage(error)}). It may or may not have been applied. Send 5 again to re-check the same request safely (your earlier reason is reused; it is never applied twice). · لم يتأكد تطبيق الترقية. أرسل 5 مجددًا للتحقق من نفس الطلب.`;
+      return `${reference}: the plan was not upgraded. ${platformMessage(error)}`;
     }
     await audit(db, {
       companyId: input.companyId, requestIssueId: issue.id, actorUserId: input.actorUserId, action: PLAN_FORCED,
@@ -619,9 +635,10 @@ export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<Platfo
   const now = deps.now ?? (() => new Date());
   const batchSize = deps.batchSize ?? PLAN_LINK_SWEEP_BATCH;
   const issuesSvc = issueService(db);
+  let rotation = 0;
 
   async function candidates(): Promise<PlanLinkCandidate[]> {
-    const since = new Date(now().getTime() - PLAN_LINK_TTL_MS - PLAN_LINK_GRACE_MS);
+    const since = new Date(now().getTime() - PLAN_LINK_WATCH_MS);
     const sent = await db
       .select({ companyId: activityLog.companyId, entityId: activityLog.entityId, details: activityLog.details })
       .from(activityLog)
@@ -642,7 +659,13 @@ export function planUpgradeLinkWatcher(db: Db, deps: { platformApi?: Pick<Platfo
         inArray(activityLog.entityId, [...new Set(links.map((link) => link.requestIssueId))]),
       ));
     const done = new Set(resolved.map((row) => (row.details as { orderId?: unknown } | null)?.orderId).filter((id): id is string => typeof id === "string"));
-    return links.filter((candidate) => !done.has(candidate.link.orderId)).slice(0, batchSize);
+    // One candidate per order (a replayed link is logged again), latest record wins.
+    const open = [...new Map(links.filter((candidate) => !done.has(candidate.link.orderId)).map((candidate) => [`${candidate.companyId}:${candidate.link.orderId}`, candidate])).values()];
+    if (open.length <= batchSize) return open;
+    // More open links than one sweep checks: rotate so none is starved.
+    const start = (rotation * batchSize) % open.length;
+    rotation += 1;
+    return [...open.slice(start), ...open.slice(0, start)].slice(0, batchSize);
   }
 
   /** Apply one outcome exactly once. Returns false when another sweep already recorded it. */

@@ -55,7 +55,7 @@ describe("support alert actions", () => {
   });
 
   it("refuses unknown numbers, extra text on 1 or 3, and 2 without a reply", () => {
-    expect(parseSupportAlertAction("4")).toEqual({ kind: "invalid", reason: "unknown" });
+    expect(parseSupportAlertAction("6")).toEqual({ kind: "invalid", reason: "unknown" });
     expect(parseSupportAlertAction("12")).toEqual({ kind: "invalid", reason: "unknown" });
     expect(parseSupportAlertAction("who has this?")).toEqual({ kind: "invalid", reason: "unknown" });
     expect(parseSupportAlertAction("1 tomorrow")).toEqual({ kind: "invalid", reason: "unknown" });

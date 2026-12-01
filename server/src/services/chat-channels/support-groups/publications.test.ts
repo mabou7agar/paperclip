@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../../chat-work-notifications.js", () => ({ notifyChatPublicationWork: vi.fn(async () => undefined) }));
 
-const { recordSupportGroupAlert, recordSupportGroupCloseNotice, supportGroupTarget } = await import("./publications.js");
+const { recordSupportGroupAlert, recordSupportGroupCloseNotice, recordSupportGroupNotice, supportGroupTarget } = await import("./publications.js");
 
 /** A connection stand-in: each select returns the next queued result; inserts are recorded. */
 function fakeDb(results: unknown[][], options: { duplicate?: boolean } = {}) {
@@ -88,6 +88,19 @@ describe("support group close notice", () => {
     expect((withGroup.inserted[0]!.payload as { text: string }).text).toContain("closed (cancelled). The customer was told: the standard update.");
     const without = fakeDb([[]]);
     expect(await recordSupportGroupCloseNotice(without.db, { companyId: "co-1", requestIssueId: "req-1", reference: "OSA-700", status: "done", reply: null })).toBe(false);
+    expect(without.inserted).toHaveLength(0);
+  });
+});
+
+describe("support group notice", () => {
+  it("posts once per key to the group's latest conversation, and nothing without a group", async () => {
+    const { db, inserted } = fakeDb([RESOURCE, ENDPOINT, CONVERSATION]);
+    expect(await recordSupportGroupNotice(db, { companyId: "co-1", idempotencyKey: "plan-upgrade-paid:991", text: "OSA-800: paid." })).toBe(true);
+    expect(inserted[0]).toMatchObject({ conversationId: "conv-support", idempotencyKey: "plan-upgrade-paid:991" });
+    const duplicate = fakeDb([RESOURCE, ENDPOINT, CONVERSATION], { duplicate: true });
+    expect(await recordSupportGroupNotice(duplicate.db, { companyId: "co-1", idempotencyKey: "plan-upgrade-paid:991", text: "OSA-800: paid." })).toBe(false);
+    const without = fakeDb([[]]);
+    expect(await recordSupportGroupNotice(without.db, { companyId: "co-1", idempotencyKey: "k", text: "x" })).toBe(false);
     expect(without.inserted).toHaveLength(0);
   });
 });

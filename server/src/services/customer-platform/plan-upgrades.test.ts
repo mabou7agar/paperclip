@@ -118,6 +118,9 @@ describe("payment details in a 5 reply", () => {
     expect(parseForcePayment("customer is a partner")).toEqual({ method: "other" });
     expect(parseForcePayment("cash or bank transfer, not sure")).toEqual({ method: "other" });
     expect(parseForcePayment("paid 100 SAR and 200 SAR")).toEqual({ method: "other" });
+    expect(parseForcePayment("ref owner approved")).toEqual({ method: "other" });
+    expect(parseForcePayment("500 Sara said ok")).toEqual({ method: "other" });
+    expect(parseForcePayment("free for a partner")).toEqual({ method: "other" });
   });
 });
 
@@ -183,6 +186,16 @@ describe("4: payment link", () => {
     expect(reply).toContain("1035.00 SAR");
     expect(reply).toContain("48 hours");
     expect(reply).not.toContain("plan-pay");
+  });
+
+  it("replays a link that never reached the customer and posts it now", async () => {
+    const first = planRequestId(REQUEST, "link", 0);
+    const { db, inserted } = fakeDb([[filed(), row(PLAN_LINK_REQUESTED, { requestId: first, attempt: 0 }), sentLink(first, { published: false })], [{ name: "Sara" }]]);
+    const { platformApi, requests } = platform([{ status: 201, body: { ...LINK_BODY, status: "replayed" } }]);
+    await planUpgradeActions(db, { platformApi, now: () => NOW }).sendPaymentLink({ companyId: "co-1", issue: ISSUE, actorUserId: "staff-1", sender: WA_SENDER, endpointSetup: null });
+    expect(requests[0]!.body).toMatchObject({ requestId: first });
+    expect(inserted).toHaveLength(1);
+    expect(logged(PLAN_LINK_REQUESTED)).toHaveLength(0);
   });
 
   it("does not call again while a link is live", async () => {
@@ -258,6 +271,16 @@ describe("5: force", () => {
     expect(reply).toMatch(/bank transfer, ref TX9, 1035.00 SAR/);
   });
 
+  it("says an unconfirmed force may have applied, and keeps the attempt for a safe re-check", async () => {
+    const { db } = fakeDb([[filed()], [{ name: "Sara" }]]);
+    const reply = await planUpgradeActions(db, { platformApi: platform([new PlatformApiError("timeout")]).platformApi, staff: approver, now: () => NOW })
+      .force({ companyId: "co-1", issue: ISSUE, actorUserId: "staff-1", sender: WA_SENDER, endpointSetup: null }, "cash at office");
+    expect(reply).toMatch(/could not be confirmed/);
+    expect(reply).not.toMatch(/was not upgraded/);
+    expect(logged(PLAN_FORCE_FAILED)).toHaveLength(0);
+    expect(issues.update).not.toHaveBeenCalled();
+  });
+
   it("retries an unanswered force with the same requestId and stored reason", async () => {
     const first = planRequestId(REQUEST, "force", 0);
     const { db } = fakeDb([[filed(), row(PLAN_FORCE_REQUESTED, { requestId: first, attempt: 0, reason: "cash at office", payment: { method: "cash" } })], [{ name: "Sara" }]]);
@@ -298,6 +321,22 @@ describe("paid-link watcher", () => {
     expect((await planUpgradeLinkWatcher(done.db, { platformApi: platform([]).platformApi, now: () => NOW }).sweep()).examined).toBe(0);
     const waiting = fakeDb([[candidateRow], []]);
     expect(await planUpgradeLinkWatcher(waiting.db, { platformApi: platform([order("pending")]).platformApi, now: () => NOW }).sweep()).toMatchObject({ pending: 1, ended: 0 });
+  });
+
+  it("treats a link still pending after expiry plus grace as expired", async () => {
+    const { db } = fakeDb([[candidateRow], [], [], [{ ...(ISSUE as object), status: "in_progress" }]]);
+    const result = await planUpgradeLinkWatcher(db, { platformApi: platform([order("pending")]).platformApi, now: () => new Date("2026-12-03T12:30:00Z") }).sweep();
+    expect(result.ended).toBe(1);
+    expect(logged(PLAN_LINK_RESOLVED)[0].details).toMatchObject({ state: "expired" });
+    expect(notices.recordSupportGroupNotice).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ idempotencyKey: "plan-upgrade-link-ended:991" }));
+  });
+
+  it("checks every open link across sweeps when there are more than one batch", async () => {
+    const rows = ["1", "2", "3"].map((orderId) => ({ companyId: "co-1", entityId: REQUEST, details: { ...candidateRow.details, orderId } }));
+    const watcher = planUpgradeLinkWatcher(fakeDb([rows, [], rows, []]).db, { platformApi: platform([]).platformApi, now: () => NOW, batchSize: 2 });
+    const first = (await watcher.candidates()).map((candidate) => candidate.link.orderId);
+    const second = (await watcher.candidates()).map((candidate) => candidate.link.orderId);
+    expect(new Set([...first, ...second])).toEqual(new Set(["1", "2", "3"]));
   });
 
   it("tells the group about an ended link and leaves the request open", async () => {
