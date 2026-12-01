@@ -184,7 +184,7 @@ export function mailStatusTool(profile: Pick<PlatformProfile, "accountNoun">, mo
     description:
       `Check whether emails (login codes, notifications, announcements) reached one email address${mode === "staff" ? `; accountId optionally limits it to one ${noun}` : ` for this conversation's ${noun}`}. ` +
       "Returns the most recent emails with purpose, status (delivered, bounced, suppressed = blocked by the mail provider, temporary_failure, complained, queued...), their times and the failure reason, " +
-      "plus whether sending to the address is blocked. The address is never stored or returned. Read only; nothing changes. " +
+      "plus whether sending to the address is blocked or paused and why (a reason such as invalid_address means the address failed the address check, so emails to it are skipped). The address is never stored or returned. Read only; nothing changes. " +
       "Explain the result in plain words: for example a blocked address after a bounce means the provider stopped sending to it, so they should check the spelling or use another address and the team can unblock it once fixed.",
     inputSchema: {
       type: "object",
