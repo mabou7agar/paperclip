@@ -383,3 +383,21 @@ describe("account search text", () => {
     expect(searchParams("SELECT id FROM t WHERE a LIKE ? OR b LIKE ?", "%x%")).toEqual(["%x%", "%x%"]);
   });
 });
+
+describe("mail lookup settings", () => {
+  const messagesSql = "SELECT status FROM outbound_mail WHERE recipient_hash = ? AND (? IS NULL OR website_id = ?) ORDER BY id DESC LIMIT 20";
+  const blocksSql = "SELECT 'provider_block' AS kind, suppressed AS active FROM mail_suppressions WHERE recipient_hash = ? UNION ALL SELECT 'temporary_pause' AS kind, cooldown_until > UTC_TIMESTAMP(6) AS active FROM mail_recipient_cooldowns WHERE recipient_hash = ?";
+  const base = { settingsPath: "/api/accounts/{accountId}/settings" };
+
+  it("saves, keeps and clears the lookup; checks it like any saved SQL", () => {
+    const saved = normalizePlatformProfile({ ...base, mailLookup: { messagesSql: `${messagesSql};`, blocksSql } }, DEFAULT_PLATFORM_PROFILE);
+    expect(saved.mailLookup).toEqual({ messagesSql, blocksSql });
+    expect(normalizePlatformProfile(base, saved).mailLookup).toEqual(saved.mailLookup);
+    expect(normalizePlatformProfile({ ...base, mailLookup: null }, saved).mailLookup).toBeNull();
+    expect(normalizePlatformProfile({ ...base, mailLookup: { messagesSql, blocksSql: "" } }, saved).mailLookup).toEqual({ messagesSql, blocksSql: null });
+    expect(() => normalizePlatformProfile({ ...base, mailLookup: { messagesSql: "DELETE FROM outbound_mail WHERE recipient_hash = ?" } }, saved)).toThrow();
+    expect(() => normalizePlatformProfile({ ...base, mailLookup: { messagesSql: "SELECT status FROM outbound_mail" } }, saved)).toThrow(/one to four/);
+    expect(resolvePlatformProfile({ mailLookup: { messagesSql, blocksSql: null } } as never).mailLookup).toEqual({ messagesSql, blocksSql: null });
+    expect(resolvePlatformProfile(null).mailLookup).toBeNull();
+  });
+});
