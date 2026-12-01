@@ -1209,11 +1209,16 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     previous:
       skippedStageIds.length === (existingState?.completedStageIds ?? []).length
         ? existingState
-        : buildStateWithCompletedStages({
-            previous: existingState,
-            completedStageIds: skippedStageIds,
-            returnAssignee,
-          }),
+        // A rerouted resubmit that auto-skipped the earlier stage keeps the
+        // saved review state (counters, capture, progress); buildPendingState
+        // still scopes the stage-specific flags to the requesting stage.
+        : resumesEarlierStage && existingState
+          ? { ...existingState, completedStageIds: skippedStageIds }
+          : buildStateWithCompletedStages({
+              previous: existingState,
+              completedStageIds: skippedStageIds,
+              returnAssignee,
+            }),
     policy: input.policy,
     stage: pendingStage,
     participant,

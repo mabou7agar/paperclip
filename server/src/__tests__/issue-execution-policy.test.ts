@@ -1743,6 +1743,88 @@ describe("issue execution policy transitions", () => {
         currentParticipant: { type: "user", userId: ctoUserId },
       });
     });
+
+    // The requesting stage is always the last one in these fixtures.
+    function savedReviewState(policy: IssueExecutionPolicy): IssueExecutionState {
+      const requestingStageId = policy.stages[policy.stages.length - 1].id;
+      return {
+        ...changesRequestedAt(policy, [policy.stages[0].id]),
+        currentStageId: requestingStageId,
+        currentStageIndex: policy.stages.length - 1,
+        sourceReviewCapture: {
+          schema: 1,
+          companyId: "55555555-5555-4555-8555-555555555555",
+          issueId: "66666666-6666-4666-8666-666666666666",
+          projectId: "77777777-7777-4777-8777-777777777777",
+          repositoryId: "repo-1",
+          workspaceId: "88888888-8888-4888-8888-888888888888",
+          bindingRevision: 3,
+          writerRunId: "99999999-9999-4999-8999-999999999999",
+          stageId: requestingStageId,
+          participantAgentId: ctoAgentId,
+          candidateSha: "a".repeat(40),
+          eventKey: "b".repeat(64),
+        },
+        reviewProgress: {
+          stageId: requestingStageId,
+          stalledRounds: 1,
+          openFindingIds: [],
+          requiredGateIds: [],
+          creditedFindingIds: [],
+          creditedGateIds: [],
+          lastAssessment: null,
+        },
+        reviewEscalationAgentUsed: true,
+      };
+    }
+
+    it("keeps saved review state when a done resubmit auto-skips the earlier stage back to the requesting stage", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ]);
+      const saved = savedReviewState(policy);
+      const result = resubmit(policy, saved, "done");
+
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeUserId).toBe(ctoUserId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[2].id,
+        currentParticipant: { type: "user", userId: ctoUserId },
+        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+        changesRequestedCount: 2,
+        lastDecisionId: decisionId,
+        lastDecisionOutcome: "changes_requested",
+        sourceReviewCapture: saved.sourceReviewCapture,
+        reviewProgress: saved.reviewProgress,
+        reviewEscalationAgentUsed: true,
+      });
+    });
+
+    it("keeps counters but not stage-scoped flags when the auto-skip lands on a different stage", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ]);
+      const saved = savedReviewState(policy);
+      const result = resubmit(policy, saved, "done");
+      const state = result.patch.executionState as IssueExecutionState;
+
+      expect(result.patch.assigneeAgentId).toBe(ctoAgentId);
+      expect(state).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[2].id,
+        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+        changesRequestedCount: 2,
+        sourceReviewCapture: saved.sourceReviewCapture,
+      });
+      expect(state.reviewProgress).toBeUndefined();
+      expect(state.reviewEscalationAgentUsed).toBeUndefined();
+    });
   });
 
   describe("user participants", () => {
