@@ -2080,6 +2080,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               requestIssueId: supportAlert.requestIssueId,
               actorUserId: principalResolution.userId,
               text: message.text,
+              sender: {
+                principalId: principalResolution.principal.id,
+                provider: endpoint.provider,
+                externalId: principalResolution.principal.externalId,
+              },
+              endpointSetup: (endpoint.setup ?? null) as unknown as Record<string, unknown> | null,
             })
           : clientCommand && principalResolution.userId
           ? await applyClientGroupCommand(db, endpoint, resource, clientCommand, principalResolution.userId, {

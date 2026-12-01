@@ -146,3 +146,23 @@ export async function recordSupportGroupCloseNotice(
   }
   return insertPublication(tx, { companyId: input.companyId, target, idempotencyKey: `${SUPPORT_CLOSED_KEY_PREFIX}${input.requestIssueId}`, text });
 }
+
+/**
+ * Any other notice for the support team group (plan upgrade links and
+ * forced upgrades), once per idempotency key. A text the projection refuses is
+ * not sent. Never fails the caller's work: false when there is no group or
+ * conversation, or the key was already used.
+ */
+export async function recordSupportGroupNotice(
+  conn: Connection,
+  input: { companyId: string; idempotencyKey: string; text: string },
+): Promise<boolean> {
+  const target = await supportGroupTarget(conn, input.companyId);
+  if (target.status !== "ready") return false;
+  try {
+    projectSafeChatPublication({ classification: "external", source: "safe_milestone", text: input.text });
+  } catch {
+    return false;
+  }
+  return insertPublication(conn, { companyId: input.companyId, target, idempotencyKey: input.idempotencyKey, text: input.text });
+}

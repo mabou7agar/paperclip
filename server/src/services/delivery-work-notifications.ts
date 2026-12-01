@@ -160,6 +160,7 @@ export const DELIVERY_QUEUES = {
   nativeCheckpointExpiration: "native-checkpoint-expiration",
   jiraStatusSync: "jira-status-sync",
   chatQuietClose: "chat-quiet-close",
+  planUpgradeLinks: "plan-upgrade-links",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

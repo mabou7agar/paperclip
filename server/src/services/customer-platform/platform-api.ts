@@ -66,6 +66,14 @@ export interface PlatformProfile {
   infoTopics: InfoTopic[];
   accountLookupSql: string | null;
   staffApproval: { enabled: boolean; roles: string[] };
+  /** Plan upgrades from chat; off until the company turns them on. */
+  planChanges: PlanChangesSettings;
+}
+
+export interface PlanChangesSettings {
+  enabled: boolean;
+  /** Path template with {accountId} the plan endpoints hang off; null means the settings path's parent. */
+  basePath: string | null;
 }
 
 export const MAX_STAFF_ROLES = 10;
@@ -93,6 +101,7 @@ export const DEFAULT_PLATFORM_PROFILE: PlatformProfile = Object.freeze({
   infoTopics: [],
   accountLookupSql: null,
   staffApproval: { enabled: false, roles: ["owner"] },
+  planChanges: { enabled: false, basePath: null },
 }) as PlatformProfile;
 
 function localized(value: unknown): LocalizedText | null {
@@ -136,7 +145,32 @@ export function resolvePlatformProfile(raw: PlatformApiProfile | null | undefine
     infoTopics,
     accountLookupSql: typeof stored.accountLookupSql === "string" && stored.accountLookupSql.trim() ? stored.accountLookupSql : null,
     staffApproval: resolveStaffApproval(stored.staffApproval),
+    planChanges: resolvePlanChanges(stored.planChanges),
   };
+}
+
+function resolvePlanChanges(raw: unknown): PlanChangesSettings {
+  const value = raw as { enabled?: unknown; basePath?: unknown } | null | undefined;
+  let basePath: string | null = null;
+  if (typeof value?.basePath === "string" && value.basePath) {
+    try {
+      basePath = normalizePathTemplate(value.basePath, "The plan base path");
+    } catch {
+      basePath = null;
+    }
+  }
+  return { enabled: value?.enabled === true, basePath };
+}
+
+/** Plan change settings from a save: enabled, and an optional base path template. */
+export function normalizePlanChanges(input: unknown): PlanChangesSettings {
+  const value = input as { enabled?: unknown; basePath?: unknown } | null;
+  if (!value || typeof value !== "object") throw unprocessable("Plan changes need enabled (and optionally basePath)");
+  if (typeof value.enabled !== "boolean") throw unprocessable("Plan changes: enabled must be true or false");
+  const basePath = value.basePath === undefined || value.basePath === null || (typeof value.basePath === "string" && !value.basePath.trim())
+    ? null
+    : normalizePathTemplate(value.basePath, "The plan base path", "/api/accounts/{accountId}");
+  return { enabled: value.enabled, basePath: basePath ? basePath.replace(/\/+$/, "") : null };
 }
 
 function resolveStaffApproval(raw: unknown): PlatformProfile["staffApproval"] {
@@ -176,6 +210,7 @@ export interface PlatformProfileInput {
   infoTopics?: InfoTopic[] | null;
   accountLookupSql?: string | null;
   staffApproval?: { enabled: boolean; roles: string[] } | null;
+  planChanges?: { enabled: boolean; basePath?: string | null } | null;
 }
 
 function text(value: unknown, label: string, max: number): string {
@@ -194,15 +229,19 @@ function localizedInput(value: unknown, label: string, max: number): LocalizedTe
 
 /** Path template: starts with "/", contains {accountId} once, no query, fragment, "..", "//" or other braces. */
 export function normalizeSettingsPath(input: unknown): string {
+  return normalizePathTemplate(input, "The settings path", "/api/accounts/{accountId}/settings");
+}
+
+function normalizePathTemplate(input: unknown, label: string, example = "/api/accounts/{accountId}"): string {
   const path = typeof input === "string" ? input.trim() : "";
-  if (!path) throw unprocessable("Enter the settings path, for example /api/accounts/{accountId}/settings");
-  if (path.length > 300) throw unprocessable("The settings path must be at most 300 characters");
-  if (!path.startsWith("/")) throw unprocessable("The settings path must start with /");
-  if (path.includes("?") || path.includes("#")) throw unprocessable("The settings path must not contain a query or fragment");
-  if (path.includes("//") || path.split("/").some((segment) => segment === "..")) throw unprocessable("The settings path must not contain // or ..");
-  if (!/^\/[A-Za-z0-9._~%/{}-]*$/.test(path)) throw unprocessable("The settings path may contain only letters, digits, / . _ ~ % - and {accountId}");
-  if (path.split("{accountId}").length !== 2) throw unprocessable("The settings path must contain {accountId} exactly once");
-  if (/[{}]/.test(path.replace("{accountId}", ""))) throw unprocessable("The settings path may contain no placeholder other than {accountId}");
+  if (!path) throw unprocessable(`Enter ${label.replace(/^The /, "the ")}, for example ${example}`);
+  if (path.length > 300) throw unprocessable(`${label} must be at most 300 characters`);
+  if (!path.startsWith("/")) throw unprocessable(`${label} must start with /`);
+  if (path.includes("?") || path.includes("#")) throw unprocessable(`${label} must not contain a query or fragment`);
+  if (path.includes("//") || path.split("/").some((segment) => segment === "..")) throw unprocessable(`${label} must not contain // or ..`);
+  if (!/^\/[A-Za-z0-9._~%/{}-]*$/.test(path)) throw unprocessable(`${label} may contain only letters, digits, / . _ ~ % - and {accountId}`);
+  if (path.split("{accountId}").length !== 2) throw unprocessable(`${label} must contain {accountId} exactly once`);
+  if (/[{}]/.test(path.replace("{accountId}", ""))) throw unprocessable(`${label} may contain no placeholder other than {accountId}`);
   return path;
 }
 
@@ -291,12 +330,29 @@ export function normalizePlatformProfile(input: PlatformProfileInput, current: P
       : null;
   if (input.staffApproval !== undefined)
     next.staffApproval = input.staffApproval ? normalizeStaffApproval(input.staffApproval) : { ...DEFAULT_PLATFORM_PROFILE.staffApproval, roles: [...DEFAULT_PLATFORM_PROFILE.staffApproval.roles] };
+  if (input.planChanges !== undefined)
+    next.planChanges = input.planChanges ? normalizePlanChanges(input.planChanges) : { ...DEFAULT_PLATFORM_PROFILE.planChanges };
   return next;
 }
 
 /** The settings path for one account. */
 export function settingsPathFor(profile: Pick<PlatformProfile, "settingsPath">, accountId: string): string | null {
   return profile.settingsPath ? profile.settingsPath.replace("{accountId}", normalizeAccountId(accountId)) : null;
+}
+
+/**
+ * The base path of the plan endpoints for one account: the profile's plan base
+ * path, else the settings path without its last segment (for
+ * /api/internal/accounts/{accountId}/self-service-settings that is
+ * /api/internal/accounts/{accountId}). Null when neither is set.
+ */
+export function planBasePathFor(profile: Pick<PlatformProfile, "settingsPath" | "planChanges">, accountId: string): string | null {
+  const template = profile.planChanges.basePath
+    ?? (profile.settingsPath && profile.settingsPath.lastIndexOf("/") > profile.settingsPath.indexOf("{accountId}")
+      ? profile.settingsPath.slice(0, profile.settingsPath.lastIndexOf("/"))
+      : null);
+  if (!template || !template.includes("{accountId}")) return null;
+  return template.replace(/\/+$/, "").replace("{accountId}", normalizeAccountId(accountId));
 }
 
 export function actionById(profile: Pick<PlatformProfile, "actions">, id: unknown): PlatformAction | null {
@@ -307,7 +363,9 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const IN_PROGRESS_RETRIES = 3;
 const IN_PROGRESS_DELAY_MS = 1_000;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
-const ACTOR_PHONE = /^[1-9]\d{7,14}$/;
+export const ACTOR_PHONE = /^[1-9]\d{7,14}$/;
+/** The only plan endpoints a request may reach (relative to the account's plan base path). */
+const PLAN_SUFFIX = /^\/(?:plan|plan-upgrade\/payment-link|plan-upgrade\/force|plan-upgrade\/orders\/[A-Za-z0-9_-]{1,64})$/;
 
 /** https only (http only for a local development host); no credentials, query or fragment; no trailing slash. */
 export function normalizePlatformBaseUrl(input: unknown): string {
@@ -352,7 +410,15 @@ export type PlatformApiErrorCode =
   | "unavailable"
   | "timeout"
   | "invalid_response"
-  | "failed";
+  | "failed"
+  // Plan changes (plan options, payment links, forced upgrades, link orders).
+  | "plan_changes_disabled"
+  | "package_not_allowed"
+  | "period_not_allowed"
+  | "no_active_plan_required"
+  | "payment_unavailable"
+  | "academy_disabled"
+  | "order_not_found";
 
 /**
  * Fixed, customer-safe wording only: never the platform's raw message, a URL
@@ -377,20 +443,45 @@ export const PLATFORM_ERROR_MESSAGES: Record<PlatformApiErrorCode, string> = {
   timeout: "The platform did not answer in time.",
   invalid_response: "The platform answered in an unexpected format.",
   failed: "The platform request failed.",
+  plan_changes_disabled: "Plan changes are not turned on from here yet, so nothing was changed. The team can handle it directly.",
+  package_not_allowed: "That plan cannot be chosen for this {noun}. Check the plan options again.",
+  period_not_allowed: "That billing period is not available for this plan. Check the plan options again.",
+  no_active_plan_required: "This {noun} has no active plan, so this change cannot be made from here.",
+  payment_unavailable: "Online payment is not available just now, so no payment link was created. Try again later.",
+  academy_disabled: "This {noun} is disabled or being moved on the platform, so its plan cannot be changed from here right now.",
+  order_not_found: "The platform does not know that payment link.",
 };
+
+/**
+ * Arabic wording of the plan-change errors; their messages read English, then
+ * Arabic. Customer-safe like the English ones (no platform name, no raw text).
+ */
+export const PLAN_ERROR_MESSAGES_AR: Partial<Record<PlatformApiErrorCode, string>> = {
+  plan_changes_disabled: "تغيير الباقة من هنا غير مفعّل بعد، لذلك لم يتغير شيء. يمكن للفريق التعامل معه مباشرة.",
+  package_not_allowed: "لا يمكن اختيار هذه الباقة. راجع خيارات الباقات مرة أخرى.",
+  period_not_allowed: "مدة الاشتراك هذه غير متاحة لهذه الباقة. راجع خيارات الباقات مرة أخرى.",
+  no_active_plan_required: "لا توجد باقة فعّالة، لذلك لا يمكن إجراء هذا التغيير من هنا.",
+  payment_unavailable: "الدفع الإلكتروني غير متاح حاليًا، لذلك لم يُنشأ رابط دفع. حاول لاحقًا.",
+  academy_disabled: "لا يمكن تغيير الباقة من هنا حاليًا لأن {nounAr} في حالة إيقاف أو نقل على المنصة.",
+  order_not_found: "رابط الدفع هذا غير معروف لدى المنصة.",
+};
+
 const CONTRACT_ERROR_CODES = new Set<PlatformApiErrorCode>([
   "unauthorized", "website_not_found", "website_disabled", "invalid_request", "unknown_setting", "not_owner", "staff_not_allowed",
   "too_many_attempts", "missing_credentials", "request_conflict", "request_in_progress", "upstream_unavailable",
+  "plan_changes_disabled", "package_not_allowed", "period_not_allowed", "no_active_plan_required", "payment_unavailable", "academy_disabled",
 ]);
 
-export function platformApiErrorMessage(code: string, noun: string = DEFAULT_PLATFORM_PROFILE.accountNoun.en): string {
+export function platformApiErrorMessage(code: string, noun: string = DEFAULT_PLATFORM_PROFILE.accountNoun.en, nounAr: string = DEFAULT_PLATFORM_PROFILE.accountNoun.ar): string {
   const template = PLATFORM_ERROR_MESSAGES[code as PlatformApiErrorCode] ?? PLATFORM_ERROR_MESSAGES.failed;
-  return template.replaceAll("{noun}", noun);
+  const arabic = PLAN_ERROR_MESSAGES_AR[code as PlatformApiErrorCode];
+  const english = template.replaceAll("{noun}", noun);
+  return arabic ? `${english} · ${arabic.replaceAll("{nounAr}", nounAr)}` : english;
 }
 
 export class PlatformApiError extends Error {
-  constructor(readonly code: PlatformApiErrorCode, readonly status: number | null = null, noun?: string) {
-    super(platformApiErrorMessage(code, noun));
+  constructor(readonly code: PlatformApiErrorCode, readonly status: number | null = null, noun?: string, nounAr?: string) {
+    super(platformApiErrorMessage(code, noun, nounAr));
     this.name = "PlatformApiError";
   }
 }
@@ -449,7 +540,7 @@ export interface SelfServiceChangeRequest {
   actor: { managerId: number; phone: string } | { kind: "staff"; staffId: string; staffName: string; phone: string };
 }
 
-const STAFF_ID = /^[A-Za-z0-9_-]{1,64}$/;
+export const STAFF_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** A one-line display name for the platform's audit: no control characters, at most 100 characters. */
 export function staffDisplayName(value: unknown): string {
@@ -527,6 +618,11 @@ export function platformApiClient(
   async function call(method: "GET" | "POST", accountIdInput: string, body?: unknown): Promise<unknown> {
     const path = settingsPathFor(profile, accountIdInput);
     if (!path) throw new PlatformApiError("not_configured", null, noun);
+    return send(method, path, body);
+  }
+
+  /** One signed request to a path the profile produced (never one from a caller's text). */
+  async function send(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
     const url = new URL(`${connection.baseUrl}${path}`);
     const rawBody = body === undefined ? "" : JSON.stringify(body);
     const timestamp = String(Math.trunc(nowSeconds()));
@@ -567,6 +663,27 @@ export function platformApiClient(
 
   return {
     profile,
+    /**
+     * A signed request to one of the fixed plan endpoints of an account
+     * (suffix "/plan", "/plan-upgrade/payment-link", "/plan-upgrade/force" or
+     * "/plan-upgrade/orders/<digits or token>"). Not configured when plan
+     * changes are off or no base path can be derived. Responses are parsed by
+     * plan-api.ts.
+     */
+    async planRequest(method: "GET" | "POST", accountId: string, suffix: string, body?: unknown): Promise<unknown> {
+      const nounAr = profile.accountNoun.ar;
+      if (!profile.planChanges.enabled) throw new PlatformApiError("plan_changes_disabled", null, noun, nounAr);
+      if (!PLAN_SUFFIX.test(suffix)) throw new PlatformApiError("invalid_request", null, noun, nounAr);
+      const base = planBasePathFor(profile, accountId);
+      if (!base) throw new PlatformApiError("not_configured", null, noun, nounAr);
+      try {
+        return await send(method, `${base}${suffix}`, body);
+      } catch (error) {
+        // Re-issue with the Arabic noun so plan errors read in both languages with the company's words.
+        if (error instanceof PlatformApiError && PLAN_ERROR_MESSAGES_AR[error.code]) throw new PlatformApiError(error.code, error.status, noun, nounAr);
+        throw error;
+      }
+    },
     async settings(accountId: string): Promise<SelfServiceSettings> {
       return parseSelfServiceSettings(await call("GET", accountId), normalizeAccountId(accountId), allowedIds, noun);
     },
@@ -667,6 +784,7 @@ function storedProfile(profile: PlatformProfile): PlatformApiProfile {
     infoTopics: profile.infoTopics,
     accountLookupSql: profile.accountLookupSql,
     staffApproval: profile.staffApproval,
+    planChanges: profile.planChanges,
   };
 }
 
@@ -829,6 +947,7 @@ export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFie
         infoTopicIds: profile.infoTopics.map((topic) => topic.id),
         ownerLookupConfigured: Boolean(profile.ownerLookupSql),
         staffApproval: profile.staffApproval,
+        planChanges: profile.planChanges,
       });
       return view(companyId, saved ?? null);
     },

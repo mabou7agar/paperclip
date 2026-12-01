@@ -5,6 +5,11 @@ const activity = vi.hoisted(() => ({ logActivity: vi.fn() }));
 const authorization = vi.hoisted(() => ({ decide: vi.fn() }));
 const conversations = vi.hoisted(() => ({ supportGroupConversation: vi.fn() }));
 const wakeups = vi.hoisted(() => ({ queueIssueAssignmentWakeup: vi.fn() }));
+const plans = vi.hoisted(() => ({ record: vi.fn(), sendPaymentLink: vi.fn(), force: vi.fn() }));
+vi.mock("../../customer-platform/plan-upgrades.js", () => ({
+  planUpgradeRecordOf: plans.record,
+  planUpgradeActions: () => ({ sendPaymentLink: plans.sendPaymentLink, force: plans.force }),
+}));
 vi.mock("../../issues.js", () => ({ issueService: () => issues }));
 vi.mock("../../activity-log.js", () => activity);
 vi.mock("../../authorization.js", () => ({ authorizationService: () => authorization }));
@@ -60,6 +65,9 @@ beforeEach(() => {
   authorization.decide.mockReset().mockResolvedValue({ allowed: true });
   conversations.supportGroupConversation.mockReset().mockResolvedValue({ id: "conv-1", endpointId: "ep-wa", issueId: "chat-task" });
   wakeups.queueIssueAssignmentWakeup.mockReset();
+  plans.record.mockReset().mockResolvedValue(null);
+  plans.sendPaymentLink.mockReset().mockResolvedValue("OSA-700: payment link sent to the customer.");
+  plans.force.mockReset().mockResolvedValue("OSA-700: upgraded now.");
 });
 
 describe("/support command", () => {
@@ -153,7 +161,7 @@ describe("reply to a support alert", () => {
   });
 
   it("refuses an unknown number, 2 without text, a closed request, a missing request and a member without authority", async () => {
-    expect(await act("5", [[request()]])).toContain("Not understood");
+    expect(await act("7", [[request()]])).toContain("Not understood");
     expect(await act("2", [[request()]])).toContain("Add the reply after 2");
     expect(await act("3", [[request({ status: "done" })]])).toBe("OSA-700 is already closed (done).");
     expect(await act("1", [[request({ status: "cancelled" })]])).toBe("OSA-700 is already closed (cancelled).");
@@ -170,5 +178,49 @@ describe("reply to a support alert", () => {
     expect(await act("3", [[request()]])).toBe("OSA-700 could not be updated: Feature requests need the owner's approval");
     issues.update.mockRejectedValueOnce(new Error("connection reset"));
     expect(await act("3", [[request()]])).toBe("OSA-700 could not be updated. Try again, or change it in Paperclip.");
+  });
+});
+
+describe("plan upgrade actions on an alert", () => {
+  const REQUEST_ID = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
+  const request = (overrides: Record<string, unknown> = {}) => ({
+    id: REQUEST_ID, companyId: "co-1", identifier: "OSA-700", status: "todo", projectId: "p-1", parentId: null,
+    assigneeAgentId: null, assigneeUserId: null, originId: "chat_conversation:conv-1", ...overrides,
+  });
+  const sender = { principalId: "pr-1", provider: "whatsapp", externalId: "966500000001" };
+  const act = (text: string, selects: unknown[][]) =>
+    applySupportAlertAction(fakeDb(selects).db, { companyId: "co-1", requestIssueId: REQUEST_ID, actorUserId: "staff-1", text, sender, endpointSetup: { roleRouting: { memberRoles: {} } } });
+
+  it("4 and 5 work only on plan upgrade requests", async () => {
+    expect(await act("4", [[request()]])).toContain("4 and 5 work only on plan upgrade requests");
+    expect(await act("5 bank transfer", [[request()]])).toContain("4 and 5 work only on plan upgrade requests");
+    expect(await act("٥ cash", [[request()]])).toContain("4 and 5 work only on plan upgrade requests");
+    expect(plans.sendPaymentLink).not.toHaveBeenCalled();
+    expect(plans.force).not.toHaveBeenCalled();
+    expect(issues.update).not.toHaveBeenCalled();
+  });
+
+  it("4 sends the payment link through the plan service and never closes the request itself", async () => {
+    plans.record.mockResolvedValue({ requestIssueId: REQUEST_ID });
+    expect(await act("@bot 4", [[request()]])).toBe("OSA-700: payment link sent to the customer.");
+    expect(plans.sendPaymentLink).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: "staff-1", sender, issue: expect.objectContaining({ id: REQUEST_ID }) }));
+    expect(issues.update).not.toHaveBeenCalled();
+    expect(activity.logActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ details: { action: "payment_link", source: "support_group" } }));
+  });
+
+  it("5 <text> passes the staff member's words to the force path (role checked there); 5 alone asks for a reason", async () => {
+    plans.record.mockResolvedValue({ requestIssueId: REQUEST_ID });
+    expect(await act("5 تحويل بنكي مرجع 123", [[request()]])).toBe("OSA-700: upgraded now.");
+    expect(plans.force).toHaveBeenCalledWith(expect.objectContaining({ endpointSetup: { roleRouting: { memberRoles: {} } } }), "تحويل بنكي مرجع 123");
+    expect(await act("5", [[request()]])).toContain("Add the reason or payment details after 5");
+    expect(await act("9", [[request()]])).toContain("5 <reason / payment info> = upgrade now");
+  });
+
+  it("keeps the closed and authority checks for 4 and 5", async () => {
+    plans.record.mockResolvedValue({ requestIssueId: REQUEST_ID });
+    expect(await act("4", [[request({ status: "done" })]])).toBe("OSA-700 is already closed (done).");
+    authorization.decide.mockResolvedValueOnce({ allowed: false });
+    expect(await act("5 cash", [[request()]])).toBe("You can't change OSA-700.");
+    expect(plans.force).not.toHaveBeenCalled();
   });
 });

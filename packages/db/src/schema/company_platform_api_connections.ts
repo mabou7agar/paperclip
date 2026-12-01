@@ -52,6 +52,17 @@ export interface PlatformApiProfile {
   accountLookupSql?: string | null;
   /** Linked Paperclip staff with one of these company roles may approve changes too (off by default). */
   staffApproval?: PlatformStaffApproval;
+  /** Plan upgrades from chat (plan options, payment links, forced upgrades); off by default. */
+  planChanges?: PlatformPlanChanges;
+}
+
+export interface PlatformPlanChanges {
+  enabled: boolean;
+  /**
+   * Path template with {accountId} that the plan endpoints hang off
+   * ({base}/plan, {base}/plan-upgrade/...). Null: the settings path's parent.
+   */
+  basePath?: string | null;
 }
 
 export interface PlatformStaffApproval {

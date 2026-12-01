@@ -9,7 +9,11 @@ import { issueService } from "../../issues.js";
 import { CUSTOMER_REPLY_PREFIX } from "../../customer-platform/customer-request-outcome.js";
 import type { EndpointRow } from "../runtime-types.js";
 import { CLIENT_GROUP_RESOURCE_TYPES, clientGroupClient } from "../client-groups/core.js";
+import { planUpgradeActions, planUpgradeRecordOf, type PlanActionDeps } from "../../customer-platform/plan-upgrades.js";
 import {
+  FORCE_REASON_USAGE,
+  PLAN_ACTION_NOT_APPLICABLE,
+  PLAN_SUPPORT_ACTION_USAGE,
   SUPPORT_ACTION_USAGE,
   SUPPORT_ALERT_KEY_PREFIX,
   SUPPORT_GROUP_MESSAGES,
@@ -150,10 +154,23 @@ export async function findSupportAlertRequest(
  *   1         assign the request to the staff member
  *   2 <text>  add "Reply to customer: <text>" as the staff member, then done
  *   3         done without a reply (the customer gets the standard update)
+ *   4         plan upgrades only: send the payment link to the customer's chat
+ *   5 <text>  plan upgrades only, staff-approval roles only: upgrade now with
+ *             <text> as the reason (payment details read from it when plain)
  */
 export async function applySupportAlertAction(
   db: Db,
-  input: { companyId: string; requestIssueId: string; actorUserId: string; text: string },
+  input: {
+    companyId: string;
+    requestIssueId: string;
+    actorUserId: string;
+    text: string;
+    /** The chat principal that sent the reply (Paperclip's own record); needed for 4 and 5. */
+    sender?: { principalId: string; provider: string; externalId: string } | null;
+    /** The channel's setup: its roleRouting.memberRoles may name staff-approval roles. */
+    endpointSetup?: Record<string, unknown> | null;
+  },
+  deps: { plans?: PlanActionDeps } = {},
 ): Promise<string> {
   const action = parseSupportAlertAction(input.text);
   const [issue] = await db
@@ -163,8 +180,15 @@ export async function applySupportAlertAction(
     .limit(1);
   if (!issue) return "That request could not be found.";
   const reference = issue.identifier ?? issue.id.slice(0, 8);
-  if (action.kind === "invalid")
-    return action.reason === "missing_text" ? `Add the reply after 2, for example: 2 We fixed it, please try again.` : SUPPORT_ACTION_USAGE;
+  // Plan upgrade requests offer 4 and 5 too; only they are looked up for it.
+  const planAction = action.kind === "payment_link" || action.kind === "force" || (action.kind === "invalid" && action.reason !== "missing_text");
+  const isPlanUpgrade = planAction ? (await planUpgradeRecordOf(db, input.companyId, issue.id)) !== null : false;
+  if (action.kind === "invalid") {
+    if (action.reason === "missing_text") return `Add the reply after 2, for example: 2 We fixed it, please try again.`;
+    if (action.reason === "missing_reason") return isPlanUpgrade ? FORCE_REASON_USAGE : PLAN_ACTION_NOT_APPLICABLE;
+    return isPlanUpgrade ? PLAN_SUPPORT_ACTION_USAGE : SUPPORT_ACTION_USAGE;
+  }
+  if ((action.kind === "payment_link" || action.kind === "force") && !isPlanUpgrade) return PLAN_ACTION_NOT_APPLICABLE;
   if (CLOSED.has(issue.status)) return `${reference} is already closed (${issue.status}).`;
   const decision = await authorizationService(db).decide({
     actor: { type: "board", userId: input.actorUserId, source: "session", ignoreInstanceAdmin: true },
@@ -181,6 +205,29 @@ export async function applySupportAlertAction(
     },
   });
   if (!decision.allowed) return `You can't change ${reference}.`;
+
+  if (action.kind === "payment_link" || action.kind === "force") {
+    const plans = planUpgradeActions(db, deps.plans);
+    const planInput = { companyId: issue.companyId, issue, actorUserId: input.actorUserId, sender: input.sender ?? null, endpointSetup: input.endpointSetup ?? null };
+    let reply: string;
+    try {
+      reply = action.kind === "payment_link" ? await plans.sendPaymentLink(planInput) : await plans.force(planInput, action.text);
+    } catch (error) {
+      logger.warn({ err: error, issueId: issue.id, action: action.kind }, "support group plan action failed");
+      return `${reference} could not be updated. Try again, or change it in Paperclip.`;
+    }
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "user",
+      actorId: input.actorUserId,
+      action: "chat_support_group.action",
+      entityType: "issue",
+      entityId: issue.id,
+      issueId: issue.id,
+      details: { action: action.kind, source: "support_group" },
+    }).catch(() => undefined);
+    return reply;
+  }
 
   const svc = issueService(db);
   try {

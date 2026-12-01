@@ -60,30 +60,45 @@ export function isDatabaseAdminQuestion(issue: Pick<Issue, "description">): bool
   return (issue.description ?? "").startsWith(DATABASE_ADMIN_QUESTION_MARKER);
 }
 
-/** Must run on the same transaction as the status change. Returns whether an update was queued. */
-export async function recordCustomerRequestOutcome(tx: Connection, before: Issue, after: Issue): Promise<boolean> {
-  if (before.status === after.status || !CLOSED.has(after.status)) return false;
-  if (!after.originId?.startsWith(CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX)) return false;
-  const conversationId = after.originId.slice(CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX.length);
-  const [origin] = await tx
+/**
+ * Where a message about a request filed from a chat goes: the latest
+ * conversation of the chat the request came from (a chat gets a new
+ * conversation per session). Null when the request has no chat origin or the
+ * chat has no conversation with a task.
+ */
+export async function requestOriginChatTarget(
+  conn: Connection,
+  input: { companyId: string; originId: string | null | undefined },
+): Promise<{ endpointId: string; conversationId: string; issueId: string } | null> {
+  if (!input.originId?.startsWith(CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX)) return null;
+  const conversationId = input.originId.slice(CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX.length);
+  const [origin] = await conn
     .select()
     .from(chatConversations)
-    .where(and(eq(chatConversations.companyId, after.companyId), eq(chatConversations.id, conversationId)))
+    .where(and(eq(chatConversations.companyId, input.companyId), eq(chatConversations.id, conversationId)))
     .limit(1);
-  if (!origin) return false;
-  // A chat gets a new conversation per session; the update goes to the chat's latest one.
-  const [target] = await tx
+  if (!origin) return null;
+  const [target] = await conn
     .select()
     .from(chatConversations)
     .where(and(
-      eq(chatConversations.companyId, after.companyId),
+      eq(chatConversations.companyId, input.companyId),
       eq(chatConversations.endpointId, origin.endpointId),
       eq(chatConversations.externalConversationId, origin.externalConversationId),
       notInArray(chatConversations.state, ["unavailable", "endpoint_removed"]),
     ))
     .orderBy(desc(chatConversations.createdAt))
     .limit(1);
-  if (!target?.issueId) return false;
+  return target?.issueId ? { endpointId: target.endpointId, conversationId: target.id, issueId: target.issueId } : null;
+}
+
+/** Must run on the same transaction as the status change. Returns whether an update was queued. */
+export async function recordCustomerRequestOutcome(tx: Connection, before: Issue, after: Issue): Promise<boolean> {
+  if (before.status === after.status || !CLOSED.has(after.status)) return false;
+  if (!after.originId?.startsWith(CHAT_CUSTOMER_REQUEST_ORIGIN_PREFIX)) return false;
+  // A chat gets a new conversation per session; the update goes to the chat's latest one.
+  const target = await requestOriginChatTarget(tx, { companyId: after.companyId, originId: after.originId });
+  if (!target) return false;
 
   // Only a team member's own note on this task: never the system-written customer quote or a quarantined comment.
   const notes = await tx
@@ -120,7 +135,7 @@ export async function recordCustomerRequestOutcome(tx: Connection, before: Issue
     .values({
       companyId: after.companyId,
       endpointId: target.endpointId,
-      conversationId: target.id,
+      conversationId: target.conversationId,
       issueId: target.issueId,
       idempotencyKey: `${CUSTOMER_REQUEST_OUTCOME_KEY_PREFIX}${after.id}`,
       payload,

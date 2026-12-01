@@ -340,3 +340,63 @@ describe("staff mode (role-routed team chats)", () => {
     expect(f.queries.run.mock.calls.every(([input]) => input.accountId === "48" && input.tool === "account_info")).toBe(true);
   });
 });
+
+describe("plan_options", () => {
+  const PLAN_PROFILE = resolvePlatformProfile({ settingsPath: "/api/accounts/{accountId}/settings", accountNoun: { en: "academy", ar: "الأكاديمية" }, planChanges: { enabled: true } });
+  const PLAN = {
+    websiteId: 48, academyName: { ar: "أكاديمية", en: "Test Academy" }, currency: "SAR", current: null,
+    options: [{ packageId: 7, title: { ar: "احترافية", en: "Pro" }, pricePeriods: [{ pricePeriod: "yearly", mode: "new", amount: 900, vat: 135, total: 1035, start: "2026-12-01", end: "2027-12-01" }] }],
+  };
+  function planApp(profile = PLAN_PROFILE) {
+    const planRequest = vi.fn(async (_method: string, accountId: string) => ({ ...PLAN, websiteId: Number(accountId) }));
+    const platformApi = { profile: vi.fn(async () => profile), client: vi.fn(async () => ({ profile, planRequest }) as never) };
+    const customerRequests = { file: vi.fn() };
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = agentActor; next(); });
+    app.use("/api", supportToolRoutes({} as Db, { connections: {} as never, queries: {} as never, customerRequests: customerRequests as never, platformApi }));
+    app.use(errorHandler);
+    return { app, planRequest };
+  }
+  const tools = async (app: express.Express) =>
+    (await request(app).post("/api/mcp/customer-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" })).body.result.tools as Array<{ name: string; inputSchema: { properties: Record<string, { enum?: string[] }>; required: string[] } }>;
+
+  it("is listed only when allowed and plan changes are on, and then the request tool offers plan_upgrade", async () => {
+    contextRef.value = context({ allowedTools: ["plan_options", "file_customer_request"] });
+    const listed = await tools(planApp().app);
+    expect(listed.map((tool) => tool.name)).toEqual(["plan_options", "file_customer_request"]);
+    expect(listed[0]!.inputSchema.properties).toEqual({});
+    expect(listed[1]!.inputSchema.properties.kind!.enum).toEqual(["issue", "feature", "plan_upgrade"]);
+    expect(listed[1]!.inputSchema.properties).not.toHaveProperty("accountId");
+    const off = await tools(planApp(resolvePlatformProfile({ settingsPath: "/api/accounts/{accountId}/settings" })).app);
+    expect(off.map((tool) => tool.name)).toEqual(["file_customer_request"]);
+    expect(off[0]!.inputSchema.properties.kind!.enum).toEqual(["issue", "feature"]);
+    contextRef.value = context({ allowedTools: ["file_customer_request"] });
+    expect((await tools(planApp().app))[0]!.inputSchema.properties.kind!.enum).toEqual(["issue", "feature"]);
+  });
+
+  it("reads the client group's account in customer mode and refuses any argument", async () => {
+    contextRef.value = context({ allowedTools: ["plan_options"] });
+    const { app, planRequest } = planApp();
+    const res = await request(app).post("/api/mcp/customer-tools").send(call("plan_options", {}));
+    expect(res.body.result.structuredContent).toMatchObject({ status: "ok", accountId: "48", options: [{ packageId: 7, pricePeriod: "yearly", total: 1035, mode: "new" }] });
+    expect(planRequest).toHaveBeenCalledWith("GET", "48", "/plan");
+    const other = await request(app).post("/api/mcp/customer-tools").send(call("plan_options", { accountId: "999" }));
+    expect(other.body.result.isError).toBe(true);
+    expect(planRequest).toHaveBeenCalledTimes(1);
+    contextRef.value = context({ allowedTools: ["plan_options"], clientGroup: null });
+    const unlinked = await request(app).post("/api/mcp/customer-tools").send(call("plan_options", {}));
+    expect(unlinked.body.result.content[0].text).toMatch(/No academy is linked/);
+  });
+
+  it("takes the accountId in staff mode", async () => {
+    contextRef.value = context({ mode: "staff", clientGroup: null, allowedTools: ["plan_options", "file_customer_request"] });
+    const { app, planRequest } = planApp();
+    const listed = await tools(app);
+    expect(listed[0]!.inputSchema.required).toEqual(["accountId"]);
+    expect(listed[1]!.inputSchema.properties).toHaveProperty("accountId");
+    const res = await request(app).post("/api/mcp/customer-tools").send(call("plan_options", { accountId: "77" }));
+    expect(res.body.result.structuredContent).toMatchObject({ accountId: "77" });
+    expect(planRequest).toHaveBeenCalledWith("GET", "77", "/plan");
+  });
+});
