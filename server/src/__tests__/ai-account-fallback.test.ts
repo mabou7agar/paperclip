@@ -21,7 +21,7 @@ describePostgres("agent AI account fallback", () => {
 
   async function giveDefault(userId: string) {
     const [application] = await db.insert(toolApplications).values({
-      companyId, applicationKey: `claude-${randomUUID()}`, name: "Claude", type: "mcp_http", status: "active", metadata: {},
+      companyId, applicationKey: `claude-${randomUUID()}`, name: `Claude ${userId}`, type: "mcp_http", status: "active", metadata: {},
     }).returning();
     const [connection] = await db.insert(toolConnections).values({
       companyId, applicationId: application!.id, name: `${userId} Claude`, uid: `claude/${randomUUID()}`,
