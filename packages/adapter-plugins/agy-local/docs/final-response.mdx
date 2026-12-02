@@ -1,0 +1,32 @@
+# Explicit final-response publication
+
+Version 0.1.1 adds Paperclip's existing `resultJson.finalResponse` marker to
+successful, normally completed Antigravity terminal responses. This lets the
+native response resolver publish the model's final answer and reuse an existing
+identical task comment. It does not approve code, complete a task, change an
+assignee, or waive access, independent review or acceptance gates.
+
+Only the terminal `result.response` is eligible: `status` must be `SUCCESS`,
+`finished_reason` must be absent or null, the process must finish without an
+error, timeout or signal, and no top-level stream error may be present.
+Intermediate text, thinking, fallback summaries and truncated/interrupted output
+stay unmarked. The documented early-finish reasons (`print_timeout`, `interrupted`, `error`)
+return an execution error rather than false success, even if the CLI exits zero.
+An unknown finish reason remains compatible activity-only output, without a
+final marker or a newly introduced execution failure. Connection readiness checks
+also require a complete explicit final response; this rollout does not run a live probe. Existing summary, session codec and per-run usage fields remain
+compatible.
+
+The stream contract is documented in the [Antigravity headless guide](https://antigravity.google/docs/cli/headless/).
+No provider is invoked by the tests: a deterministic fake CLI emits synthetic
+NDJSON, and the integration assertion calls the deployed Paperclip response
+resolver. Run under the Paperclip Linux runtime with its TSX loader and
+`@paperclipai/adapter-utils` dependency; the resolver integration explicitly
+requires `/app` and therefore does not claim a portable standalone test runner.
+
+Install the reviewed package from a new versioned directory through the native
+adapter installer. This avoids stale ESM imports and restarting unrelated runs.
+Keep the previous package path for rollback, preserve `agy_local`, saved
+conversations, the selected model and permission settings. A reload of the old
+entry alone does not guarantee that its imported `server.js` has been refreshed.
+Do not clear sessions or automatically repeat old model work to test publication.
