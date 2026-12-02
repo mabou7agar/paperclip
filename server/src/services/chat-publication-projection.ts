@@ -150,11 +150,39 @@ function stripHiddenSections(input: string): string {
   return output.join("\n");
 }
 
+/** Object-storage hosts whose presigned share links may keep their signature. */
+const PRESIGNED_LINK_HOST_RE = /(?:^|\.)(?:digitaloceanspaces\.com|amazonaws\.com)$/;
+const PRESIGNED_LINK_MAX_SECONDS = 7 * 24 * 60 * 60;
+/** A link sanitizeUrls already reduced to exactly the presigned parameters (in their fixed order). */
+const PRESIGNED_KEPT_RE = /https:\/\/[^\s<>()?]+\?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=[^&\s<>()]+&X-Amz-Date=\d{8}T\d{6}Z&X-Amz-Expires=\d+&X-Amz-SignedHeaders=host&X-Amz-Signature=[0-9a-f]{64}/g;
+const PRESIGNED_LINK_PARAMS = ["X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires", "X-Amz-SignedHeaders", "X-Amz-Signature"];
+
+/**
+ * A presigned object-storage share link (AWS SigV4 query auth, signed for the
+ * host header only, valid for at most seven days) on a known object-storage
+ * host. It is a deliberate, expiring share of one object, so its signature is
+ * kept; any other query parameter is dropped. Null when it is not one.
+ */
+function presignedShareQuery(parsed: URL, hostname: string): string | null {
+  if (!PRESIGNED_LINK_HOST_RE.test(hostname)) return null;
+  const params = parsed.searchParams;
+  if (params.get("X-Amz-Algorithm") !== "AWS4-HMAC-SHA256" || params.get("X-Amz-SignedHeaders") !== "host") return null;
+  if (!/^[0-9a-f]{64}$/.test(params.get("X-Amz-Signature") ?? "")) return null;
+  const expires = Number(params.get("X-Amz-Expires"));
+  if (!Number.isInteger(expires) || expires <= 0 || expires > PRESIGNED_LINK_MAX_SECONDS) return null;
+  if (!params.get("X-Amz-Credential") || !/^\d{8}T\d{6}Z$/.test(params.get("X-Amz-Date") ?? "")) return null;
+  const kept = new URLSearchParams();
+  for (const name of PRESIGNED_LINK_PARAMS) kept.set(name, params.get(name)!);
+  return kept.toString();
+}
+
 /**
  * Allows only public HTTPS URLs. User info, query strings, and fragments are
  * intentionally discarded because signed URLs and OAuth/login tokens commonly
- * place credentials there. Callers must never use this function as a fetch
- * allowlist; it only projects display links.
+ * place credentials there. The one exception is a presigned object-storage
+ * share link (see presignedShareQuery), which keeps only its signature
+ * parameters. Callers must never use this function as a fetch allowlist; it
+ * only projects display links.
  */
 export function sanitizeExternalChatUrl(input: string): string | null {
   const candidate = input.trim();
@@ -191,7 +219,8 @@ export function sanitizeExternalChatUrl(input: string): string | null {
     ) {
       return null;
     }
-    parsed.search = "";
+    const presigned = presignedShareQuery(parsed, hostname);
+    parsed.search = presigned ? `?${presigned}` : "";
     parsed.hash = "";
     return parsed.toString();
   } catch {
@@ -254,7 +283,15 @@ export function projectSafeChatPublicationText(input: string): string {
   // That scanner deliberately consumes uncertain unquoted values aggressively;
   // running it first could eat the visible prose following a Markdown URL.
   output = sanitizeUrls(output);
+  // Presigned share links kept by sanitizeUrls carry "X-Amz-Credential=…",
+  // which the credential scanner would redact; shield them through that pass.
+  const shielded: string[] = [];
+  output = output.replace(PRESIGNED_KEPT_RE, (url) => {
+    shielded.push(url);
+    return `PAPERCLIPPRESIGNEDLINK${shielded.length - 1}END`;
+  });
   output = sanitizeCredentialText(output);
+  output = output.replace(/PAPERCLIPPRESIGNEDLINK(\d+)END/g, (_m, i: string) => shielded[Number(i)] ?? "[link removed]");
   output = output
     .replace(SLACK_BROADCAST_RE, (_match, name: string) => `@\u200b${name}`)
     .replace(PROVIDER_BROADCAST_RE, (_match, name: string) => `@\u200b${name}`)

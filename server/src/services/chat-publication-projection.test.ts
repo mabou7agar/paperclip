@@ -68,6 +68,17 @@ describe("chat publication projection", () => {
       "https://example.com/path",
     );
     expect(sanitizeExternalChatUrl("http://example.com/path")).toBeNull();
+    const sig = "a".repeat(64);
+    const presigned = `https://ai-paper.fra1.digitaloceanspaces.com/marketing/Export/s/abc.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=DO801%2F20261202%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261202T130158Z&X-Amz-Expires=259200&X-Amz-SignedHeaders=host&X-Amz-Signature=${sig}`;
+    expect(sanitizeExternalChatUrl(presigned)).toBe(presigned);
+    expect(sanitizeExternalChatUrl(`${presigned}&token=secret#x`)).toBe(presigned);
+    expect(sanitizeExternalChatUrl(presigned.replace("259200", "999999"))).toBe("https://ai-paper.fra1.digitaloceanspaces.com/marketing/Export/s/abc.mp4");
+    expect(sanitizeExternalChatUrl(presigned.replace("digitaloceanspaces.com", "evil.example"))).toBe("https://ai-paper.fra1.evil.example/marketing/Export/s/abc.mp4");
+    expect(sanitizeExternalChatUrl(presigned.replace("SignedHeaders=host", "SignedHeaders=host%3Bx-amz-acl"))).toBe("https://ai-paper.fra1.digitaloceanspaces.com/marketing/Export/s/abc.mp4");
+    expect(sanitizeExternalChatUrl("https://bucket.s3.amazonaws.com/a.txt?X-Amz-Signature=" + sig)).toBe("https://bucket.s3.amazonaws.com/a.txt");
+    // Through the whole text projection: the credential scanner must not redact X-Amz-Credential.
+    expect(projectSafeChatPublicationText(`9:16: ${presigned}\nDone.`)).toBe(`9:16: ${presigned}\nDone.`);
+    expect(projectSafeChatPublicationText("password=hunter2 here")).toBe("password=[REDACTED] here");
     expect(sanitizeExternalChatUrl("https://user:secret@example.com/path")).toBeNull();
     expect(sanitizeExternalChatUrl("file:///etc/passwd")).toBeNull();
     expect(sanitizeExternalChatUrl("https://localhost/private")).toBeNull();
