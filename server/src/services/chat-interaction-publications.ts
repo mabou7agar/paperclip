@@ -1,4 +1,5 @@
 import { notifyChatContinuationWork } from "./chat-continuation-notifications.js";
+import { cardAuthorServedByEndpoint } from "./chat-channels/customer-agent.js";
 import { chatInteractionForm } from "./chat-interaction-forms.js";
 import { slackInteractionRequiresBoard } from "./chat-channels/slack/cards.js";
 import { answeredChatQuestionBody, chatInteractionPresentation } from "./chat-interaction-presentation.js";
@@ -339,7 +340,7 @@ export async function enqueueIssueInteractionChatPublications(
         inArray(chatEndpoints.status, ["active", "verifying"]),
         ordinaryChatConversation(),
       ),
-    )).filter(({ endpoint }) => endpoint.assignedAgentId === interaction.createdByAgentId)
+    )).filter(({ endpoint }) => cardAuthorServedByEndpoint(endpoint, interaction.createdByAgentId))
     .map((binding) => ({ ...binding, ownerPush: false })) : [];
   // A WhatsApp customer conversation (its task carries the low-trust guest
   // containment) never receives cards: a customer cannot answer them and must
