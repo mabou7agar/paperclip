@@ -219,4 +219,11 @@ describe("phase routing and restricted agents", () => {
     expect(phaseRoutingAppliesTo({ adapterConfig: { restrictedTools: { allow: ["academy_info", "file_customer_request"] } } })).toBe(false);
     expect(phaseRoutingAppliesTo({ adapterConfig: { restrictedTools: { allow: "bad" } } })).toBe(false);
   });
+
+  it("skips phase routing for an agent that opts out", async () => {
+    const { phaseRoutingAppliesTo } = await import("./restricted-agents.js");
+    expect(phaseRoutingAppliesTo({ adapterConfig: { model: "claude-sonnet-5-5", phaseRouting: "off" } })).toBe(false);
+    expect(phaseRoutingAppliesTo({ adapterConfig: { model: "claude-sonnet-5-5", phaseRouting: "on" } })).toBe(true);
+    expect(phaseRoutingAppliesTo({ adapterConfig: { model: "claude-sonnet-5-5", phaseRouting: false } })).toBe(true);
+  });
 });
