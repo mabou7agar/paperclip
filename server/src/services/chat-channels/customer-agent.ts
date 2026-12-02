@@ -1,6 +1,6 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { chatEndpoints } from "@paperclipai/db";
-import { memberRouteAgentId, supportGroupAgentId } from "./role-routing.js";
+import { memberRouteAgentId, roleRouteAgentIds, supportGroupAgentId } from "./role-routing.js";
 
 /**
  * Customer agent routing (WhatsApp and Telegram). A channel may name a
@@ -8,7 +8,8 @@ import { memberRouteAgentId, supportGroupAgentId } from "./role-routing.js";
  * customers, meaning client groups and unlinked customers' direct chats, are
  * assigned to it; everything else stays with the channel's assigned agent.
  * Both agents are agents the channel's admin chose, so every check that used
- * to accept only the assigned agent accepts either.
+ * to accept only the assigned agent accepts either. The same holds for agents
+ * an admin named in a role route (role-routing.ts).
  */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -20,16 +21,22 @@ export function endpointCustomerAgentId(endpoint: { provider?: string; setup?: u
   return typeof value === "string" && UUID.test(value) ? value : null;
 }
 
-/** The channel's assigned agent or its customer agent. */
+/** The channel's assigned agent, its customer agent, or a role route's agent. */
 export function endpointServesAgent(endpoint: EndpointLike | null | undefined, agentId: unknown): boolean {
   if (!endpoint || typeof agentId !== "string" || !agentId) return false;
-  return endpoint.assignedAgentId === agentId || endpointCustomerAgentId(endpoint) === agentId;
+  return endpointServingAgentIds(endpoint).includes(agentId);
+}
+
+/** The channel's own agents (assigned and customer), without role-route agents. */
+export function endpointOwnAgentIds(endpoint: EndpointLike): string[] {
+  const customer = endpointCustomerAgentId(endpoint);
+  return customer && customer !== endpoint.assignedAgentId ? [endpoint.assignedAgentId, customer] : [endpoint.assignedAgentId];
 }
 
 /** The agents a channel's conversations may be handled by. */
 export function endpointServingAgentIds(endpoint: EndpointLike): string[] {
   const customer = endpointCustomerAgentId(endpoint);
-  return customer && customer !== endpoint.assignedAgentId ? [endpoint.assignedAgentId, customer] : [endpoint.assignedAgentId];
+  return [...new Set([endpoint.assignedAgentId, ...(customer ? [customer] : []), ...roleRouteAgentIds(endpoint)])];
 }
 
 /**
@@ -67,7 +74,7 @@ export function conversationAgentId(
 
 /** SQL: the joined chat_endpoints row is served by `agentId` (a column or a value). */
 export function chatEndpointServesAgentSql(agentId: SQLWrapper | string): SQL<boolean> {
-  return sql<boolean>`(${chatEndpoints.assignedAgentId} = ${agentId} or (${chatEndpoints.provider} in ('whatsapp', 'telegram') and ${chatEndpoints.setup} ->> 'customerAgentId' = (${agentId})::text))`;
+  return sql<boolean>`(${chatEndpoints.assignedAgentId} = ${agentId} or (${chatEndpoints.provider} in ('whatsapp', 'telegram') and (${chatEndpoints.setup} ->> 'customerAgentId' = (${agentId})::text or exists (select 1 from jsonb_each(case when jsonb_typeof(${chatEndpoints.setup} -> 'roleRouting' -> 'routes') = 'object' then ${chatEndpoints.setup} -> 'roleRouting' -> 'routes' else '{}'::jsonb end) as role_route(role, route) where jsonb_typeof(role_route.route) = 'object' and role_route.route ->> 'mode' = 'staff' and role_route.route ->> 'agentId' = (${agentId})::text))))`;
 }
 
 /**
