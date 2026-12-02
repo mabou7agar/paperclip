@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { conversationAgentId, endpointOwnAgentIds, endpointServesAgent, endpointServingAgentIds } from "./customer-agent.js";
+import { cardAuthorServedByEndpoint, conversationAgentId, endpointOwnAgentIds, endpointServesAgent, endpointServingAgentIds } from "./customer-agent.js";
 import { chatConversationMode, chatRoleOf, databaseAdminAgentId, memberRouteAgentId, roleRoutingOf, supportGroupAgentId } from "./role-routing.js";
 
 const PM = "33333333-3333-4333-8333-333333333333";
@@ -68,6 +68,13 @@ describe("role routing: which agent a conversation goes to", () => {
     expect(endpointServesAgent(endpoint, STRANGER)).toBe(false);
     expect(endpointServesAgent({ ...marketing, provider: "slack" }, STRANGER)).toBe(false);
     expect(endpointOwnAgentIds(marketing)).toEqual([PM, SUPPORT_AGENT]);
+    // Cards: the assigned agent and routed team agents, never the customer agent.
+    expect(cardAuthorServedByEndpoint(marketing, STRANGER)).toBe(true);
+    expect(cardAuthorServedByEndpoint(marketing, PM)).toBe(true);
+    expect(cardAuthorServedByEndpoint(marketing, SUPPORT_AGENT)).toBe(false);
+    expect(cardAuthorServedByEndpoint(endpoint, STRANGER)).toBe(false);
+    expect(cardAuthorServedByEndpoint({ ...marketing, provider: "slack" }, STRANGER)).toBe(false);
+    expect(cardAuthorServedByEndpoint(marketing, null)).toBe(false);
     // A routed team agent never gets staff mode (staff tools stay with the channel's own agents).
     expect(chatConversationMode({ endpoint: marketing, agentId: STRANGER, isDirectMessage: true, clientGroup: false, supportGroup: false, lowTrust: false, startedByUserId: "team-lina" })).toBe("default");
   });

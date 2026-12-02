@@ -33,6 +33,18 @@ export function endpointOwnAgentIds(endpoint: EndpointLike): string[] {
   return customer && customer !== endpoint.assignedAgentId ? [endpoint.assignedAgentId, customer] : [endpoint.assignedAgentId];
 }
 
+/**
+ * Whose cards (questions, confirmations) a channel delivers: its assigned
+ * agent, or an agent a role route names (WhatsApp and Telegram). The customer
+ * agent's cards stay out, as before, even when a route also names it.
+ */
+export function cardAuthorServedByEndpoint(endpoint: EndpointLike, agentId: string | null | undefined): boolean {
+  if (!agentId) return false;
+  if (agentId === endpoint.assignedAgentId) return true;
+  if (agentId === endpointCustomerAgentId(endpoint)) return false;
+  return roleRouteAgentIds(endpoint).includes(agentId);
+}
+
 /** The agents a channel's conversations may be handled by. */
 export function endpointServingAgentIds(endpoint: EndpointLike): string[] {
   const customer = endpointCustomerAgentId(endpoint);
