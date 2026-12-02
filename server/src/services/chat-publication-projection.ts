@@ -150,8 +150,8 @@ function stripHiddenSections(input: string): string {
   return output.join("\n");
 }
 
-/** Object-storage hosts whose presigned share links may keep their signature. */
-const PRESIGNED_LINK_HOST_RE = /(?:^|\.)(?:digitaloceanspaces\.com|amazonaws\.com)$/;
+/** Object-storage hosts whose presigned share links may keep their signature (DigitalOcean Spaces). */
+const PRESIGNED_LINK_HOST_RE = /(?:^|\.)digitaloceanspaces\.com$/;
 const PRESIGNED_LINK_MAX_SECONDS = 7 * 24 * 60 * 60;
 /** A link sanitizeUrls already reduced to exactly the presigned parameters (in their fixed order). */
 const PRESIGNED_KEPT_RE = /https:\/\/[^\s<>()?]+\?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=[^&\s<>()]+&X-Amz-Date=\d{8}T\d{6}Z&X-Amz-Expires=\d+&X-Amz-SignedHeaders=host&X-Amz-Signature=[0-9a-f]{64}/g;
@@ -291,7 +291,11 @@ export function projectSafeChatPublicationText(input: string): string {
     return `PAPERCLIPPRESIGNEDLINK${shielded.length - 1}END`;
   });
   output = sanitizeCredentialText(output);
-  output = output.replace(/PAPERCLIPPRESIGNEDLINK(\d+)END/g, (_m, i: string) => shielded[Number(i)] ?? "[link removed]");
+  output = output.replace(/PAPERCLIPPRESIGNEDLINK(\d+)END/g, (_m, i: string) => {
+    const url = shielded[Number(i)];
+    // Restore only a link the full check keeps unchanged (host, expiry, signed headers).
+    return url && sanitizeExternalChatUrl(url) === url ? url : "[link removed]";
+  });
   output = output
     .replace(SLACK_BROADCAST_RE, (_match, name: string) => `@\u200b${name}`)
     .replace(PROVIDER_BROADCAST_RE, (_match, name: string) => `@\u200b${name}`)
