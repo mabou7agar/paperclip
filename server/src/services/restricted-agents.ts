@@ -49,8 +49,13 @@ export function isRestrictedSafeAgent(agent: { adapterType: string; adapterConfi
  * keeps only a fixed list of keys, which drops `restrictedTools`. A restricted
  * agent therefore never takes a phase route: it always runs with its own
  * adapter, model and tool limits.
+ *
+ * An agent can also opt out with `adapterConfig.phaseRouting: "off"`, for
+ * example one that runs on a remote environment signed in to its own harness:
+ * a routed profile would swap in another harness the remote does not have.
  */
 export function phaseRoutingAppliesTo(agent: { adapterConfig: Record<string, unknown> | null | undefined } | null | undefined): boolean {
+  if (agent?.adapterConfig?.phaseRouting === "off") return false;
   return restrictedToolAllowList(agent?.adapterConfig) === null && !(agent?.adapterConfig && "restrictedTools" in agent.adapterConfig);
 }
 
