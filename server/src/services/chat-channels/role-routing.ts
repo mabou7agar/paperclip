@@ -152,8 +152,10 @@ export function chatConversationMode(input: ChatModeInput): "staff" | "default" 
   if (!roleRoutingProvider(input.endpoint.provider)) return "default";
   if (input.clientGroup || input.lowTrust) return "default";
   if (input.isDirectMessage) {
+    // Staff mode unlocks staff tools (read-only customer data), so only the
+    // channel's own agents get it; a routed team agent runs in default mode.
     const routed = memberRouteAgentId(input.endpoint, input.startedByUserId);
-    return routed && routed === input.agentId ? "staff" : "default";
+    return routed && routed === input.agentId && ownAgentOfChannel(input.endpoint, routed) ? "staff" : "default";
   }
   if (input.supportGroup) {
     const routed = supportGroupAgentId(input.endpoint);

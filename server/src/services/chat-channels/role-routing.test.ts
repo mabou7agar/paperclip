@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { conversationAgentId, endpointServesAgent, endpointServingAgentIds } from "./customer-agent.js";
+import { conversationAgentId, endpointOwnAgentIds, endpointServesAgent, endpointServingAgentIds } from "./customer-agent.js";
 import { chatConversationMode, chatRoleOf, databaseAdminAgentId, memberRouteAgentId, roleRoutingOf, supportGroupAgentId } from "./role-routing.js";
 
 const PM = "33333333-3333-4333-8333-333333333333";
@@ -67,6 +67,9 @@ describe("role routing: which agent a conversation goes to", () => {
     expect(endpointServingAgentIds(marketing)).toEqual([PM, SUPPORT_AGENT, STRANGER]);
     expect(endpointServesAgent(endpoint, STRANGER)).toBe(false);
     expect(endpointServesAgent({ ...marketing, provider: "slack" }, STRANGER)).toBe(false);
+    expect(endpointOwnAgentIds(marketing)).toEqual([PM, SUPPORT_AGENT]);
+    // A routed team agent never gets staff mode (staff tools stay with the channel's own agents).
+    expect(chatConversationMode({ endpoint: marketing, agentId: STRANGER, isDirectMessage: true, clientGroup: false, supportGroup: false, lowTrust: false, startedByUserId: "team-lina" })).toBe("default");
   });
 
   it("keeps the support group on the channel's own agents, and ignores other providers and malformed entries", () => {

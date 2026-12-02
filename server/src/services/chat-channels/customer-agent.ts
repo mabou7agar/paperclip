@@ -27,6 +27,12 @@ export function endpointServesAgent(endpoint: EndpointLike | null | undefined, a
   return endpointServingAgentIds(endpoint).includes(agentId);
 }
 
+/** The channel's own agents (assigned and customer), without role-route agents. */
+export function endpointOwnAgentIds(endpoint: EndpointLike): string[] {
+  const customer = endpointCustomerAgentId(endpoint);
+  return customer && customer !== endpoint.assignedAgentId ? [endpoint.assignedAgentId, customer] : [endpoint.assignedAgentId];
+}
+
 /** The agents a channel's conversations may be handled by. */
 export function endpointServingAgentIds(endpoint: EndpointLike): string[] {
   const customer = endpointCustomerAgentId(endpoint);
