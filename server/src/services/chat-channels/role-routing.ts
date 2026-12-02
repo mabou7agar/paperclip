@@ -15,10 +15,12 @@
  * support-group marker on the group's resource, and whether the task ever took
  * a message from an unlinked person (low trust). Message text never decides.
  *
- * A route may only name an agent the channel already serves (its assigned
- * agent or its customer agent); anything else is ignored when read, so every
- * delivery, wake and publication check keeps accepting exactly the channel's
- * own agents.
+ * A route names the channel's assigned agent, its customer agent, or a team
+ * agent of the same company that an owner or admin chose for that role (for
+ * example marketing staff to a Creative Director); writes are checked in
+ * endpoints.ts. A routed agent counts as served by the channel, so every
+ * delivery, wake and publication check accepts it (customer-agent.ts). The
+ * support group may still only use the channel's own agents.
  */
 export const CHAT_ROLE = /^[a-z][a-z0-9_-]{0,31}$/;
 export const CHAT_ROLE_MEMBER_MAX = 500;
@@ -78,9 +80,15 @@ function customerAgentOf(setup: unknown): string | null {
   return uuidOrNull(record(setup)?.customerAgentId);
 }
 
-/** An agent the channel already serves: its assigned agent or its customer agent. */
-function servedByChannel(endpoint: EndpointLike, agentId: string | null): agentId is string {
+/** The channel's own agents: its assigned agent or its customer agent. */
+function ownAgentOfChannel(endpoint: EndpointLike, agentId: string | null): agentId is string {
   return Boolean(agentId) && (agentId === endpoint.assignedAgentId || agentId === customerAgentOf(endpoint.setup));
+}
+
+/** The agents a role route names on this channel (WhatsApp and Telegram only). */
+export function roleRouteAgentIds(endpoint: { provider?: string; setup?: unknown }): string[] {
+  if (!roleRoutingProvider(endpoint.provider)) return [];
+  return [...new Set(Object.values(roleRoutingOf(endpoint.setup)?.routes ?? {}).map((route) => route.agentId))];
 }
 
 /** The chat role an admin stored for a Paperclip user on this channel, or null. */
@@ -93,8 +101,7 @@ export function chatRoleOf(endpoint: { provider?: string; setup?: unknown }, use
 export function memberRouteAgentId(endpoint: EndpointLike, userId: string | null | undefined): string | null {
   const role = chatRoleOf(endpoint, userId);
   if (!role) return null;
-  const route = roleRoutingOf(endpoint.setup)?.routes[role];
-  return route && servedByChannel(endpoint, route.agentId) ? route.agentId : null;
+  return roleRoutingOf(endpoint.setup)?.routes[role]?.agentId ?? null;
 }
 
 /**
@@ -107,7 +114,7 @@ export function supportGroupAgentId(endpoint: EndpointLike): string | null {
   const routing = roleRoutingOf(endpoint.setup);
   if (!routing) return null;
   const agentId = routing.supportGroupAgentId ?? customerAgentOf(endpoint.setup);
-  return servedByChannel(endpoint, agentId) ? agentId : null;
+  return ownAgentOfChannel(endpoint, agentId) ? agentId : null;
 }
 
 /** The agent ask_database_admin tasks go to, or null when not set. */

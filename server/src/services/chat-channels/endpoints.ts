@@ -581,7 +581,16 @@ function providerSetupState(
     const customerAgentId = typeof setup?.customerAgentId === "string" ? setup.customerAgentId : null;
     const served = (agentId: string) => agentId === endpoint.assignedAgentId || agentId === customerAgentId;
     for (const [role, route] of Object.entries(input.routes)) {
-      if (!served(route.agentId)) throw unprocessable(`Route '${role}' must use the channel's assigned agent or its customer agent`);
+      if (served(route.agentId)) continue;
+      // Any other route must be an active team agent of this company (never a restricted customer agent).
+      const [agent] = await db
+        .select({ companyId: agents.companyId, status: agents.status, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(eq(agents.id, route.agentId));
+      if (!agent || agent.companyId !== companyId || agent.status === "terminated")
+        throw unprocessable(`Route '${role}' must use the channel's assigned agent, its customer agent, or an active agent of this company`);
+      if (isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+        throw unprocessable(`Route '${role}' must use a team agent, not a restricted one`);
     }
     if (input.supportGroupAgentId && !served(input.supportGroupAgentId))
       throw unprocessable("The support group agent must be the channel's assigned agent or its customer agent");

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { conversationAgentId } from "./customer-agent.js";
+import { conversationAgentId, endpointServesAgent, endpointServingAgentIds } from "./customer-agent.js";
 import { chatConversationMode, chatRoleOf, databaseAdminAgentId, memberRouteAgentId, roleRoutingOf, supportGroupAgentId } from "./role-routing.js";
 
 const PM = "33333333-3333-4333-8333-333333333333";
@@ -58,9 +58,19 @@ describe("role routing: which agent a conversation goes to", () => {
     expect(supportGroupAgentId(plain)).toBeNull();
   });
 
-  it("ignores routes to agents the channel does not serve, other providers and malformed entries", () => {
-    const stray = { ...endpoint, setup: { ...endpoint.setup, roleRouting: { ...roleRouting, routes: { support: { agentId: STRANGER, mode: "staff" } }, supportGroupAgentId: STRANGER } } };
-    expect(memberRouteAgentId(stray, "team-sara")).toBeNull();
+  it("routes a role to a team agent the admin chose, and the channel then serves that agent", () => {
+    const marketing = { ...endpoint, setup: { ...endpoint.setup, roleRouting: { ...roleRouting, memberRoles: { ...roleRouting.memberRoles, "team-lina": "marketing" }, routes: { ...roleRouting.routes, marketing: { agentId: STRANGER, mode: "staff" } } } } };
+    expect(memberRouteAgentId(marketing, "team-lina")).toBe(STRANGER);
+    expect(conversationAgentId(marketing, { clientGroup: false, customerSender: false, isDirectMessage: true, senderUserId: "team-lina" })).toBe(STRANGER);
+    expect(conversationAgentId(marketing, { clientGroup: true, customerSender: false, isDirectMessage: false, senderUserId: "team-lina" })).toBe(SUPPORT_AGENT);
+    expect(endpointServesAgent(marketing, STRANGER)).toBe(true);
+    expect(endpointServingAgentIds(marketing)).toEqual([PM, SUPPORT_AGENT, STRANGER]);
+    expect(endpointServesAgent(endpoint, STRANGER)).toBe(false);
+    expect(endpointServesAgent({ ...marketing, provider: "slack" }, STRANGER)).toBe(false);
+  });
+
+  it("keeps the support group on the channel's own agents, and ignores other providers and malformed entries", () => {
+    const stray = { ...endpoint, setup: { ...endpoint.setup, roleRouting: { ...roleRouting, supportGroupAgentId: STRANGER } } };
     expect(supportGroupAgentId(stray)).toBeNull();
     expect(memberRouteAgentId({ ...endpoint, provider: "slack" }, "team-sara")).toBeNull();
     expect(chatRoleOf({ ...endpoint, provider: "slack" }, "team-sara")).toBeNull();
