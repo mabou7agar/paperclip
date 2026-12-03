@@ -266,6 +266,17 @@ function truncateByCodePoint(input: string, limit: number): string {
 }
 
 /**
+ * A card title that would be cut never ends inside a link: a half link still
+ * opens when tapped, but to a dead page. It stops before the first link.
+ */
+function cardTitle(full: string): string {
+  if (full.length <= MAX_TITLE_LENGTH) return full;
+  const link = full.search(/https?:\/\//i);
+  const lead = link < 0 ? full : full.slice(0, link).replace(/[^\n]*$/, "").trim() || full.slice(0, link).trim();
+  return truncateByCodePoint(lead || "Input needed", MAX_TITLE_LENGTH);
+}
+
+/**
  * The only text projection allowed to cross from Paperclip into a provider.
  * It strips internal reasoning/tool/log content, redacts credentials, removes
  * dangerous or token-bearing links, and neutralizes provider-wide mentions.
@@ -351,13 +362,15 @@ function projectCard(
     throw new UnsafeChatPublicationError("External chat card kind is invalid");
   }
 
-  const title = truncateByCodePoint(
-    projectSafeChatPublicationText(input.card.title),
-    MAX_TITLE_LENGTH,
-  );
-  const body = input.card.body
+  const fullTitle = projectSafeChatPublicationText(input.card.title);
+  const title = cardTitle(fullTitle);
+  let body = input.card.body
     ? projectSafeChatPublicationText(input.card.body)
     : undefined;
+  // A title with a link is shortened before the link, so the body must carry it whole.
+  if (title !== fullTitle && /https?:\/\//i.test(fullTitle) && !body?.includes(fullTitle)) {
+    body = body ? `${fullTitle}\n\n${body}` : fullTitle;
+  }
   const rawActions = input.card.actions ?? [];
   if (rawActions.length > MAX_CARD_ACTIONS) {
     throw new UnsafeChatPublicationError(
