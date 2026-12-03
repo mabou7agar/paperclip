@@ -89,6 +89,14 @@ describe("chat publication projection", () => {
     });
     expect(payload.text).toBe(`Ready.\n9:16: ${presigned}`);
     expect(payload.card?.body).toBe(`Ready.\n9:16: ${presigned}`);
+    // A long prompt used as the title never shows a cut link; the body carries the whole link.
+    const prompt = `Video ready (23 s, 9:16)\nOne summary line.\n9:16: ${presigned}`;
+    for (const body of [prompt, "- Looks good"]) {
+      const card = projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: prompt,
+        interaction: { id: "interaction:124", card: { kind: "confirmation", title: prompt, body } } }).card!;
+      expect(card.title).toBe("Video ready (23 s, 9:16)\nOne summary line.");
+      expect(card.body!.split(presigned)).toHaveLength(2);
+    }
     expect(sanitizeExternalChatUrl("https://user:secret@example.com/path")).toBeNull();
     expect(sanitizeExternalChatUrl("file:///etc/passwd")).toBeNull();
     expect(sanitizeExternalChatUrl("https://localhost/private")).toBeNull();
