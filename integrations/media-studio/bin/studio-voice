@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Voice-overs with Fish Audio (https://docs.fish.audio). The API key is read from a file and never printed.
+
+  studio-voice voices                              saved voices (name -> Fish Audio id)
+  studio-voice search [--query Q] [--limit N]      Arabic voices in Fish Audio's public library
+  studio-voice use NAME ID|URL [--note TEXT]       save a library voice (id or fish.audio link) under a short name
+  studio-voice default NAME                        make a saved voice the default (used when no voice is named)
+  studio-voice speed NAME X                        the voice's default speaking speed (0.5-2.0; 1.0 = as recorded)
+  studio-voice samples [TEXT|@file]                one sample per saved voice in /studio/Voices/samples/<name>.mp3
+  studio-voice clone NAME FILE [--start S] [--duration D]
+                                                   clone a voice from a clip (audio or video), 10-30 s of one clear speaker;
+                                                   only with the speaker's permission
+  studio-voice fix WORD SPOKEN --by owner|agent [--replace]
+                                                   always say WORD as SPOKEN; an owner fix can only be replaced with --replace --by owner
+  studio-voice check AUDIO TEXT|@file              listen back with Whisper and flag words that differ from the script
+  studio-voice lint TEXT|@file [--write OUT]       auto-correct marks from the Saudi lexicon + owner fixes; list words it could not check
+  studio-voice review AUDIO TEXT|@file             Gemini (Antigravity) listens and reports words said wrong or not Saudi, with fixes
+  studio-voice reviewer-model [MODEL]              show or set the Gemini model the review uses
+  studio-voice say VOICE|default TEXT|@file OUT.mp3   (Arabic text must carry full tashkeel; refused otherwise) [--speed 1.0] [--model s3-pro]
+                                                   speak Arabic text (write it in the dialect you want, e.g. Saudi)
+"""
+import time, argparse, json, os, re, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request, uuid
+
+KEY_FILE = "/home/studio/.config/fishaudio/key"
+VOICES = "/studio/Voices/voices.json"
+FIXES = "/studio/Voices/pronunciation.json"
+LEXICON = "/studio/References/saudi-lexicon.json"
+# Short function words that need no marks and are not worth flagging.
+COMMON = {"في", "من", "على", "عن", "مع", "الى", "إلى", "او", "أو", "و", "يا", "ما", "لا", "ان", "إن", "أن", "والله", "الله"}
+API = "https://api.fish.audio"
+
+
+def key():
+    try:
+        k = open(KEY_FILE).read().strip()
+    except OSError:
+        k = ""
+    if not k:
+        sys.exit("Fish Audio is not configured (no API key on the studio). Ask the owner to add it.")
+    return k
+
+
+def request(method, path, body=None, headers=None, raw=False):
+    req = urllib.request.Request(API + path, data=body, method=method,
+                                 headers={"Authorization": "Bearer " + key(), "User-Agent": "studio-voice/1", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            data = r.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:400].decode("utf-8", "replace")
+        sys.exit(f"Fish Audio refused the request ({e.code}): {detail}")
+    return data if raw else json.loads(data or b"{}")
+
+
+def mcp_tts(text, voice, model):
+    """Speech through the Fish Audio MCP (web-plan credits). Returns MP3 bytes."""
+    def run(tool, args):
+        p = subprocess.run(["studio-fishmcp", "call", tool, json.dumps(args, ensure_ascii=False)], capture_output=True, text=True)
+        if p.returncode: sys.exit(p.stderr.strip() or p.stdout.strip())
+        return json.loads(p.stdout)
+    def find(o, keys):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k in keys and isinstance(v, (str, list)) and v: return v
+            for v in o.values():
+                x = find(v, keys)
+                if x: return x
+        if isinstance(o, list):
+            for v in o:
+                x = find(v, keys)
+                if x: return x
+        return None
+    res = run("text_to_speech", {"text": text, "voice_id": voice, "model": model})
+    for _ in range(60):
+        urls = find(res, ("audio_url", "audio_urls", "url", "urls"))
+        if urls: break
+        tid = find(res, ("task_id",))
+        if not tid: sys.exit("The Fish Audio MCP returned no audio: " + json.dumps(res, ensure_ascii=False)[:300])
+        time.sleep(5); res = run("get_speech", {"task_id": tid})
+    else:
+        sys.exit("The Fish Audio MCP did not finish the speech in 5 minutes")
+    urls = [urls] if isinstance(urls, str) else urls
+    with tempfile.TemporaryDirectory() as t:
+        parts = []
+        for i, u in enumerate(urls):
+            f = os.path.join(t, f"{i}.bin")
+            with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "studio-voice/1"}), timeout=300) as r: open(f, "wb").write(r.read())
+            parts.append(f)
+        lst = os.path.join(t, "l.txt"); open(lst, "w").write("".join(f"file '{f}'\n" for f in parts))
+        out = os.path.join(t, "o.mp3")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-ac", "1", "-ar", "44100", "-b:a", "192k", out], check=True)
+        return open(out, "rb").read()
+
+
+def fishmcp(tool, args):
+    p = subprocess.run(["studio-fishmcp", "call", tool, json.dumps(args, ensure_ascii=False)], capture_output=True, text=True)
+    if p.returncode: sys.exit(p.stderr.strip() or p.stdout.strip())
+    return json.loads(p.stdout)
+
+
+def studio_tts(text, voice, model, speed):
+    """One take of the whole text as ONE Story Studio block (web-plan credits). Returns MP3 bytes."""
+    pid = fishmcp("studio_create_project", {"name": time.strftime("take %m%d-%H%M%S"), "default_voice_id": voice,
+                                            "chapters": [{"title": "VO", "blocks": [{"text": ".", "voice": voice}]}]})["project_id"]
+    fishmcp("studio_update_project", {"project_id": pid, "default_backend": model, "scene_preset": "off", "audio_settings": {"speed": speed}})
+    ch = fishmcp("studio_project", {"project_id": pid})["chapters"][0]["anchor"]
+    old = fishmcp("studio_read_blocks", {"project_id": pid, "chapter": ch})["blocks"][0]["anchor"]
+    w = fishmcp("studio_write_blocks", {"project_id": pid, "ops": [{"append_to": ch, "text": text, "voice": voice}, {"delete": old}]})
+    if any(x.get("status") not in ("ok", "noop") for x in w.get("results", [])): sys.exit("Story Studio refused the text: " + json.dumps(w, ensure_ascii=False)[:300])
+    q = fishmcp("studio_generate", {"project_id": pid, "chapter": ch})
+    cap = 2 * len(text.encode()) + 50
+    if q.get("credits", 0) > cap: sys.exit(f"Story Studio quoted {q.get('credits')} credits, more than expected ({cap}); nothing was charged")
+    g = fishmcp("studio_generate", {"project_id": pid, "chapter": ch, "confirmed_credits": q["credits"]})
+    res = (g.get("results") or [{}])[0]
+    for _ in range(60):
+        if res.get("audio_url"): break
+        time.sleep(5); res = fishmcp("studio_read_blocks", {"project_id": pid, "chapter": ch, "include_audio": True})["blocks"][0]
+    else:
+        sys.exit("Story Studio did not finish the take in 5 minutes (project " + pid + ")")
+    print(json.dumps({"via": "studio", "model": model, "speed": speed, "credits": q["credits"], "project": pid}), file=sys.stderr)
+    with tempfile.TemporaryDirectory() as t:
+        f, out = os.path.join(t, "a.wav"), os.path.join(t, "o.mp3")
+        with urllib.request.urlopen(urllib.request.Request(res["audio_url"], headers={"User-Agent": "studio-voice/1"}), timeout=300) as r: open(f, "wb").write(r.read())
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", f, "-ac", "1", "-ar", "44100", "-b:a", "192k", out], check=True)
+        return open(out, "rb").read()
+
+
+def load():
+    try:
+        return json.load(open(VOICES))
+    except (OSError, ValueError):
+        return {}
+
+
+def save(voices):
+    os.makedirs(os.path.dirname(VOICES), exist_ok=True)
+    json.dump(voices, open(VOICES, "w"), ensure_ascii=False, indent=1)
+
+
+def voice_id(value):
+    m = re.search(r"([0-9a-f]{32})", value)
+    if not m: sys.exit("Not a Fish Audio voice id or link: " + value)
+    return m.group(1)
+
+
+def resolve(voice):
+    v = load()
+    if voice in ("default", ""):
+        voice = v.get("_default", "saudi-energetic-male")
+    if voice in v: return v[voice]["id"]
+    return voice_id(voice)
+
+
+REVIEW_MODEL = "gemini-4-hydrogen-medium"
+SAMPLE = "هَلا والله! هَذي عُصارة، نْساعْدَك تْحَوِّل فِكْرتَك لِمَنَصَّة تَعْليمِيَّة جاهْزَة، ابْدَأ مَعانا اليوم."
+
+
+def load_fix_records():
+    """{word: {"spoken": ..., "by": "owner"|"agent", "date": ...}} (older plain strings count as agent fixes)."""
+    try:
+        raw = json.load(open(FIXES))
+    except (OSError, ValueError):
+        return {}
+    return {w: (v if isinstance(v, dict) else {"spoken": v, "by": "agent"}) for w, v in raw.items()}
+
+
+def load_fixes():
+    return {w: r["spoken"] for w, r in load_fix_records().items()}
+
+
+PREFIXES = ("و", "ف", "ب", "ل", "ك")
+
+
+def load_lexicon():
+    try:
+        return {k: v for k, v in json.load(open(LEXICON)).items() if not k.startswith("_")}
+    except (OSError, ValueError):
+        return {}
+
+
+def all_fixes():
+    """The Saudi lexicon, then the owner's fixes on top (owner always wins). Keys are compared without marks."""
+    marked = lambda v: bool(re.search("[\u064B-\u0652]", v))  # an entry without marks would strip them: ignore it
+    recs = load_fix_records()
+    merged = {}
+    for w, r in recs.items():  # agent fixes lowest
+        if r.get("by") != "owner" and marked(r["spoken"]): merged[ARABIC_MARKS.sub("", w)] = r["spoken"]
+    merged.update({ARABIC_MARKS.sub("", w): v for w, v in load_lexicon().items() if marked(v)})  # lexicon beats agent fixes
+    for w, r in recs.items():  # owner fixes always win
+        if r.get("by") == "owner" and marked(r["spoken"]): merged[ARABIC_MARKS.sub("", w)] = r["spoken"]
+    return merged
+
+
+def apply_fixes(text, changes=None):
+    """Each lexicon word or owner fix replaces the word wherever it appears, whatever vowel marks were written,
+    also after a one-letter prefix (و ف ب ل ك), which keeps the marks it was written with."""
+    fixes = all_fixes()
+    if not fixes: return text
+    def swap(m):
+        token = m.group(0); bare = ARABIC_MARKS.sub("", token)
+        out = token
+        if bare in fixes: out = fixes[bare]
+        elif len(bare) > 2 and bare[0] in PREFIXES and bare[1:] in fixes:
+            cut = 1
+            while cut < len(token) and re.match("[\u064B-\u0652\u0670]", token[cut]): cut += 1
+            out = token[:cut] + fixes[bare[1:]]
+        if changes is not None and out != token: changes.append({"written": token, "spoken": out})
+        return out
+    return re.sub("[" + LETTER + "]+", swap, text)
+
+
+ARABIC_MARKS = re.compile(r"[\u064B-\u0652\u0670\u0640]")
+LETTER = r"A-Za-z0-9_\u0621-\u063A\u0641-\u064A\u064B-\u0652\u0660-\u0669\u0671-\u06D3"
+
+
+def tashkeel_coverage(text):
+    """Share of Arabic words (2+ letters) that carry at least one vowel mark."""
+    words = [w for w in re.findall("[\u0621-\u064A\u064B-\u0652\u0670]+", text) if len(ARABIC_MARKS.sub("", w)) >= 2]
+    if not words: return 1.0
+    return sum(1 for w in words if re.search("[\u064B-\u0652]", w)) / len(words)
+
+
+def require_tashkeel(text, allow_plain):
+    cov = tashkeel_coverage(text)
+    if cov < 0.7 and not allow_plain:
+        sys.exit(f"The spoken text needs full tashkeel (Saudi pronunciation): only {round(cov * 100)}% of words carry vowel marks. "
+                 "Add the marks the way a Saudi speaker says each word (e.g. وِحْدَة, الحِين), or pass --allow-plain for non-Arabic text.")
+
+
+def norm_words(text):
+    t = ARABIC_MARKS.sub("", text)
+    t = re.sub("[إأآا]", "ا", t).replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
+    return re.findall("[" + LETTER + "]+", t.lower())
+
+
+def multipart(fields, files):
+    boundary = uuid.uuid4().hex
+    out = b""
+    for name, value in fields:
+        out += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
+    for name, filename, data, ctype in files:
+        out += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: {ctype}\r\n\r\n").encode() + data + b"\r\n"
+    return out + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("voices")
+    s = sub.add_parser("search"); s.add_argument("--query", default=""); s.add_argument("--limit", type=int, default=30)
+    u = sub.add_parser("use"); u.add_argument("name"); u.add_argument("id"); u.add_argument("--note", default="")
+    d = sub.add_parser("default"); d.add_argument("name")
+    sm = sub.add_parser("samples"); sm.add_argument("text", nargs="?", default=SAMPLE)
+    fx = sub.add_parser("fix"); fx.add_argument("word"); fx.add_argument("spoken")
+    fx.add_argument("--by", choices=["owner", "agent"], required=True); fx.add_argument("--replace", action="store_true")
+    sub.add_parser("fixes")
+    ck = sub.add_parser("check"); ck.add_argument("audio"); ck.add_argument("text")
+    rv = sub.add_parser("review"); rv.add_argument("audio"); rv.add_argument("text")
+    rm = sub.add_parser("reviewer-model"); rm.add_argument("model", nargs="?")
+    ln = sub.add_parser("lint"); ln.add_argument("text"); ln.add_argument("--write", help="save the corrected text to this file")
+    c = sub.add_parser("clone"); c.add_argument("name"); c.add_argument("file")
+    c.add_argument("--start", default="0"); c.add_argument("--duration", default="30")
+    y = sub.add_parser("say"); y.add_argument("voice"); y.add_argument("text"); y.add_argument("out")
+    y.add_argument("--speed", type=float, default=None, help="default: the voice's saved speed (studio-voice speed NAME X), else 1.0"); y.add_argument("--model", default=None); y.add_argument("--via", choices=["studio", "api", "mcp"], default=os.environ.get("STUDIO_VOICE_VIA", "studio"), help="studio (default): Fish Audio Story Studio through the MCP, web-plan credits, any model incl. s3-pro, with speed; api: the developer API wallet; mcp: plain MCP speech (s2.1-pro/drama-3 only, no speed)")
+    sp = sub.add_parser("speed"); sp.add_argument("name"); sp.add_argument("value", type=float)
+    y.add_argument("--allow-plain", action="store_true", help="skip the tashkeel requirement (non-Arabic text only)")
+    a = p.parse_args()
+
+    if a.cmd == "voices":
+        print(json.dumps(load(), ensure_ascii=False, indent=1))
+    elif a.cmd == "search":
+        q = {"language": "ar", "page_size": str(min(a.limit, 100)), "sort_by": "task_count"}
+        if a.query: q["title"] = a.query
+        res = request("GET", "/model?" + urllib.parse.urlencode(q))
+        for m in res.get("items", []):
+            print(json.dumps({"id": m.get("_id"), "title": m.get("title"), "languages": m.get("languages"),
+                              "tags": m.get("tags"), "uses": m.get("task_count"), "likes": m.get("like_count"),
+                              "description": (m.get("description") or "")[:120]}, ensure_ascii=False))
+    elif a.cmd == "use":
+        v = load(); v[a.name] = {"id": voice_id(a.id), "source": "library", "note": a.note}; save(v); print("saved", a.name)
+    elif a.cmd == "fix":
+        if not re.search("[\u064B-\u0652]", a.spoken):
+            sys.exit("A fix must give the word with its vowel marks, for example: studio-voice fix تبي تَبِي")
+        recs = load_fix_records(); key = ARABIC_MARKS.sub("", a.word)
+        old = recs.get(key)
+        if old and old.get("by") == "owner" and not (a.replace and a.by == "owner"):
+            sys.exit(f"{key} already has the owner's fix ({old['spoken']}). Owner fixes are never replaced; only the owner can change it (--replace --by owner).")
+        if old and not a.replace:
+            sys.exit(f"{key} already has a fix ({old['spoken']}); pass --replace to change it.")
+        import datetime
+        recs[key] = {"spoken": a.spoken, "by": a.by, "date": datetime.date.today().isoformat()}
+        os.makedirs(os.path.dirname(FIXES), exist_ok=True)
+        json.dump(recs, open(FIXES, "w"), ensure_ascii=False, indent=1); print("fix saved:", key, "->", a.spoken, f"({a.by})")
+    elif a.cmd == "reviewer-model":
+        v = load()
+        if a.model: v["_reviewer_model"] = a.model; save(v)
+        print(v.get("_reviewer_model", REVIEW_MODEL))
+    elif a.cmd == "review":
+        script = open(a.text[1:]).read() if a.text.startswith("@") else a.text
+        audio = os.path.abspath(a.audio)
+        if not os.path.isfile(audio): sys.exit("No such audio file: " + audio)
+        model = load().get("_reviewer_model", REVIEW_MODEL)
+        prompt = ("You are a native Saudi (Riyadh, \"white\" dialect) voice-over reviewer. There is an audio file at " + audio + ". "
+                  "It should say this script; its tashkeel shows the intended Saudi pronunciation:\n" + script.strip() + "\n\n"
+                  "Listen to the audio carefully. Report only real problems: a wrong or missing word, a word pronounced the Modern Standard Arabic way "
+                  "instead of the Saudi way, a wrong vowel, or clearly unnatural rhythm or speed. For each problem give the word as written, what you heard "
+                  "(with tashkeel as pronounced), the problem, and the fix as the word with the tashkeel a Saudi speaker would use. "
+                  "Answer with JSON only, no prose: {\"heard\": \"<everything you heard, with tashkeel as pronounced>\", \"verdict\": \"ok\" | \"redo\" | \"cannot_hear\", "
+                  "\"speed\": \"slow\" | \"good\" | \"fast\", \"problems\": [{\"word\": \"...\", \"heard\": \"...\", \"problem\": \"...\", \"fix\": \"...\"}]}. "
+                  "If you cannot listen to the audio, answer {\"verdict\": \"cannot_hear\", \"problems\": []}.")
+        env = dict(os.environ, HOME="/home/studio")
+        try:
+            r = subprocess.run(["agy", "-p", prompt, "--model", model, "--print-timeout", "200s"], capture_output=True, text=True,
+                               cwd=os.path.dirname(audio), env=env, timeout=260)
+        except FileNotFoundError:
+            sys.exit("The Antigravity CLI (agy) is not installed on the studio.")
+        except subprocess.TimeoutExpired:
+            sys.exit("The review timed out.")
+        out = (r.stdout or "") + (r.stderr or "")
+        if re.search(r"not signed in|sign in required|unauthenticated|login required|invalid credentials|authentication (failed|timed out)", out, re.I):
+            sys.exit("Antigravity is not signed in on the studio. Ask the owner to sign it in.")
+        m = re.search(r"\{.*\}", out, re.S)
+        if not m: sys.exit("The reviewer gave no JSON answer: " + out[-400:])
+        try:
+            result = json.loads(m.group(0))
+        except ValueError:
+            sys.exit("The reviewer's answer was not valid JSON: " + m.group(0)[:400])
+        result["model"] = model
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+    elif a.cmd == "lint":
+        text = open(a.text[1:]).read() if a.text.startswith("@") else a.text
+        changes = []; fixed = apply_fixes(text, changes)
+        known = set(all_fixes()); unchecked = []
+        for tok in re.findall("[" + LETTER + "]+", fixed):
+            bare = ARABIC_MARKS.sub("", tok)
+            if len(bare) < 3 or bare in COMMON or bare in known or (bare[0] in PREFIXES and bare[1:] in known): continue
+            if not re.search("[\u0621-\u064A]", bare): continue
+            if bare not in [u["word"] for u in unchecked]:
+                unchecked.append({"word": bare, "as_written": tok, "has_marks": bool(re.search("[\u064B-\u0652]", tok))})
+        if a.write: open(a.write, "w").write(fixed)
+        print(json.dumps({"tashkeel_coverage": round(tashkeel_coverage(fixed), 2), "auto_corrected": changes,
+                          "unchecked_words": unchecked, "corrected_text": fixed}, ensure_ascii=False, indent=1))
+    elif a.cmd == "fixes":
+        print(json.dumps(load_fix_records(), ensure_ascii=False, indent=1))
+    elif a.cmd == "check":
+        import difflib
+        script = open(a.text[1:]).read() if a.text.startswith("@") else a.text
+        with tempfile.TemporaryDirectory() as t:
+            copy = os.path.join(t, "audio" + os.path.splitext(a.audio)[1])
+            subprocess.run(["cp", a.audio, copy], check=True)
+            subprocess.run(["studio-transcribe", copy, "--language", "ar"], check=True, capture_output=True)
+            heard = " ".join(seg["text"] for seg in json.load(open(os.path.splitext(copy)[0] + ".words.json"))["segments"])
+        want, got = norm_words(script), norm_words(heard)
+        sm = difflib.SequenceMatcher(None, want, got)
+        issues = [{"script": " ".join(want[i1:i2]), "heard": " ".join(got[j1:j2])} for op, i1, i2, j1, j2 in sm.get_opcodes() if op != "equal"]
+        print(json.dumps({"match": round(sm.ratio(), 3), "heard": heard, "differences": issues[:30]}, ensure_ascii=False, indent=1))
+    elif a.cmd == "speed":
+        v = load()
+        if a.name not in v: sys.exit("No saved voice named " + a.name)
+        if not 0.5 <= a.value <= 2.0: sys.exit("Speed must be between 0.5 and 2.0")
+        v[a.name]["speed"] = a.value; save(v); print(f"{a.name} speed: {a.value}")
+    elif a.cmd == "default":
+        v = load()
+        if a.name not in v: sys.exit("No saved voice named " + a.name)
+        v["_default"] = a.name; save(v); print("default voice:", a.name)
+    elif a.cmd == "samples":
+        text = apply_fixes(open(a.text[1:]).read() if a.text.startswith("@") else a.text)
+        os.makedirs("/studio/Voices/samples", exist_ok=True)
+        for name, info in load().items():
+            if name.startswith("_"): continue
+            out = f"/studio/Voices/samples/{name}.mp3"
+            body = json.dumps({"text": text, "reference_id": info["id"], "format": "mp3", "mp3_bitrate": 128,
+                               "language": "ar-SA", "normalize": True}).encode()
+            open(out, "wb").write(request("POST", "/v1/tts", body, {"Content-Type": "application/json", "model": "s3-pro"}, raw=True))
+            print(json.dumps({"voice": name, "note": info.get("note", ""), "sample": out}, ensure_ascii=False))
+    elif a.cmd == "clone":
+        with tempfile.TemporaryDirectory() as t:
+            wav = os.path.join(t, "sample.wav")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", a.start, "-t", a.duration, "-i", a.file,
+                            "-vn", "-ac", "1", "-ar", "44100", wav], check=True)
+            body, ctype = multipart(
+                [("type", "tts"), ("title", a.name), ("train_mode", "fast"), ("visibility", "private"),
+                 ("enhance_audio_quality", "true")],
+                [("voices", "sample.wav", open(wav, "rb").read(), "audio/wav")])
+            res = request("POST", "/model", body, {"Content-Type": ctype})
+        v = load(); v[a.name] = {"id": res.get("_id"), "source": "clone", "from": os.path.basename(a.file)}; save(v)
+        print(json.dumps({"saved": a.name, "id": res.get("_id"), "state": res.get("state")}))
+    elif a.cmd == "say":
+        text = apply_fixes(open(a.text[1:]).read() if a.text.startswith("@") else a.text)
+        require_tashkeel(text, a.allow_plain)
+        v = load(); vname = v.get("_default", "saudi-energetic-male") if a.voice in ("default", "") else a.voice
+        speed = a.speed if a.speed is not None else float(v.get(vname, {}).get("speed", 1.0))
+        body = json.dumps({"text": text, "reference_id": resolve(a.voice), "format": "mp3", "mp3_bitrate": 192,
+                           "language": "ar-SA", "normalize": True,
+                           "prosody": {"speed": speed, "normalize_loudness": True}}).encode()
+        if a.via == "studio":
+            open(a.out, "wb").write(studio_tts(text, resolve(a.voice), a.model or "s3-pro", speed))
+        elif a.via == "mcp":
+            model = a.model or "s2.1-pro"
+            if model not in ("s2.1-pro", "drama-3"): sys.exit("The Fish Audio MCP offers only s2.1-pro and drama-3, not " + model)
+            if abs(speed - 1.0) > 1e-6: print(json.dumps({"note": f"speed {speed} ignored: the MCP has no speed setting"}), file=sys.stderr)
+            open(a.out, "wb").write(mcp_tts(text, resolve(a.voice), model))
+        else:
+            audio = request("POST", "/v1/tts", body, {"Content-Type": "application/json", "model": a.model or "s3-pro"}, raw=True)
+            open(a.out, "wb").write(audio)
+        dur = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", a.out],
+                             capture_output=True, text=True).stdout.strip()
+        print(json.dumps({"out": a.out, "seconds": dur}))
+
+
+if __name__ == "__main__":
+    main()

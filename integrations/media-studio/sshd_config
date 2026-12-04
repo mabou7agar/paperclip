@@ -1,0 +1,7 @@
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers studio
+AuthorizedKeysFile /run/studio-keys/authorized_keys
+X11Forwarding no
+AllowTcpForwarding no

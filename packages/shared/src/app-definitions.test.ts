@@ -278,6 +278,7 @@ describe("AppDefinition catalog", () => {
         "linear",
         "google-sheets",
         "context7",
+        "fish-audio",
         "composio",
         "oauth-generic",
         "api-key-generic",

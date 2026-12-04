@@ -1,0 +1,15 @@
+#!/bin/bash
+# studio-clean [days]  free disk: delete local media older than N days (default 14) that is already in the bucket.
+set -euo pipefail
+export RCLONE_CONFIG=/home/studio/.config/rclone/rclone.conf
+ROOT=$(cat /home/studio/.config/rclone/bucket-root); days=${1:-14}
+for f in "Raw Footage" References Export Music; do
+  find "/studio/$f" -type f -mtime +"$days" -print0 | while IFS= read -r -d '' file; do
+    rel=${file#/studio/}
+    if rclone lsf "$ROOT/$rel" >/dev/null 2>&1 && [ -n "$(rclone lsf "$ROOT/$rel")" ]; then rm -f "$file"; echo "removed local $rel"; fi
+  done
+done
+find /studio/Projects -mindepth 1 -maxdepth 1 -type d -mtime +"$days" -exec sh -c 'echo "old project: $1"' _ {} \;
+# Paperclip run folders older than 3 days.
+find /studio/.runtime -mindepth 3 -maxdepth 3 -path '*/runs/*' -type d -mtime +3 -exec rm -rf {} + 2>/dev/null || true
+df -h /studio | tail -1

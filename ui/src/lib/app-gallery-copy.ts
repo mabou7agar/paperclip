@@ -150,6 +150,10 @@ const APP_COPY: Record<string, AppCopy> = {
     tagline: "Look up up-to-date docs for your libraries.",
     short: "Look up up-to-date docs for your libraries.",
   },
+  "fish-audio": {
+    tagline: "Make voice-overs and transcripts.",
+    short: "Make voice-overs and transcripts.",
+  },
 };
 
 const GENERIC: AppCopy = {

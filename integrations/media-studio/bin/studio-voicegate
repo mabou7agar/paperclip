@@ -1,0 +1,176 @@
+#!/opt/venv/bin/python
+"""The voice must pass here BEFORE it is put on a video.
+
+  studio-voicegate check DIR [--no-gemini]    DIR has l1.txt l1.wav (or .mp3), l2..., and voice.wav (the joined track, no music)
+  studio-voicegate verify VOICE.wav           exit 0 only if this exact voice file passed
+
+Checks: marks, every word (two independent listeners), Gemini pronunciation review, pauses, pace, gaps between lines,
+level jumps, clipping, cut-off endings. Writes DIR/voice-gate.json. FAIL means: fix the listed lines, join again, run again."""
+import glob, hashlib, json, os, re, subprocess, sys, tempfile, difflib, importlib.machinery, importlib.util
+import numpy as np
+from concurrent.futures import ThreadPoolExecutor
+ld = importlib.machinery.SourceFileLoader("sv", "/usr/local/bin/studio-voice")
+sv = importlib.util.module_from_spec(importlib.util.spec_from_loader("sv", ld)); ld.exec_module(sv)
+SR = 48000
+MAX_PAUSE, GAP, PACE, JUMP = 0.16, (0.10, 0.50), (115, 150), 3.5
+sha = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest()
+
+def run(*c, t=600): return subprocess.run(c, capture_output=True, text=True, timeout=t)
+def pcm(f): return np.frombuffer(subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i", f, "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"]), np.float32)
+def level(x):
+    e = np.sqrt(np.convolve(x * x, np.ones(2400) / 2400, "same")[::240] + 1e-12)
+    return float(20 * np.log10(np.percentile(e, 85)))
+def span(x):
+    i = np.where(np.abs(x) > 10 ** (-35 / 20))[0]
+    return (i[0] / SR, i[-1] / SR) if len(i) else (0.0, 0.0)
+
+def whisper(f, words=None):
+    with tempfile.TemporaryDirectory() as t:
+        c = os.path.join(t, "a" + os.path.splitext(f)[1]); subprocess.run(["cp", f, c], check=True)
+        r = run("studio-transcribe", c, "--language", "ar")
+        if r.returncode: raise RuntimeError("Whisper failed: " + r.stderr[-200:])
+        segs = json.load(open(os.path.splitext(c)[0] + ".words.json"))["segments"]
+        if words is not None: words += [w for s in segs for w in s["words"]]
+        return " ".join(s["text"] for s in segs)
+
+def blind(f):
+    """Second listener: Gemini writes what it hears and is NOT shown the script."""
+    q = ("Listen to the audio file " + os.path.abspath(f) + ". It is Saudi Arabic. Write exactly the words spoken, as pronounced, "
+         "even if they look wrong. Do not read any other file. Do not correct. Answer with JSON only: {\"heard\": \"...\"}. If you cannot listen: {\"heard\": null}.")
+    with tempfile.TemporaryDirectory() as t:  # an empty folder with only the audio, so the script cannot be read
+        c = os.path.join(t, "audio" + os.path.splitext(f)[1]); subprocess.run(["cp", f, c], check=True)
+        q = q.replace(os.path.abspath(f), c)
+        try: r = subprocess.run(["agy", "-p", q, "--model", sv.load().get("_reviewer_model", sv.REVIEW_MODEL), "--print-timeout", "200s"], capture_output=True, text=True, cwd=t, env=dict(os.environ, HOME="/home/studio"), timeout=260)
+        except Exception: return None
+    m = re.search(r"\{.*\}", r.stdout or "", re.S)
+    try: return json.loads(m.group(0)).get("heard") if m else None
+    except ValueError: return None
+
+def review(f, txt):
+    for _ in range(2):
+        r = run("studio-voice", "review", f, "@" + txt, t=300)
+        try: return json.loads(r.stdout)
+        except ValueError: err = (r.stderr or r.stdout)[-200:]
+    return {"verdict": "unavailable", "error": err}
+
+CACHE = "/studio/Projects/_voicegate-cache"
+SELF = hashlib.sha256(open(os.path.realpath(__file__), "rb").read()).hexdigest()
+def heard_line(au, t, gemini):
+    """What the listeners say. The same recording with the same text is listened to only once."""
+    model = sv.load().get("_reviewer_model", sv.REVIEW_MODEL)
+    k = os.path.join(CACHE, hashlib.sha256((sha(au) + sha(t) + model + SELF + str(gemini)).encode()).hexdigest() + ".json")
+    try: return json.load(open(k))
+    except (OSError, ValueError): pass
+    with ThreadPoolExecutor(3) as p:
+        w = p.submit(whisper, au); g = p.submit(blind, au) if gemini else None; v = p.submit(review, au, t) if gemini else None
+        out = {"w": w.result(), "g": g.result() if g else None, "rv": v.result() if v else {"verdict": "skipped"}}
+    if not gemini or (out["g"] is not None and out["rv"].get("verdict") in ("ok", "redo")):
+        os.makedirs(CACHE, exist_ok=True); json.dump(out, open(k + ".tmp", "w"), ensure_ascii=False); os.replace(k + ".tmp", k)
+    return out
+
+def canon(ws):
+    """The website ending is one word however a listener writes it (dot com, .com, دوت كوم)."""
+    out, i = [], 0
+    while i < len(ws):
+        if ws[i] in ("دوت", "dot") and i + 1 < len(ws) and ws[i + 1] in ("كوم", "كم", "com"): out.append("com"); i += 2
+        else: out.append("com" if ws[i] in ("com", "دوتكم", "دوتكوم", "دوكوم", "دوكم", "dotcom") else ws[i]); i += 1
+    return out
+def wordset(script): return canon(sv.norm_words(script))
+def wrong(want, heard):
+    """Script positions this listener did not hear. Joining or splitting words is not an error."""
+    got = canon(sv.norm_words(heard or ""))
+    bad, extra = {}, []
+    for op, a, b, c, d in difflib.SequenceMatcher(None, want, got, autojunk=False).get_opcodes():
+        if op == "equal" or "".join(want[a:b]) == "".join(got[c:d]): continue
+        for i in range(a, b): bad[i] = " ".join(got[c:d]) or "(missing)"
+        if op == "insert": extra.append(" ".join(got[c:d]))
+    return bad, extra
+
+def check(d, gemini=True):
+    d = os.path.abspath(d); joined = os.path.join(d, "voice.wav"); fails, warns, lines = [], [], []
+    if not os.path.isfile(joined): sys.exit("No voice.wav (the joined voice, no music) in " + d)
+    txts = sorted(glob.glob(os.path.join(d, "l[0-9]*.txt")), key=lambda p: int(re.search(r"l(\d+)\.txt$", p).group(1)))
+    if not txts: sys.exit("No l1.txt, l2.txt ... (the spoken lines with tashkeel) in " + d)
+    def F(n, kind, msg): fails.append({"line": n, "kind": kind, "problem": msg})
+    def W(n, kind, msg): warns.append({"line": n, "kind": kind, "problem": msg})
+    texts, durs, levels, todo = [], [], [], []
+    for t in txts:
+        n = int(re.search(r"l(\d+)\.txt$", t).group(1)); text = open(t).read().strip(); texts.append(text)
+        au = next((p for p in (t[:-3] + "wav", t[:-3] + "mp3") if os.path.isfile(p)), None)
+        if not au: F(n, "missing", "no audio for this line"); continue
+        if sv.tashkeel_coverage(text) < 0.7: F(n, "marks", "the line has no full tashkeel")
+        ch = []; sv.apply_fixes(text, ch)
+        if ch: F(n, "marks", "the line ignores an owner or lexicon fix: " + ", ".join(f"{c['written']} must be {c['spoken']}" for c in ch))
+        want = wordset(text); x = pcm(au); a, b = span(x); durs.append(b - a); levels.append((n, level(x)))
+        todo.append((n, au, t, text, want, b - a))
+        rep = json.loads(run("studio-tighten", au, "--min", str(MAX_PAUSE), "--dry-run").stdout)
+        inner = [p for p in rep["pauses"] if p["at"] > a + 0.05 and p["at"] + p["seconds"] < b - 0.05]
+        commas = len(re.findall(r"[،,؟?؛;.…]+(?=\s)", text))  # a short breath at a comma is natural; a stop anywhere else is not
+        for i, p in enumerate(sorted(inner, key=lambda p: -p["seconds"])):
+            # owner, 4 Dec 2026: one short natural breath (up to 0.25 s) per line is allowed on top of the comma breaths
+            if p["seconds"] > 0.40 or i > commas or (i == commas and p["seconds"] > 0.25):
+                F(n, "pause", f"{p['seconds']} s stop inside the line at {p['at']} s ({commas} commas in the line; one extra breath up to 0.25 s is allowed)")
+        if abs(x).max() >= 0.999: F(n, "clipping", "the sound clips")
+        for side, seg in (("start", x[:480]), ("end", x[-480:])):
+            if len(seg) and 20 * np.log10(np.sqrt((seg ** 2).mean()) + 1e-9) > levels[-1][1] - 12: F(n, "cut", f"the {side} of the line is cut off")
+    med = float(np.median([l for _, l in levels])) if levels else 0
+    for n, l in levels:
+        if abs(l - med) > JUMP: F(n, "level", f"{abs(l - med):.1f} dB {'louder' if l > med else 'quieter'} than the other lines")
+    jx = pcm(joined); a, b = span(jx); nw = sum(len(wordset(t)) for t in texts); pace = nw / max(b - a, 0.1) * 60
+    if not PACE[0] <= pace <= PACE[1]: F(0, "pace", f"{pace:.0f} words a minute; must be {PACE[0]} to {PACE[1]}")
+    if abs(jx).max() >= 0.999: F(0, "clipping", "the joined voice clips")
+    for p in json.loads(run("studio-tighten", joined, "--min", str(MAX_PAUSE), "--dry-run").stdout)["pauses"]:
+        if p["at"] > a + 0.05 and p["at"] + p["seconds"] < b - 0.05 and p["seconds"] > GAP[1]: F(0, "pause", f"{p['seconds']} s stop at {p['at']} s in the joined voice")
+    if durs and (b - a) < sum(durs) - 0.15: F(0, "join", "lines overlap or a line is missing in the joined voice")
+    # Measured problems first (seconds). Listening takes minutes, so it waits until these are fixed.
+    if fails:
+        res = {"passed": False, "gemini": gemini, "voice_sha256": sha(joined), "seconds": round(b - a, 2), "words_per_minute": round(pace), "fails": fails, "warnings": [], "lines": []}
+        json.dump(res, open(os.path.join(d, "voice-gate.json"), "w"), ensure_ascii=False, indent=1)
+        print(json.dumps(res, ensure_ascii=False, indent=1)); print("FAIL: fix these measured problems first, then run again to check the words"); return False
+    with ThreadPoolExecutor(3) as p: heard = dict(zip([x[0] for x in todo], p.map(lambda x: heard_line(x[1], x[2], gemini), todo)))
+    for n, au, t, text, want, secs in todo:
+        h = heard[n]; w, g, rv = h["w"], h["g"], h["rv"]; bw, ew = wrong(want, w)
+        bg, eg = wrong(want, g) if g else ({}, [])
+        for i in bw:
+            m = f"«{want[i]}» was heard as «{bw[i]}»"
+            (F if (g and i in bg) else W)(n, "word", m + ("" if g is None else " by both listeners" if i in bg else " by Whisper only"))
+        for i in bg:
+            if i not in bw: W(n, "word", f"«{want[i]}» was heard as «{bg[i]}» by Gemini only")
+        if ew and eg: F(n, "word", "extra words: " + ew[0])
+        if rv.get("verdict") == "redo":
+            for p in rv.get("problems") or [{"word": "?", "problem": "redo"}]: F(n, "pronunciation", f"{p.get('word')}: {p.get('problem')} (heard {p.get('heard')}, fix {p.get('fix')})")
+        elif rv.get("verdict") != "ok": F(n, "not-reviewed", "Gemini did not review this line: " + str(rv.get("error") or rv.get("verdict")))
+        if gemini and g is None: F(n, "not-reviewed", "the second listener gave no answer")
+        lines.append({"line": n, "file": os.path.basename(au), "sha256": sha(au), "text": text, "whisper": w, "gemini_blind": g, "review": rv, "seconds": round(secs, 2)})
+    want = wordset(" ".join(texts)); tw = []; bad, ex = wrong(want, whisper(joined, tw))
+    for i, h in bad.items(): W(0, "word", f"joined voice: «{want[i]}» was heard as «{h}» by Whisper")
+    got = [(w["start"], w["end"], (sv.norm_words(w["word"]) or [""])[0]) for w in tw]; timed = []
+    ln = [i + 1 for i, t in enumerate(texts) for _ in wordset(t)]; written = [x for t in texts for x in re.findall("[" + sv.LETTER + "]+", sv.ARABIC_MARKS.sub("", t))]
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, want, [g[2] for g in got], autojunk=False).get_opcodes():
+        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+            for i, j in zip(range(i1, i2), range(j1, j2)): timed.append([round(got[j][0], 2), round(got[j][1], 2), written[i] if len(written) == len(want) else want[i], ln[i]])
+    for li, t in enumerate(texts):  # the joined listen sometimes drops a whole line: time it from the line's own recording
+        lw = wordset(t)
+        if sum(1 for x in timed if x[3] == li + 1) >= .7 * len(lw): continue
+        lx = pcm(os.path.join(d, lines[li]["file"])); n = len(jx) + len(lx); c = np.fft.irfft(np.fft.rfft(jx, n) * np.conj(np.fft.rfft(lx, n)), n); off = int(c[:len(jx)].argmax()) / SR
+        one = []; whisper(os.path.join(d, lines[li]["file"]), one); g1 = [(w["start"], w["end"], (canon(sv.norm_words(w["word"])) or [""])[0]) for w in one]
+        timed = [x for x in timed if x[3] != li + 1]
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, lw, [x[2] for x in g1], autojunk=False).get_opcodes():
+            if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+                for i, j in zip(range(i1, i2), range(j1, j2)): timed.append([round(off + g1[j][0], 2), round(off + g1[j][1], 2), lw[i], li + 1])
+    timed.sort()
+    json.dump(timed, open(os.path.join(d, "words.json"), "w"), ensure_ascii=False)
+    res = {"passed": not fails, "gemini": gemini, "voice_sha256": sha(joined), "words_sha256": sha(os.path.join(d, "words.json")), "seconds": round(b - a, 2), "words_per_minute": round(pace), "fails": fails, "warnings": warns, "lines": lines}
+    json.dump(res, open(os.path.join(d, "voice-gate.json"), "w"), ensure_ascii=False, indent=1)
+    print(json.dumps({k: v for k, v in res.items() if k != "lines"}, ensure_ascii=False, indent=1)); print("PASS" if res["passed"] else "FAIL: fix the voice first, do not start the video")
+    return res["passed"] and gemini
+
+def verify(v):
+    g = os.path.join(os.path.dirname(os.path.abspath(v)), "voice-gate.json")
+    try: r = json.load(open(g))
+    except (OSError, ValueError): r = {}
+    ok = bool(r.get("passed") and r.get("gemini") and r.get("voice_sha256") == sha(v))
+    print("voice passed" if ok else "VOICE NOT PASSED: run studio-voicegate check first"); return ok
+
+if len(sys.argv) < 3 or sys.argv[1] not in ("check", "verify"): sys.exit(__doc__)
+sys.exit(0 if (check(sys.argv[2], "--no-gemini" not in sys.argv) if sys.argv[1] == "check" else verify(sys.argv[2])) else 1)
