@@ -1,0 +1,24 @@
+#!/opt/venv/bin/python
+"""studio-transcribe <media> [--language ar|en|...] [--translate] [--out DIR]
+Writes <name>.srt, <name>.vtt and <name>.words.json (word timestamps) with Whisper large-v3-turbo (CPU).
+--translate gives English text (Whisper's built-in translation); other target languages: translate the SRT text yourself."""
+import argparse, json, os, sys
+from faster_whisper import WhisperModel
+
+p = argparse.ArgumentParser()
+p.add_argument("media"); p.add_argument("--language"); p.add_argument("--translate", action="store_true"); p.add_argument("--out")
+a = p.parse_args()
+model = WhisperModel(os.environ.get("WHISPER_MODEL", "large-v3-turbo"), device="cpu", compute_type="int8", cpu_threads=int(os.environ.get("WHISPER_THREADS", "6")))
+segments, info = model.transcribe(a.media, language=a.language, task="translate" if a.translate else "transcribe", vad_filter=True, word_timestamps=True, beam_size=5)
+base = os.path.join(a.out or os.path.dirname(os.path.abspath(a.media)), os.path.splitext(os.path.basename(a.media))[0])
+def ts(t, sep): h, r = divmod(t, 3600); m, s = divmod(r, 60); return f"{int(h):02}:{int(m):02}:{int(s):02}{sep}{int(round((s % 1) * 1000)):03}"
+segs = list(segments)
+with open(base + ".srt", "w") as srt, open(base + ".vtt", "w") as vtt:
+    vtt.write("WEBVTT\n\n")
+    for i, s in enumerate(segs, 1):
+        srt.write(f"{i}\n{ts(s.start, ',')} --> {ts(s.end, ',')}\n{s.text.strip()}\n\n")
+        vtt.write(f"{ts(s.start, '.')} --> {ts(s.end, '.')}\n{s.text.strip()}\n\n")
+with open(base + ".words.json", "w") as f:
+    json.dump({"language": info.language, "duration": info.duration, "segments": [
+        {"start": s.start, "end": s.end, "text": s.text.strip(), "words": [{"start": w.start, "end": w.end, "word": w.word} for w in (s.words or [])]} for s in segs]}, f, ensure_ascii=False)
+print(json.dumps({"language": info.language, "segments": len(segs), "srt": base + ".srt", "vtt": base + ".vtt", "words": base + ".words.json"}))

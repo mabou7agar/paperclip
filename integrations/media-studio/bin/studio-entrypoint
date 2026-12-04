@@ -1,0 +1,55 @@
+#!/bin/bash
+# Start the studio: bucket config (never printed), folders, stable SSH host keys, sshd.
+set -euo pipefail
+S=/studio
+for d in "Raw Footage" References Export Music Projects Voices .host-keys .claude-config .gemini-config .runtime; do mkdir -p "$S/$d"; done
+chown studio:studio "$S" "$S/Raw Footage" "$S/References" "$S/Export" "$S/Music" "$S/Projects" "$S/Voices" "$S/.gemini-config" "$S/.claude-config" "$S/.runtime"
+chmod 700 "$S/.claude-config"
+# Plain SSH commands (how Paperclip starts runs) skip the login profile, so point
+# Claude's default locations at the saved sign-in too.
+ln -sfn "$S/.claude-config" /home/studio/.claude
+ln -sfn "$S/.claude-config/.claude.json" /home/studio/.claude.json
+chown -h studio:studio /home/studio/.claude /home/studio/.claude.json
+# Antigravity CLI (studio-voice review): its own Google sign-in, kept on the volume.
+chmod 700 "$S/.gemini-config"
+ln -sfn "$S/.gemini-config" /home/studio/.gemini
+chown -h studio:studio /home/studio/.gemini
+# Host keys live on the volume so Paperclip's pinned fingerprint survives restarts.
+if [ ! -f "$S/.host-keys/ssh_host_ed25519_key" ]; then ssh-keygen -q -t ed25519 -N "" -f "$S/.host-keys/ssh_host_ed25519_key"; fi
+chmod 700 "$S/.host-keys"
+# rclone remote "bucket" from the mounted Spaces key (JSON: endpoint, region, bucket, accessKeyId, secretAccessKey).
+if [ -f /run/secrets/bucket.json ]; then
+  install -d -o studio -g studio -m 700 /home/studio/.config/rclone
+  python3 - <<'PY'
+import json, os
+b = json.load(open("/run/secrets/bucket.json"))
+conf = ("[bucket]\ntype = s3\nprovider = DigitalOcean\nenv_auth = false\n"
+        f"access_key_id = {b['accessKeyId']}\nsecret_access_key = {b['secretAccessKey']}\n"
+        f"endpoint = {b['endpoint'].replace('https://', '')}\n"
+        # No ACL header and no bucket check: the bucket key may not set ACLs or check/create buckets
+        # (both made every upload fail with AccessDenied on 2 Dec 2026).
+        "no_check_bucket = true\n")
+path = "/home/studio/.config/rclone/rclone.conf"
+with open(path, "w") as f: f.write(conf)
+os.chmod(path, 0o600)
+with open("/home/studio/.config/rclone/bucket-root", "w") as f: f.write(f"bucket:{b['bucket']}/marketing")
+PY
+  chown -R studio:studio /home/studio/.config/rclone
+fi
+# Optional site cookies for yt-dlp (exported from a signed-in browser by the owner); yt-dlp needs a writable copy.
+install -d -o studio -g studio -m 700 /home/studio/.config/yt-dlp
+if [ -s /run/secrets/yt-cookies.txt ]; then
+  install -o studio -g studio -m 600 /run/secrets/yt-cookies.txt /home/studio/.config/yt-dlp/cookies.txt
+  # System-wide config: agent runs get their own HOME, so ~/.config is not read there.
+  printf -- '--cookies /home/studio/.config/yt-dlp/cookies.txt\n' > /etc/yt-dlp.conf
+else
+  rm -f /etc/yt-dlp.conf
+fi
+# Optional Fish Audio API key for studio-voice (owner puts it in secrets/fishaudio.key; never printed).
+install -d -o studio -g studio -m 700 /home/studio/.config/fishaudio
+if [ -s /run/secrets/fishaudio.key ]; then
+  install -o studio -g studio -m 600 /run/secrets/fishaudio.key /home/studio/.config/fishaudio/key
+else
+  rm -f /home/studio/.config/fishaudio/key
+fi
+exec /usr/sbin/sshd -D -e -h "$S/.host-keys/ssh_host_ed25519_key"

@@ -659,6 +659,12 @@
       "localAsset": "/brands/apps/firecrawl.svg"
     },
     {
+      "slug": "fish-audio",
+      "provider": "Fish Audio",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/fish-audio.svg"
+    },
+    {
       "slug": "gsc-wizard",
       "provider": "GSC Wizard",
       "catalogVisible": true,

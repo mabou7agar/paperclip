@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Fish Audio through its official MCP server (billed to the web-plan credits, not the API wallet).
+
+  studio-fishmcp login            the owner signs in once (paste the address the browser ends on)
+  studio-fishmcp status           signed in or not, and the credit balance
+  studio-fishmcp tools            list the tools and their inputs
+  studio-fishmcp call TOOL JSON   call one tool and print its result
+
+Tokens live in /studio/.fish-mcp/token.json (mode 600) and are never printed.
+"""
+import base64, getpass, hashlib, json, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+
+MCP = "https://api.fish.audio/mcp"
+AUTH = "https://fish.audio/oauth/authorize"
+TOKEN = "https://api.fish.audio/oauth/token"
+REGISTER = "https://api.fish.audio/oauth/register"
+REDIRECT = "http://127.0.0.1:8765/callback"
+DIR = os.environ.get("FISH_MCP_DIR", "/studio/.fish-mcp")
+FILE = os.path.join(DIR, "token.json")
+UA = {"User-Agent": "studio-fishmcp/1"}
+
+
+def post(url, data, headers):
+    req = urllib.request.Request(url, data=data, method="POST", headers={**UA, **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def save(t):
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    tmp = FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f: json.dump(t, f)
+    os.replace(tmp, FILE)
+
+
+def load():
+    try: return json.load(open(FILE))
+    except (OSError, ValueError): sys.exit("Fish Audio MCP is not signed in. The owner runs: studio-fishmcp login")
+
+
+def token_form(t, form):
+    s, _, b = post(TOKEN, urllib.parse.urlencode(form).encode(), {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+    if s != 200: sys.exit(f"Fish Audio sign-in refused ({s}): {b[:200].decode('utf-8', 'replace')}")
+    r = json.loads(b)
+    t.update(access=r["access_token"], expires=time.time() + int(r.get("expires_in", 3600)) - 60)
+    if r.get("refresh_token"): t["refresh"] = r["refresh_token"]
+    save(t)
+    return t
+
+
+def fresh():
+    t = load()
+    if time.time() > t.get("expires", 0):
+        if not t.get("refresh"): sys.exit("Fish Audio MCP sign-in expired. The owner runs: studio-fishmcp login")
+        t = token_form(t, {"grant_type": "refresh_token", "refresh_token": t["refresh"], "client_id": t["client_id"], "resource": MCP})
+    return t
+
+
+def login():
+    s, _, b = post(REGISTER, json.dumps({"client_name": "Marketing studio", "redirect_uris": [REDIRECT], "grant_types": ["authorization_code", "refresh_token"],
+                                         "response_types": ["code"], "token_endpoint_auth_method": "none", "scope": "mcp"}).encode(), {"Content-Type": "application/json"})
+    if s not in (200, 201): sys.exit(f"Could not register with Fish Audio ({s}): {b[:200].decode('utf-8', 'replace')}")
+    cid = json.loads(b)["client_id"]
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    url = AUTH + "?" + urllib.parse.urlencode({"response_type": "code", "client_id": cid, "redirect_uri": REDIRECT, "scope": "mcp", "state": state,
+                                               "code_challenge": challenge, "code_challenge_method": "S256", "resource": MCP})
+    print("\n1. Open this address in your browser and sign in to Fish Audio (choose your team):\n\n" + url +
+          "\n\n2. After you approve, the browser goes to a 127.0.0.1 page that does not load. That is expected.\n"
+          "3. Copy that whole address from the browser's address bar and paste it here (it will not be shown), then press Enter.\n")
+    back = getpass.getpass("Address: ").strip()
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(back).query)
+    if q.get("error"): sys.exit("Fish Audio said: " + q["error"][0])
+    if q.get("state", [""])[0] != state: sys.exit("That address is from a different sign-in. Run studio-fishmcp login again.")
+    token_form({"client_id": cid}, {"grant_type": "authorization_code", "code": q["code"][0], "redirect_uri": REDIRECT,
+                                     "client_id": cid, "code_verifier": verifier, "resource": MCP})
+    print("Signed in. Checking the connection...")
+    status()
+
+
+class Session:
+    def __init__(self):
+        self.t, self.sid, self.n = fresh(), None, 0
+        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "studio-fishmcp", "version": "1"}})
+        self.rpc("notifications/initialized", None, note=True)
+
+    def rpc(self, method, params, note=False):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None: msg["params"] = params
+        if not note: self.n += 1; msg["id"] = self.n
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.t["access"]}
+        if self.sid: h["Mcp-Session-Id"] = self.sid
+        s, hd, b = post(MCP, json.dumps(msg).encode(), h)
+        if s == 401: sys.exit("Fish Audio MCP refused the sign-in (401). The owner runs: studio-fishmcp login")
+        self.sid = self.sid or next((v for k, v in hd.items() if k.lower() == "mcp-session-id"), None)
+        if note: return None
+        if s >= 400: sys.exit(f"Fish Audio MCP error ({s}): {b[:300].decode('utf-8', 'replace')}")
+        text = b.decode("utf-8", "replace")
+        if "text/event-stream" in next((v for k, v in hd.items() if k.lower() == "content-type"), ""):
+            out = [json.loads(l[5:]) for l in text.splitlines() if l.startswith("data:") and l[5:].strip()]
+            r = next((x for x in out if x.get("id") == msg["id"]), out[-1] if out else {})
+        else:
+            r = json.loads(text)
+        if "error" in r: sys.exit("Fish Audio MCP error: " + json.dumps(r["error"], ensure_ascii=False)[:400])
+        return r.get("result", {})
+
+    def call(self, name, args):
+        r = self.rpc("tools/call", {"name": name, "arguments": args})
+        if r.get("isError"): sys.exit("Fish Audio refused: " + " ".join(c.get("text", "") for c in r.get("content", []))[:500])
+        if r.get("structuredContent") is not None: return r["structuredContent"]
+        texts = [c.get("text", "") for c in r.get("content", []) if c.get("type") == "text"]
+        for x in texts:
+            try: return json.loads(x)
+            except ValueError: pass
+        return {"text": "\n".join(texts)}
+
+
+def status():
+    s = Session()
+    names = [x["name"] for x in s.rpc("tools/list", {}).get("tools", [])]
+    bal = s.call("get_credit_balance", {}) if "get_credit_balance" in names else {}
+    print(json.dumps({"signed_in": True, "tools": len(names), "credits": bal}, ensure_ascii=False, indent=1))
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["login"]: login()
+    elif a[:1] == ["status"]: status()
+    elif a[:1] == ["tools"]:
+        for x in Session().rpc("tools/list", {}).get("tools", []):
+            if len(a) < 2 or x["name"] in a[1:]: print(json.dumps({"name": x["name"], "input": x.get("inputSchema")}, ensure_ascii=False))
+    elif a[:1] == ["call"] and len(a) == 3: print(json.dumps(Session().call(a[1], json.loads(a[2])), ensure_ascii=False, indent=1))
+    else: sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

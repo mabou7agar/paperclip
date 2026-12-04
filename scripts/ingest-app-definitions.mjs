@@ -610,6 +610,35 @@ const apps = [
     ),
   ],
   [
+    "fish-audio",
+    "Fish Audio",
+    "Make voice-overs, clone voices with permission, and turn speech into text.",
+    "content",
+    "fish.audio",
+    ["https://api.fish.audio/mcp*"],
+    method(
+      "mcp-oauth",
+      "mcp_remote",
+      "oauth",
+      {
+        serverUrl: "https://api.fish.audio/mcp",
+        authorizationEndpoint: "https://fish.audio/oauth/authorize",
+        tokenEndpoint: "https://api.fish.audio/oauth/token",
+        scopesHint: ["mcp"],
+      },
+      "S2",
+      "Connect Fish Audio for voice-overs, sound effects and transcripts. Paperclip registers its own OAuth client with Fish Audio; no developer-console setup is needed. Recordings use the credits of the Fish Audio team you pick when you sign in.",
+      {
+        label: "Sign in with Fish Audio",
+        consoleLinks: { docs: "https://docs.fish.audio" },
+        warnings: [
+          "Recording speech spends Fish Audio credits.",
+          "Clone a voice only with the speaker's permission.",
+        ],
+      },
+    ),
+  ],
+  [
     "shopify",
     "Shopify",
     "Search a store's products and policies, and manage shopping carts.",
