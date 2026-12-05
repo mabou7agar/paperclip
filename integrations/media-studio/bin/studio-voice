@@ -2,7 +2,7 @@
 """Voice-overs with Fish Audio (https://docs.fish.audio). The API key is read from a file and never printed.
 
   studio-voice voices                              saved voices (name -> Fish Audio id)
-  studio-voice search [--query Q] [--limit N]      Arabic voices in Fish Audio's public library
+  studio-voice search [--query Q] [--limit N]      voices in Fish Audio's public library for the studio's language
   studio-voice use NAME ID|URL [--note TEXT]       save a library voice (id or fish.audio link) under a short name
   studio-voice default NAME                        make a saved voice the default (used when no voice is named)
   studio-voice speed NAME X                        the voice's default speaking speed (0.5-2.0; 1.0 = as recorded)
@@ -13,18 +13,52 @@
   studio-voice fix WORD SPOKEN --by owner|agent [--replace]
                                                    always say WORD as SPOKEN; an owner fix can only be replaced with --replace --by owner
   studio-voice check AUDIO TEXT|@file              listen back with Whisper and flag words that differ from the script
-  studio-voice lint TEXT|@file [--write OUT]       auto-correct marks from the Saudi lexicon + owner fixes; list words it could not check
-  studio-voice review AUDIO TEXT|@file             Gemini (Antigravity) listens and reports words said wrong or not Saudi, with fixes
+  studio-voice lint TEXT|@file [--write OUT]       auto-correct marks from the locale lexicon + owner fixes; list words it could not check
+  studio-voice review AUDIO TEXT|@file             Gemini (Antigravity) listens and reports words said wrong or not in the studio's dialect, with fixes
   studio-voice reviewer-model [MODEL]              show or set the Gemini model the review uses
   studio-voice say VOICE|default TEXT|@file OUT.mp3   (Arabic text must carry full tashkeel; refused otherwise) [--speed 1.0] [--model s3-pro]
-                                                   speak Arabic text (write it in the dialect you want, e.g. Saudi)
+                                                   speak the text (written in the studio's language and dialect)
+  studio-voice locale                              show the studio locale in use (language, dialect, lexicon, brand)
+
+The studio locale (language, dialect, lexicon, default voice, brand name, sample line) comes from
+/studio/References/studio-locale.json, or the file named by STUDIO_LOCALE_FILE. See locales/README.md.
+Without a locale file the studio keeps its original Arabic (Saudi) behaviour.
 """
 import time, argparse, json, os, re, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request, uuid
 
 KEY_FILE = "/home/studio/.config/fishaudio/key"
 VOICES = "/studio/Voices/voices.json"
 FIXES = "/studio/Voices/pronunciation.json"
-LEXICON = "/studio/References/saudi-lexicon.json"
+LOCALE_FILE = os.environ.get("STUDIO_LOCALE_FILE", "/studio/References/studio-locale.json")
+# Defaults keep the original Arabic (Saudi) studio working with no locale file. Any company sets its own in studio-locale.json.
+DEFAULT_LOCALE = {
+    "language": "ar",                 # Whisper / Fish Audio library language code
+    "ttsLanguage": "ar-SA",           # Fish Audio speech language tag
+    "dialect": "Saudi Arabic (Riyadh, \"white\" dialect)",
+    "standardForm": "Modern Standard Arabic",
+    "requireMarks": True,             # spoken text must carry vowel marks (Arabic tashkeel); False for most languages
+    "lexicon": "/studio/References/saudi-lexicon.json",
+    "defaultVoice": "saudi-energetic-male",
+    "brandName": "",
+    "sampleText": "",
+}
+
+
+def load_locale():
+    try:
+        raw = json.load(open(LOCALE_FILE))
+    except (OSError, ValueError):
+        raw = {}
+    loc = {**DEFAULT_LOCALE, **{k: v for k, v in raw.items() if not k.startswith("_")}}
+    if not raw.get("lexicon") and raw.get("language") not in (None, DEFAULT_LOCALE["language"]):
+        loc["lexicon"] = "/studio/References/lexicon.json"  # another language never inherits the Saudi lexicon
+    if not raw.get("defaultVoice") and raw.get("language") not in (None, DEFAULT_LOCALE["language"]):
+        loc["defaultVoice"] = "narrator"  # nor the Saudi default voice
+    return loc
+
+
+LOCALE = load_locale()
+LEXICON = LOCALE["lexicon"]
 # Short function words that need no marks and are not worth flagging.
 COMMON = {"في", "من", "على", "عن", "مع", "الى", "إلى", "او", "أو", "و", "يا", "ما", "لا", "ان", "إن", "أن", "والله", "الله"}
 API = "https://api.fish.audio"
@@ -146,13 +180,15 @@ def voice_id(value):
 def resolve(voice):
     v = load()
     if voice in ("default", ""):
-        voice = v.get("_default", "saudi-energetic-male")
+        voice = v.get("_default", LOCALE["defaultVoice"])
     if voice in v: return v[voice]["id"]
     return voice_id(voice)
 
 
 REVIEW_MODEL = "gemini-4-hydrogen-medium"
-SAMPLE = "هَلا والله! هَذي عُصارة، نْساعْدَك تْحَوِّل فِكْرتَك لِمَنَصَّة تَعْليمِيَّة جاهْزَة، ابْدَأ مَعانا اليوم."
+# Neutral fallback sample; a company sets its own branded line as sampleText in studio-locale.json.
+SAMPLE = LOCALE.get("sampleText") or ("هَلا والله! نْساعْدَك تْحَوِّل فِكْرتَك لِشَي حَقيقي، ابْدَأ مَعانا اليوم." if LOCALE["language"] == "ar"
+                                      else "Hello! This is a short sample of this voice.")
 
 
 def load_fix_records():
@@ -179,8 +215,9 @@ def load_lexicon():
 
 
 def all_fixes():
-    """The Saudi lexicon, then the owner's fixes on top (owner always wins). Keys are compared without marks."""
-    marked = lambda v: bool(re.search("[\u064B-\u0652]", v))  # an entry without marks would strip them: ignore it
+    """The locale lexicon, then the owner's fixes on top (owner always wins). Keys are compared without marks."""
+    # With vowel marks required, an entry without marks would strip them: ignore it. Other languages take every entry.
+    marked = (lambda v: bool(re.search("[\u064B-\u0652]", v))) if LOCALE["requireMarks"] else (lambda v: bool(v))
     recs = load_fix_records()
     merged = {}
     for w, r in recs.items():  # agent fixes lowest
@@ -221,10 +258,11 @@ def tashkeel_coverage(text):
 
 
 def require_tashkeel(text, allow_plain):
+    if not LOCALE["requireMarks"]: return
     cov = tashkeel_coverage(text)
     if cov < 0.7 and not allow_plain:
-        sys.exit(f"The spoken text needs full tashkeel (Saudi pronunciation): only {round(cov * 100)}% of words carry vowel marks. "
-                 "Add the marks the way a Saudi speaker says each word (e.g. وِحْدَة, الحِين), or pass --allow-plain for non-Arabic text.")
+        sys.exit(f"The spoken text needs full tashkeel ({LOCALE['dialect']} pronunciation): only {round(cov * 100)}% of words carry vowel marks. "
+                 "Add the marks the way a native speaker of that dialect says each word, or pass --allow-plain for text in another language.")
 
 
 def norm_words(text):
@@ -248,6 +286,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("voices")
+    sub.add_parser("locale")
     s = sub.add_parser("search"); s.add_argument("--query", default=""); s.add_argument("--limit", type=int, default=30)
     u = sub.add_parser("use"); u.add_argument("name"); u.add_argument("id"); u.add_argument("--note", default="")
     d = sub.add_parser("default"); d.add_argument("name")
@@ -269,8 +308,10 @@ def main():
 
     if a.cmd == "voices":
         print(json.dumps(load(), ensure_ascii=False, indent=1))
+    elif a.cmd == "locale":
+        print(json.dumps({**LOCALE, "file": LOCALE_FILE, "fileFound": os.path.isfile(LOCALE_FILE)}, ensure_ascii=False, indent=1))
     elif a.cmd == "search":
-        q = {"language": "ar", "page_size": str(min(a.limit, 100)), "sort_by": "task_count"}
+        q = {"language": LOCALE["language"], "page_size": str(min(a.limit, 100)), "sort_by": "task_count"}
         if a.query: q["title"] = a.query
         res = request("GET", "/model?" + urllib.parse.urlencode(q))
         for m in res.get("items", []):
@@ -280,7 +321,7 @@ def main():
     elif a.cmd == "use":
         v = load(); v[a.name] = {"id": voice_id(a.id), "source": "library", "note": a.note}; save(v); print("saved", a.name)
     elif a.cmd == "fix":
-        if not re.search("[\u064B-\u0652]", a.spoken):
+        if LOCALE["requireMarks"] and not re.search("[\u064B-\u0652]", a.spoken):
             sys.exit("A fix must give the word with its vowel marks, for example: studio-voice fix تبي تَبِي")
         recs = load_fix_records(); key = ARABIC_MARKS.sub("", a.word)
         old = recs.get(key)
@@ -301,12 +342,14 @@ def main():
         audio = os.path.abspath(a.audio)
         if not os.path.isfile(audio): sys.exit("No such audio file: " + audio)
         model = load().get("_reviewer_model", REVIEW_MODEL)
-        prompt = ("You are a native Saudi (Riyadh, \"white\" dialect) voice-over reviewer. There is an audio file at " + audio + ". "
-                  "It should say this script; its tashkeel shows the intended Saudi pronunciation:\n" + script.strip() + "\n\n"
-                  "Listen to the audio carefully. Report only real problems: a wrong or missing word, a word pronounced the Modern Standard Arabic way "
-                  "instead of the Saudi way, a wrong vowel, or clearly unnatural rhythm or speed. For each problem give the word as written, what you heard "
-                  "(with tashkeel as pronounced), the problem, and the fix as the word with the tashkeel a Saudi speaker would use. "
-                  "Answer with JSON only, no prose: {\"heard\": \"<everything you heard, with tashkeel as pronounced>\", \"verdict\": \"ok\" | \"redo\" | \"cannot_hear\", "
+        dialect, standard = LOCALE["dialect"], LOCALE["standardForm"]
+        marks = "its vowel marks show" if LOCALE["requireMarks"] else "its spelling shows"
+        prompt = ("You are a native " + dialect + " voice-over reviewer. There is an audio file at " + audio + ". "
+                  "It should say this script; " + marks + " the intended pronunciation:\n" + script.strip() + "\n\n"
+                  "Listen to the audio carefully. Report only real problems: a wrong or missing word, a word pronounced the " + standard + " way "
+                  "instead of the " + dialect + " way, a wrong vowel, or clearly unnatural rhythm or speed. For each problem give the word as written, what you heard "
+                  "(as pronounced), the problem, and the fix as the word written the way a native speaker would say it. "
+                  "Answer with JSON only, no prose: {\"heard\": \"<everything you heard, as pronounced>\", \"verdict\": \"ok\" | \"redo\" | \"cannot_hear\", "
                   "\"speed\": \"slow\" | \"good\" | \"fast\", \"problems\": [{\"word\": \"...\", \"heard\": \"...\", \"problem\": \"...\", \"fix\": \"...\"}]}. "
                   "If you cannot listen to the audio, answer {\"verdict\": \"cannot_hear\", \"problems\": []}.")
         env = dict(os.environ, HOME="/home/studio")
@@ -349,7 +392,7 @@ def main():
         with tempfile.TemporaryDirectory() as t:
             copy = os.path.join(t, "audio" + os.path.splitext(a.audio)[1])
             subprocess.run(["cp", a.audio, copy], check=True)
-            subprocess.run(["studio-transcribe", copy, "--language", "ar"], check=True, capture_output=True)
+            subprocess.run(["studio-transcribe", copy, "--language", LOCALE["language"]], check=True, capture_output=True)
             heard = " ".join(seg["text"] for seg in json.load(open(os.path.splitext(copy)[0] + ".words.json"))["segments"])
         want, got = norm_words(script), norm_words(heard)
         sm = difflib.SequenceMatcher(None, want, got)
@@ -371,7 +414,7 @@ def main():
             if name.startswith("_"): continue
             out = f"/studio/Voices/samples/{name}.mp3"
             body = json.dumps({"text": text, "reference_id": info["id"], "format": "mp3", "mp3_bitrate": 128,
-                               "language": "ar-SA", "normalize": True}).encode()
+                               "language": LOCALE["ttsLanguage"], "normalize": True}).encode()
             open(out, "wb").write(request("POST", "/v1/tts", body, {"Content-Type": "application/json", "model": "s3-pro"}, raw=True))
             print(json.dumps({"voice": name, "note": info.get("note", ""), "sample": out}, ensure_ascii=False))
     elif a.cmd == "clone":
@@ -389,10 +432,10 @@ def main():
     elif a.cmd == "say":
         text = apply_fixes(open(a.text[1:]).read() if a.text.startswith("@") else a.text)
         require_tashkeel(text, a.allow_plain)
-        v = load(); vname = v.get("_default", "saudi-energetic-male") if a.voice in ("default", "") else a.voice
+        v = load(); vname = v.get("_default", LOCALE["defaultVoice"]) if a.voice in ("default", "") else a.voice
         speed = a.speed if a.speed is not None else float(v.get(vname, {}).get("speed", 1.0))
         body = json.dumps({"text": text, "reference_id": resolve(a.voice), "format": "mp3", "mp3_bitrate": 192,
-                           "language": "ar-SA", "normalize": True,
+                           "language": LOCALE["ttsLanguage"], "normalize": True,
                            "prosody": {"speed": speed, "normalize_loudness": True}}).encode()
         if a.via == "studio":
             open(a.out, "wb").write(studio_tts(text, resolve(a.voice), a.model or "s3-pro", speed))

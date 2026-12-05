@@ -5,8 +5,26 @@ import type { CustomerDbCell } from "./sidecar-client.js";
  * Kept free of database imports.
  */
 
-/** The country of an account's national-form numbers when the company sets none (a company setting overrides it). */
-export const DEFAULT_ACADEMY_COUNTRY_CODE = "966";
+/**
+ * The country of an account's national-form numbers when neither the company
+ * (platform connection `defaultCountryCode`) nor the instance
+ * (`PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE`) sets one. Kept at 966 so instances
+ * configured before the setting existed behave exactly as before.
+ */
+export const FALLBACK_ACCOUNT_COUNTRY_CODE = "966";
+
+/** @deprecated Use {@link defaultAccountCountryCode} (or {@link FALLBACK_ACCOUNT_COUNTRY_CODE}). */
+export const DEFAULT_ACADEMY_COUNTRY_CODE = FALLBACK_ACCOUNT_COUNTRY_CODE;
+
+/**
+ * The instance-wide default country for national-form phone numbers:
+ * `PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE` (digits, optional leading + or 00)
+ * when it is valid, else {@link FALLBACK_ACCOUNT_COUNTRY_CODE}. A company's own
+ * `defaultCountryCode` always wins over this.
+ */
+export function defaultAccountCountryCode(env: Record<string, string | undefined> = process.env): string {
+  return normalizeCountryCode(env.PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE) ?? FALLBACK_ACCOUNT_COUNTRY_CODE;
+}
 
 /**
  * Calling codes used to split an international number into country code and
@@ -45,10 +63,10 @@ export function splitInternational(digits: string): { countryCode: string; natio
  * Whether a stored mobile is the sender's number. International forms (with
  * the country code, with or without a trunk 0) always compare. A national form
  * (no country code, with or without a trunk 0) is the sender's only when the
- * sender's country is the academy's country, so a Saudi national number never
+ * sender's country is the account's country, so a Saudi national number never
  * matches an Emirati sender with the same national digits.
  */
-export function phonesMatch(senderDigits: string, stored: CustomerDbCell, academyCountryCode: string = DEFAULT_ACADEMY_COUNTRY_CODE): boolean {
+export function phonesMatch(senderDigits: string, stored: CustomerDbCell, accountCountryCode: string = defaultAccountCountryCode()): boolean {
   const storedDigits = storedPhoneDigits(stored);
   if (!storedDigits) return false;
   if (storedDigits === senderDigits) return true;
@@ -57,7 +75,7 @@ export function phonesMatch(senderDigits: string, stored: CustomerDbCell, academ
   const { countryCode, national } = split;
   const nationalNoTrunk = national.replace(/^0+/, "");
   if ([`${countryCode}0${nationalNoTrunk}`, `${countryCode}${nationalNoTrunk}`].includes(storedDigits)) return true;
-  if (countryCode !== academyCountryCode) return false;
+  if (countryCode !== accountCountryCode) return false;
   return [nationalNoTrunk, `0${nationalNoTrunk}`].includes(storedDigits);
 }
 

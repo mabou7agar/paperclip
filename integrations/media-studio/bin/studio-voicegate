@@ -27,7 +27,7 @@ def span(x):
 def whisper(f, words=None):
     with tempfile.TemporaryDirectory() as t:
         c = os.path.join(t, "a" + os.path.splitext(f)[1]); subprocess.run(["cp", f, c], check=True)
-        r = run("studio-transcribe", c, "--language", "ar")
+        r = run("studio-transcribe", c, "--language", sv.LOCALE["language"])
         if r.returncode: raise RuntimeError("Whisper failed: " + r.stderr[-200:])
         segs = json.load(open(os.path.splitext(c)[0] + ".words.json"))["segments"]
         if words is not None: words += [w for s in segs for w in s["words"]]
@@ -35,7 +35,7 @@ def whisper(f, words=None):
 
 def blind(f):
     """Second listener: Gemini writes what it hears and is NOT shown the script."""
-    q = ("Listen to the audio file " + os.path.abspath(f) + ". It is Saudi Arabic. Write exactly the words spoken, as pronounced, "
+    q = ("Listen to the audio file " + os.path.abspath(f) + ". It is " + sv.LOCALE["dialect"] + ". Write exactly the words spoken, as pronounced, "
          "even if they look wrong. Do not read any other file. Do not correct. Answer with JSON only: {\"heard\": \"...\"}. If you cannot listen: {\"heard\": null}.")
     with tempfile.TemporaryDirectory() as t:  # an empty folder with only the audio, so the script cannot be read
         c = os.path.join(t, "audio" + os.path.splitext(f)[1]); subprocess.run(["cp", f, c], check=True)
@@ -98,7 +98,7 @@ def check(d, gemini=True):
         n = int(re.search(r"l(\d+)\.txt$", t).group(1)); text = open(t).read().strip(); texts.append(text)
         au = next((p for p in (t[:-3] + "wav", t[:-3] + "mp3") if os.path.isfile(p)), None)
         if not au: F(n, "missing", "no audio for this line"); continue
-        if sv.tashkeel_coverage(text) < 0.7: F(n, "marks", "the line has no full tashkeel")
+        if sv.LOCALE["requireMarks"] and sv.tashkeel_coverage(text) < 0.7: F(n, "marks", "the line has no full tashkeel")
         ch = []; sv.apply_fixes(text, ch)
         if ch: F(n, "marks", "the line ignores an owner or lexicon fix: " + ", ".join(f"{c['written']} must be {c['spoken']}" for c in ch))
         want = wordset(text); x = pcm(au); a, b = span(x); durs.append(b - a); levels.append((n, level(x)))

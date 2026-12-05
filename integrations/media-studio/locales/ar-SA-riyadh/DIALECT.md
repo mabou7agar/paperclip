@@ -8,7 +8,7 @@ This file starts small on purpose. AI-written dialect is often wrong, so **the o
 - Short spoken sentences, the way someone would say them out loud. No long formal sentences.
 - Address the viewer directly (إنت / تبي / عندك).
 - When unsure whether a phrase is natural Saudi, use a simpler, common one. Don't invent slang.
-- Brand name: عصارة.
+- Brand name: written as `brandName` in `References/studio-locale.json` (run `studio-voice locale`). Add its pronunciation once as an owner fix.
 
 ## Common Saudi forms (starting list; corrections below override it)
 | Instead of (MSA or other dialects) | Saudi |
@@ -40,16 +40,8 @@ This file starts small on purpose. AI-written dialect is often wrong, so **the o
 - The voice reads text without vowel marks, so dialect words can come out with MSA pronunciation. When a word is read wrongly, add a pronunciation fix: `studio-voice fix <word> <spelling with tashkeel or phonetic spelling>`. Fixes are applied automatically to every later voice-over.
 - After voicing, run `studio-voice check <audio> @<script>` and fix lines it flags before export.
 
-## Phrases from the owner's own voice-over (from the owner's own video; examples, not corrections)
-- ناوي تصمم...؟ (thinking of designing...?)
-- صممه عند عصارة (have it designed with us)
-- مهما كان نوعه (whatever its type)
-- تقدر تطلق موقعك في دقايق (you can launch in minutes)
-- بالعربي والإنجليزي (in Arabic and English)
-- والأهم... (and most importantly...)
-- كل هذا يبدأ بـ ... ريال فقط (all this starts from only ... riyals)
-- جرب النظام مجاناً الآن (try it free now)
-- Delivery in that video: confident, brisk, short list beats; mostly clear marketing Arabic leaning to Modern Standard, with light Gulf touches.
+## Phrases from the owner's own voice-over (examples, not corrections)
+<!-- When the owner shares a video in their own voice, list typical phrases here (phrase (meaning)) and describe the delivery. -->
 
 ## Corrections (owner and Saudi team; newest first)
 <!-- Add one line per correction: wrong → right (who, date). Never delete corrections. -->

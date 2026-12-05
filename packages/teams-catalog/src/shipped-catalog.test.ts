@@ -16,6 +16,7 @@ const EXPECTED_BUNDLED_KEYS = [
 const EXPECTED_OPTIONAL_KEYS = [
   "paperclipai/optional/communications/speko-company-phone-agent",
   "paperclipai/optional/content/content-machine",
+  "paperclipai/optional/marketing/marketing-studio",
 ];
 
 const PACKAGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -93,8 +94,8 @@ describe("shipped teams catalog", () => {
 
   it("preserves shipped agent roles, reporting lines, and skill assignments", () => {
     const expected = {
-      "core-exec-team/ceo": { role: "ceo", reportsTo: null, skills: ["task-planning", "issue-triage"] },
-      "core-exec-team/cto": { role: "engineering-manager", reportsTo: "ceo", skills: ["github-pr-workflow", "task-planning"] },
+      "core-exec-team/ceo": { role: "ceo", reportsTo: null, skills: ["task-planning", "issue-triage", "request-intake", "skill-finder"] },
+      "core-exec-team/cto": { role: "engineering-manager", reportsTo: "ceo", skills: ["github-pr-workflow", "task-planning", "request-intake"] },
       "core-exec-team/qa": { role: "qa", reportsTo: "cto", skills: ["qa-acceptance"] },
       "product-engineering/cto": { role: "engineering-manager", reportsTo: null, skills: ["github-pr-workflow", "task-planning", "doc-maintenance"] },
       "product-engineering/qa": { role: "qa", reportsTo: "cto", skills: ["qa-acceptance"] },
@@ -102,6 +103,10 @@ describe("shipped teams catalog", () => {
       "product-design/ux-designer": { role: "designer", reportsTo: null, skills: ["wireframe", "design-critique", "task-planning"] },
       "speko-company-phone-agent/speko-company-phone-agent": { role: "general", reportsTo: null, skills: undefined },
       "content-machine/content-lead": { role: "content-strategist", reportsTo: null, skills: ["content-calendar"] },
+      "marketing-studio/creative-director": { role: "cmo", reportsTo: null, skills: ["marketing-video-production", "marketing-campaign"] },
+      "marketing-studio/video-editor": { role: "designer", reportsTo: "creative-director", skills: ["marketing-video-production"] },
+      "marketing-studio/script-reviewer": { role: "general", reportsTo: "creative-director", skills: ["marketing-video-production"] },
+      "marketing-studio/campaign-manager": { role: "general", reportsTo: "creative-director", skills: ["marketing-campaign", "request-intake"] },
     };
     const observed: Record<string, unknown> = {};
     for (const team of catalogTeams) {

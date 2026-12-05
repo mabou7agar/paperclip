@@ -14,7 +14,11 @@ import { normalizePlatformProfile, resolvePlatformProfile, DEFAULT_PLATFORM_PROF
 import { NO_TENANT_DATABASE_PATTERN } from "./sidecar-push.js";
 import { CustomerDbSidecarClient, CustomerDbSidecarError } from "./sidecar-client.js";
 import { CUSTOMER_DB_SIGNATURE_HEADER, CUSTOMER_DB_TIMESTAMP_HEADER, verifyCustomerDbSignature } from "./signature.js";
-import { parseCustomerDbSidecarConfig } from "./sidecar-config.js";
+import { customerDbSidecarFileEnv, parseCustomerDbSidecarConfig } from "./sidecar-config.js";
+import { defaultAccountCountryCode, FALLBACK_ACCOUNT_COUNTRY_CODE, phonesMatch } from "./phone-numbers.js";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 const TENANT = "0123456789abcdef0123456789abcdef";
 const OTHER = "fedcba9876543210fedcba9876543210";
@@ -332,6 +336,30 @@ describe("database sidecar config names", () => {
   });
   it("never mixes a generic URL with an older secret", () => {
     expect(parseCustomerDbSidecarConfig({ PAPERCLIP_CUSTOMER_DB_SIDECAR_URL: "http://db-sidecar:8788", PAPERCLIP_OSARH_DB_SIDECAR_SECRET: secret })).toBeNull();
+  });  it("reads the generic instance file first and the older file name only when it is absent", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sidecar-file-"));
+    const generic = path.join(dir, "customer-db-sidecar.json");
+    const legacy = path.join(dir, "osarh-db-sidecar.json");
+    writeFileSync(legacy, JSON.stringify({ url: "http://old:8788", secret }));
+    expect(customerDbSidecarFileEnv([generic, legacy]).PAPERCLIP_CUSTOMER_DB_SIDECAR_URL).toBe("http://old:8788");
+    writeFileSync(generic, JSON.stringify({ url: "http://new:8788", secret }));
+    expect(customerDbSidecarFileEnv([generic, legacy]).PAPERCLIP_CUSTOMER_DB_SIDECAR_URL).toBe("http://new:8788");
+    expect(customerDbSidecarFileEnv([path.join(dir, "missing.json")])).toEqual({});
+  });
+});
+
+describe("default account country code", () => {
+  it("keeps the historical fallback when the instance sets none", () => {
+    expect(defaultAccountCountryCode({})).toBe(FALLBACK_ACCOUNT_COUNTRY_CODE);
+    expect(defaultAccountCountryCode({ PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE: "not a code" })).toBe(FALLBACK_ACCOUNT_COUNTRY_CODE);
+  });
+  it("uses the instance setting, with or without a leading + or 00", () => {
+    expect(defaultAccountCountryCode({ PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE: "+44" })).toBe("44");
+    expect(defaultAccountCountryCode({ PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE: "001" })).toBe("1");
+  });
+  it("matches national-form numbers against the country passed in", () => {
+    expect(phonesMatch("447700900123", "07700900123", "44")).toBe(true);
+    expect(phonesMatch("447700900123", "07700900123", "966")).toBe(false);
   });
 });
 
