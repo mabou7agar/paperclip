@@ -6,7 +6,8 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
  * Where the customer database sidecar runs and the signing secret shared with it.
  * Read at call time from PAPERCLIP_CUSTOMER_DB_SIDECAR_URL/_SECRET (the older
  * PAPERCLIP_OSARH_DB_SIDECAR_* names are still accepted), or from the
- * instance file secrets/osarh-db-sidecar.json ({"url", "secret"}). The
+ * instance file secrets/customer-db-sidecar.json ({"url", "secret"}; the older
+ * secrets/osarh-db-sidecar.json is read when the new file is absent). The
  * database credentials themselves are company secrets, never here.
  */
 export interface CustomerDbSidecarConfig {
@@ -17,7 +18,7 @@ export interface CustomerDbSidecarConfig {
 export class CustomerDbSidecarUnconfiguredError extends Error {
   constructor() {
     super(
-      "The database service is not available on this instance: set PAPERCLIP_CUSTOMER_DB_SIDECAR_URL and PAPERCLIP_CUSTOMER_DB_SIDECAR_SECRET, or write secrets/osarh-db-sidecar.json in the instance folder",
+      "The database service is not available on this instance: set PAPERCLIP_CUSTOMER_DB_SIDECAR_URL and PAPERCLIP_CUSTOMER_DB_SIDECAR_SECRET, or write secrets/customer-db-sidecar.json in the instance folder",
     );
     this.name = "CustomerDbSidecarUnconfiguredError";
   }
@@ -42,20 +43,31 @@ export function parseCustomerDbSidecarConfig(env: Record<string, string | undefi
   return config;
 }
 
+export const CUSTOMER_DB_SIDECAR_FILE = "customer-db-sidecar.json";
+/** Older instance file name, read only when {@link CUSTOMER_DB_SIDECAR_FILE} does not exist. */
+export const LEGACY_CUSTOMER_DB_SIDECAR_FILE = "osarh-db-sidecar.json";
+
 export function customerDbSidecarFileEnv(
-  file = path.join(resolvePaperclipInstanceRoot(), "secrets", "osarh-db-sidecar.json"),
+  file: string | readonly string[] = [CUSTOMER_DB_SIDECAR_FILE, LEGACY_CUSTOMER_DB_SIDECAR_FILE]
+    .map((name) => path.join(resolvePaperclipInstanceRoot(), "secrets", name)),
 ): Record<string, string | undefined> {
-  let raw: string;
-  try {
-    raw = readFileSync(file, "utf8");
-  } catch {
-    return {};
+  let raw: string | null = null;
+  let found = "";
+  for (const candidate of typeof file === "string" ? [file] : file) {
+    try {
+      raw = readFileSync(candidate, "utf8");
+      found = path.basename(candidate);
+      break;
+    } catch {
+      // try the next name
+    }
   }
+  if (raw === null) return {};
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new Error("secrets/osarh-db-sidecar.json is not valid JSON");
+    throw new Error(`secrets/${found} is not valid JSON`);
   }
   const value = (parsed ?? {}) as { url?: unknown; secret?: unknown };
   return {

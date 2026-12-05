@@ -23,7 +23,8 @@ if [ -f /run/secrets/bucket.json ]; then
   python3 - <<'PY'
 import json, os
 b = json.load(open("/run/secrets/bucket.json"))
-conf = ("[bucket]\ntype = s3\nprovider = DigitalOcean\nenv_auth = false\n"
+# provider: any rclone S3 provider name (DigitalOcean, AWS, Cloudflare, Minio, Other ...); DigitalOcean when not given.
+conf = ("[bucket]\ntype = s3\nprovider = " + b.get("provider", "DigitalOcean") + "\nenv_auth = false\n"
         f"access_key_id = {b['accessKeyId']}\nsecret_access_key = {b['secretAccessKey']}\n"
         f"endpoint = {b['endpoint'].replace('https://', '')}\n"
         # No ACL header and no bucket check: the bucket key may not set ACLs or check/create buckets
@@ -35,6 +36,24 @@ os.chmod(path, 0o600)
 with open("/home/studio/.config/rclone/bucket-root", "w") as f: f.write(f"bucket:{b['bucket']}/marketing")
 PY
   chown -R studio:studio /home/studio/.config/rclone
+fi
+# Studio locale (language, dialect, lexicon, brand): seed /studio/References from the pack named by STUDIO_LOCALE
+# (a folder in /opt/templates/locales, e.g. ar-SA-riyadh or en-US) the first time only; the owner's edits are never overwritten.
+if [ -n "${STUDIO_LOCALE:-}" ] && [ -d "/opt/templates/locales/$STUDIO_LOCALE" ]; then
+  for f in /opt/templates/locales/"$STUDIO_LOCALE"/*; do
+    t="$S/References/$(basename "$f")"
+    [ -e "$t" ] || install -o studio -g studio -m 644 "$f" "$t"
+  done
+  # Brand name from STUDIO_BRAND_NAME, written once into the seeded locale file.
+  if [ -n "${STUDIO_BRAND_NAME:-}" ] && [ -f "$S/References/studio-locale.json" ]; then
+    STUDIO_BRAND_NAME="$STUDIO_BRAND_NAME" python3 - "$S/References/studio-locale.json" <<'PY'
+import json, os, sys
+p = sys.argv[1]; d = json.load(open(p))
+if not d.get("brandName"):
+    d["brandName"] = os.environ["STUDIO_BRAND_NAME"]
+    json.dump(d, open(p, "w"), ensure_ascii=False, indent=1)
+PY
+  fi
 fi
 # Optional site cookies for yt-dlp (exported from a signed-in browser by the owner); yt-dlp needs a writable copy.
 install -d -o studio -g studio -m 700 /home/studio/.config/yt-dlp

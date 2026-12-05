@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/teams-catalog",
   "packageVersion": "0.1.0",
-  "generatedAt": "2026-10-08T10:35:56.448Z",
+  "generatedAt": "2026-12-05T01:10:48.017Z",
   "teams": [
     {
       "id": "paperclipai:bundled:company-defaults:core-exec-team",
@@ -33,7 +33,7 @@
         "tasks": 0,
         "routines": 1,
         "localSkills": 0,
-        "catalogSkills": 4,
+        "catalogSkills": 6,
         "externalSkillSources": 0
       },
       "rootAgentSlugs": [
@@ -80,6 +80,27 @@
         },
         {
           "type": "catalog",
+          "ref": "request-intake",
+          "agentSlugs": [
+            "ceo",
+            "cto"
+          ],
+          "resolved": true,
+          "catalogSkillId": "paperclipai:bundled:paperclip-operations:request-intake",
+          "catalogSkillKey": "paperclipai/bundled/paperclip-operations/request-intake"
+        },
+        {
+          "type": "catalog",
+          "ref": "skill-finder",
+          "agentSlugs": [
+            "ceo"
+          ],
+          "resolved": true,
+          "catalogSkillId": "paperclipai:bundled:paperclip-operations:skill-finder",
+          "catalogSkillKey": "paperclipai/bundled/paperclip-operations/skill-finder"
+        },
+        {
+          "type": "catalog",
           "ref": "task-planning",
           "agentSlugs": [
             "ceo",
@@ -96,20 +117,20 @@
         {
           "path": "TEAM.md",
           "kind": "team",
-          "sizeBytes": 2014,
-          "sha256": "e0c38e9af1a5dd1888fb81a72feba75a9ab1be4c78d8ceb658e2e5cd621c5096"
+          "sizeBytes": 2325,
+          "sha256": "b20ca6c6df9f1514fca9f90d3f3dae490cc790a7674714276fcddcbc912777e6"
         },
         {
           "path": "agents/ceo/AGENTS.md",
           "kind": "agent",
-          "sizeBytes": 263,
-          "sha256": "75848c6f794646a93e23bc73b80d31ef0eb8b83c105423eb98ea29e7685d2fd0"
+          "sizeBytes": 299,
+          "sha256": "7d27992449d3f21d871db81d574922550e1c10b27039d8fe448fdd07d87f63d3"
         },
         {
           "path": "agents/cto/AGENTS.md",
           "kind": "agent",
-          "sizeBytes": 279,
-          "sha256": "d33bfdecdf2edcedde25599c72c383445365c595430109469a3919bf9cb12a3d"
+          "sizeBytes": 298,
+          "sha256": "7f062448068b20a84bd7d69265950e96f9f404af0f21af2cec0a395120593eac"
         },
         {
           "path": "agents/qa/AGENTS.md",
@@ -132,7 +153,7 @@
       ],
       "trustLevel": "markdown_only",
       "compatibility": "compatible",
-      "contentHash": "sha256:9d0416ebc0a81585dc51b73efb25decba9e1e3f3741940fc9fca74f3238f344d"
+      "contentHash": "sha256:ce9e99a50002e59201005146c9bb97d641d084e782fed88b38ac0589ac0d6cf2"
     },
     {
       "id": "paperclipai:bundled:product:product-design",
@@ -534,6 +555,137 @@
       "trustLevel": "markdown_only",
       "compatibility": "compatible",
       "contentHash": "sha256:06822cec5f2b6910cb37ba0ebd5e04ed5c7e34f77225564ddddc2470779cdaa6"
+    },
+    {
+      "id": "paperclipai:optional:marketing:marketing-studio",
+      "key": "paperclipai/optional/marketing/marketing-studio",
+      "kind": "optional",
+      "category": "marketing",
+      "slug": "marketing-studio",
+      "name": "Marketing Studio",
+      "description": "Optional marketing team that plans campaigns and produces short marketing videos in any language and brand, with a Creative Director, Video Editor, Script Reviewer and Campaign Manager, a marketing project and a weekly campaign review.",
+      "path": "catalog/optional/marketing/marketing-studio",
+      "entrypoint": "TEAM.md",
+      "schema": "agentcompanies/v1",
+      "defaultInstall": false,
+      "recommendedForCompanyTypes": [
+        "marketing",
+        "agency",
+        "startup",
+        "ecommerce",
+        "education"
+      ],
+      "tags": [
+        "marketing",
+        "video",
+        "campaigns",
+        "content"
+      ],
+      "counts": {
+        "agents": 4,
+        "projects": 1,
+        "tasks": 0,
+        "routines": 1,
+        "localSkills": 0,
+        "catalogSkills": 3,
+        "externalSkillSources": 0
+      },
+      "rootAgentSlugs": [
+        "creative-director"
+      ],
+      "agentSlugs": [
+        "campaign-manager",
+        "creative-director",
+        "script-reviewer",
+        "video-editor"
+      ],
+      "projectSlugs": [
+        "marketing"
+      ],
+      "requiredSkills": [
+        {
+          "type": "catalog",
+          "ref": "marketing-campaign",
+          "agentSlugs": [
+            "campaign-manager",
+            "creative-director"
+          ],
+          "resolved": true,
+          "catalogSkillId": "paperclipai:optional:marketing:marketing-campaign",
+          "catalogSkillKey": "paperclipai/optional/marketing/marketing-campaign"
+        },
+        {
+          "type": "catalog",
+          "ref": "marketing-video-production",
+          "agentSlugs": [
+            "creative-director",
+            "script-reviewer",
+            "video-editor"
+          ],
+          "resolved": true,
+          "catalogSkillId": "paperclipai:optional:marketing:marketing-video-production",
+          "catalogSkillKey": "paperclipai/optional/marketing/marketing-video-production"
+        },
+        {
+          "type": "catalog",
+          "ref": "request-intake",
+          "agentSlugs": [
+            "campaign-manager"
+          ],
+          "resolved": true,
+          "catalogSkillId": "paperclipai:bundled:paperclip-operations:request-intake",
+          "catalogSkillKey": "paperclipai/bundled/paperclip-operations/request-intake"
+        }
+      ],
+      "envInputs": [],
+      "sourceRefs": [],
+      "files": [
+        {
+          "path": "TEAM.md",
+          "kind": "team",
+          "sizeBytes": 2403,
+          "sha256": "3968eb1273310c5137b04ef361c964ae58a4c6b0472a779fa2736bcf7bfc522e"
+        },
+        {
+          "path": "agents/campaign-manager/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 624,
+          "sha256": "3742a41d4cb2fcdeedabb3a7a29dca11c093b861e96acacfecf122acd684346d"
+        },
+        {
+          "path": "agents/creative-director/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 722,
+          "sha256": "ee9a4e501d7a826121395bfa9205ba9afb50f63e2a800af1af500930e5fd01cf"
+        },
+        {
+          "path": "agents/script-reviewer/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 600,
+          "sha256": "6aa30ebea32049311ad80ae8f395925a2d94621af63b30efe6bd0a250c14e816"
+        },
+        {
+          "path": "agents/video-editor/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 615,
+          "sha256": "41af33264889e8462761ee2ed6cfc1fc9884ef80643de41f9c06d998157b1bae"
+        },
+        {
+          "path": "projects/marketing/PROJECT.md",
+          "kind": "project",
+          "sizeBytes": 272,
+          "sha256": "4bf68441a1219bf075a593bf442a461b26b785404d9632341047efc6c469f23e"
+        },
+        {
+          "path": "projects/marketing/tasks/weekly-campaign-review/TASK.md",
+          "kind": "task",
+          "sizeBytes": 326,
+          "sha256": "f487b9db0cbe4f19d1250c91f3118a154a60a65f1ba671970d33d8ff7c9a7101"
+        }
+      ],
+      "trustLevel": "markdown_only",
+      "compatibility": "compatible",
+      "contentHash": "sha256:0e6906aeefbcdaa500761b16b6cdf25c4d3aeaed3ed7c2fb283a40947103789a"
     }
   ]
 }

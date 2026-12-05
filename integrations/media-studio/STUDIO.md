@@ -7,7 +7,7 @@ You work in the marketing studio: a Linux box with FFmpeg, yt-dlp, Whisper (`stu
 | Folder | What goes there |
 |---|---|
 | `Raw Footage/` | The person's own recordings. Never modify originals; work on copies in `Projects/`. |
-| `References/` | `DIALECT.md` (Saudi dialect rules and corrections, read before any Arabic text). Videos whose *style* they like, downloaded with yt-dlp, plus `References/STYLE-GUIDE.md` (your study notes). For study only: never put reference footage, audio or graphics into an export. |
+| `References/` | `studio-locale.json` (the studio's language, dialect, lexicon and brand; `studio-voice locale` shows it), `DIALECT.md` (dialect rules and corrections, read before any script or on-screen text), and the pronunciation lexicon it names. Videos whose *style* they like, downloaded with yt-dlp, plus `References/STYLE-GUIDE.md` (your study notes). For study only: never put reference footage, audio or graphics into an export. |
 | `Export/` | Finished videos, one folder per video: `Export/<yyyy-mm-dd>-<slug>/` with the MP4, subtitles and `NOTES.md` (what was done, music and licence). |
 | `Music/` | Tracks the person owns or licensed. Used first. |
 | `Voices/` | `voices.json`: saved Fish Audio voices (name to id). `pronunciation.json`: pronunciation fixes. |
@@ -80,10 +80,10 @@ For each request:
    - Duck the music under speech (`sidechaincompress`, or `-18 LUFS` under voice). Aim for −14 LUFS overall for social video.
 5. **Voice-over (only when asked or when the style guide says so):**
    - Use `studio-voice` (Fish Audio) only. Never use Piper, eSpeak or other offline voices.
-   - Write the script in the dialect asked for. The default is natural Saudi Arabic ("white" Saudi, as spoken in Riyadh), not Modern Standard Arabic and not other dialects. Keep sentences short and spoken. Read `References/DIALECT.md` first; its Corrections section always wins.
-   - Voice-over text carries full tashkeel, the way a Saudi speaker says each word (`studio-voice say` refuses unmarked Arabic). On-screen text uses the same words without marks.
-   - Send the script for approval as a card before voicing anything, with the tashkeel shown. Record every correction in DIALECT.md.
-   - Pronunciation is auto-corrected on every `studio-voice say`: first the Saudi lexicon (`References/saudi-lexicon.json`), then the owner's fixes (`studio-voice fix <word> <marked word> --by owner`), which always win over the lexicon and over a script's own marks, even an approved script's. `studio-voice lint @script` shows what it corrects and which words it could not check. Run it before the Script check.
+   - Write the script in the dialect asked for. The default is the studio locale's `dialect` (Run `studio-voice locale` to see the studio's language, dialect, lexicon and brand name (from `References/studio-locale.json`).), never its `standardForm` and never another dialect. Keep sentences short and spoken. Read `References/DIALECT.md` first; its Corrections section always wins.
+   - When the locale has `requireMarks: true` (Arabic), voice-over text carries full tashkeel, the way a native speaker of the dialect says each word (`studio-voice say` refuses unmarked text). On-screen text uses the same words without marks.
+   - Send the script for approval as a card before voicing anything, with any vowel marks shown. Record every correction in DIALECT.md.
+   - Pronunciation is auto-corrected on every `studio-voice say`: first the locale lexicon (the `lexicon` file in `studio-locale.json`), then the owner's fixes (`studio-voice fix <word> <how it is said> --by owner`), which always win over the lexicon and over a script's own marks, even an approved script's. `studio-voice lint @script` shows what it corrects and which words it could not check. Run it before the Script check.
    - Listen back: `studio-voice check <audio> @<script>` transcribes the audio with Whisper and lists words that differ from the script. Fix the flagged lines before export. It does not judge accent, so the person's approval still matters.
    - `studio-voice voices` lists the voice menu (name, note, which one is `_default`). Use the default unless the person or the brief names another.
    - The person can choose a voice for any video:
@@ -109,13 +109,13 @@ For each request:
 **Storyboard first.** Write `storyboard.md`: for each line, the idea, the picture that SHOWS it, how it moves in, what moves while it stays, and how it turns into the next scene. No scene may be only words that fade in.
 
 **Minimum bar:**
-- At least two thirds of scenes show a drawn product or story picture (phone or browser mock-up, course card, video player with a recording dot, calendar filling up, sales notification, cursor clicking), built in code from our own brand. Never reference footage, never invented features, prices or numbers.
+- At least two thirds of scenes show a drawn product or story picture (phone or browser mock-up, product card, video player with a recording dot, calendar filling up, sales notification, cursor clicking), built in code from our own brand. Never reference footage, never invented features, prices or numbers.
 - Icons are drawn (lucide or SVG). No emoji.
 - At least three different scene transitions (for example a shared element that morphs, a mask or shape wipe, a camera push), never only fades. One element travels through the whole video.
 - Depth: three layers (moving background, main picture, foreground detail) with different speeds, soft shadows. Small constant motion, so no frame is frozen for more than 0.5 s.
-- Type: key word of each line emphasised as it is said, timed to the voice (word times from Whisper). Text is Arabic RTL, readable on a phone, inside safe margins (top 12%, bottom 18% free on 9:16).
+- Type: key word of each line emphasised as it is said, timed to the voice (word times from Whisper). Text follows the locale's script direction (right-to-left for Arabic, Hebrew, Persian or Urdu), readable on a phone, inside safe margins (top 12%, bottom 18% free on 9:16).
 - Fill the frame: no scene with more than half of the screen empty. Eased or spring motion only, staggered by 2 to 4 frames.
-- Arabic highlight boxes: line height at least 1.5 and padding 0.18em above and 0.28em below, each highlighted word or phrase in ONE box, drawn behind the text of every line so it never covers letters, dots or tails of any word, and rows never overlap. Check each one zoomed in at full size.
+- Highlight boxes (strictest for Arabic and other scripts with marks above and below the line): line height at least 1.5 and padding 0.18em above and 0.28em below, each highlighted word or phrase in ONE box, drawn behind the text of every line so it never covers letters, dots or tails of any word, and rows never overlap. Check each one zoomed in at full size.
 - Every word appears when it is said and stays readable at least 0.5 s before the scene changes; the transition starts after the last word is spoken.
 - Nothing covers text: the pointer stops beside a button, not on its words; alerts wait for the one before them to settle.
 - Use at least one Hyperframes piece per video (a catalogue transition or effect rendered to a clip or transparent layer and placed in Remotion). If it fails twice, say exactly why in NOTES.md.
@@ -134,7 +134,7 @@ No storyboard timing, scene, music or render starts before the voice has passed.
 1. **Use the model `s3-pro`** (the default). `studio-voice say` records through Fish Audio Story Studio and is billed to the owner's web-plan credits (about 1 credit per byte of text; a 20 s script is about 555 credits). Start at `--speed 1.0` (1.15 was measured at 163 words a minute, too fast). It is steady, so 3 takes are enough. **Record the whole script in ONE take** (`studio-voice say <voice> @script.txt take.mp3`), with the sentences in one text. Separate lines joined together sound generated. Up to 6 takes. Choose the take by ear tools first: words right, then the fewest stops, then the most natural. Cut it into `l1.wav`, ... only for checking; `voice.wav` is the one take.
    - Never use rubberband, atempo or any other slowing, and never cut inside a sentence. Get the pace from `--speed` alone. If no take passes whole, take each full sentence from a different full take of the same voice and model, joined at the breaths. The only other edit allowed is shortening a silence BETWEEN sentences to 0.3 to 0.45 s, keeping the breath.
    - A short breath at a comma or question mark (up to 0.4 s) is natural, and so is ONE more short breath per line (up to 0.25 s, for example before an English word or after the first word of a list). A longer stop, or a second one, is not: take another recording. «مَرَّه وِحْدَه بَس» is one breath.
-   - Punctuation shapes the voice: no "..." and no comma where a Saudi would not breathe.
+   - Punctuation shapes the voice: no "..." and no comma where a native speaker would not breathe.
    - Ask Gemini where each take sounds generated, and keep the take with the fewest places. The owner's ear decides: for a new voice or script, the Creative Director sends the voice alone as a card titled "Voice check" and waits for approval before the video.
 2. Run `studio-voicegate check <folder>`. It checks marks and owner fixes, every word (Whisper and Gemini), pronunciation, stops inside a line, pace, gaps, level jumps, clipping and cut endings. Measured problems are reported in seconds, before any listening. Unchanged lines are not listened to again.
 3. FAIL: fix only the listed lines, join again, run it again, until PASS. Never edit voice-gate.json, never skip a check, never continue with a note about it. If a word warning concerns one of the owner's fixed words, or the word sounds unclear, record up to 5 takes and keep the one with the fewest warnings.

@@ -1,0 +1,82 @@
+---
+title: Reuse this setup for another company
+description: Everything that is configured per company, and how to set up a new company with the same support, marketing, request-handling and skills workflows.
+---
+
+This fork was first built for one company. Everything company-specific is now configuration, so the same instance (or a fresh one) can run any company. This page lists what to configure and in which order.
+
+## 1. Create the company and its default team
+
+Create the company in the board. The bundled **Core Exec Team** installs by default (CEO, CTO, QA). Its CEO now carries two extra bundled skills:
+
+- **request-intake**: every bug report and feature request, from any source, becomes one deduplicated, prioritised task with an owner, and the requester is told the outcome.
+- **skill-finder**: finds the skills new work needs, installs them from the catalog or a registry, attaches them to the right agents, and improves skills that fall short (with audit and test runs).
+
+The CTO also carries `request-intake` for engineering bug reports. Existing companies can install both from the skills catalog (or let `skill-finder` do it).
+
+## 2. Customer support and chat channels (optional)
+
+All customer-platform values are per company, under **Settings › Servers and databases**:
+
+| Setting | What it controls |
+|---|---|
+| Platform API | Base URL, settings path template (`{accountId}`), signature header names, token and signing secret, test account. |
+| Default country code | Country of national-form phone numbers in the company's customer data. When unset, the instance default `PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE` applies, then the historical fallback `966`. |
+| Account wording | What the company calls an account ("account", "store", "school" ...), in English and Arabic. |
+| Allowed actions | Settings an owner may change from chat. Empty means the feature is off. |
+| Owner lookup | Read-only SQL that returns `id, phone, active, verified`. |
+| Customer databases | Tenant lookup SQL; no built-in database or tenant pattern. |
+| Account info | Topics and their guarded queries. |
+
+Chat channels (WhatsApp, Telegram, Slack and others), role routes, support groups and client groups are all configured per company in the company settings.
+
+### Instance settings
+
+| Setting | Where | Notes |
+|---|---|---|
+| `PAPERCLIP_CUSTOMER_DB_SIDECAR_URL`, `PAPERCLIP_CUSTOMER_DB_SIDECAR_SECRET` | server env | Or the instance file `secrets/customer-db-sidecar.json` (`{"url", "secret"}`). The older `PAPERCLIP_OSARH_DB_SIDECAR_*` names and `secrets/osarh-db-sidecar.json` file are still read, so existing instances keep working. |
+| `PAPERCLIP_CUSTOMER_DEFAULT_COUNTRY_CODE` | server env | Instance default for the country code above (for example `44` or `+1`). |
+
+The sidecar's request path (`/api/osarh-db-sidecar/...`) and its signature header names are a wire protocol shared with the deployed database sidecar. They are stable identifiers, not company data, and stay as they are until the sidecar itself is renamed.
+
+## 3. Marketing: campaigns and videos (optional)
+
+Install the **Marketing Studio** team from the teams catalog (`paperclipai/optional/marketing/marketing-studio`). It adds:
+
+- Creative Director, Video Editor, Script Reviewer and Campaign Manager agents.
+- The `marketing-video-production` and `marketing-campaign` skills.
+- A Marketing project with a weekly campaign review.
+
+For video, run the media studio container from `integrations/media-studio` and point the Creative Director and Video Editor at it over SSH. Per company, set:
+
+- `STUDIO_LOCALE`: the language and dialect pack (`ar-SA-riyadh`, `en-US`, or a new one; see `integrations/media-studio/locales/README.md`).
+- `STUDIO_BRAND_NAME`: the brand name the scripts use.
+- The bucket and Fish Audio secrets described in `integrations/media-studio/README.md`. The bucket can be any rclone S3 provider.
+
+The studio copies the locale pack into `/studio/References` on first start and never overwrites the owner's later corrections. `studio-voice locale` shows what is in use.
+
+## 4. Bug reports and feature requests
+
+Requests arrive from many places; all of them end in the same flow:
+
+| Source | How it enters |
+|---|---|
+| Customer chat | The support agent's `customer_request` tool (kinds `issue`, `feature`) files a task and reports back when it closes. |
+| Team chat, email, the board | Any agent with `request-intake` turns the message into a task. |
+| Jira | Tasks whose title names a Jira key link to that issue and keep its status in step. |
+| Monitoring and reviews | Failed runs and review findings become tasks; `request-intake` deduplicates them. |
+
+`issue-triage` then keeps existing tasks moving (stale, blocked, in review without a reviewer).
+
+## 5. Keep skills current
+
+Run `skill-finder` whenever an agent lacks a capability, or on a weekly routine. In automatic mode it may install catalog skills and improve company-managed skills on its own, and asks before importing from external registries, installing script-bearing skills, or deleting anything.
+
+## Checklist for a new company
+
+- [ ] Company created; Core Exec Team installed.
+- [ ] `request-intake` and `skill-finder` attached to the CEO (automatic for new companies).
+- [ ] Customer platform settings filled in, or left empty if the company has no customer support.
+- [ ] Chat channels connected and role routes set.
+- [ ] Marketing Studio team installed, studio container started with `STUDIO_LOCALE` and `STUDIO_BRAND_NAME`.
+- [ ] A test bug report and a test feature request filed end to end, with the requester told the outcome.

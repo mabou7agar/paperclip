@@ -3,7 +3,7 @@ import { chatDeliveries, chatExternalPrincipals, chatMessageLinks, issueComments
 import type { CustomerDbCell } from "./sidecar-client.js";
 import { CustomerDbQueryError, type CustomerDbQueryActor, type CustomerDbQueryService } from "./queries.js";
 import type { SupportToolContext } from "./support-tools.js";
-import { DEFAULT_ACADEMY_COUNTRY_CODE, phonesMatch } from "./phone-numbers.js";
+import { defaultAccountCountryCode, phonesMatch } from "./phone-numbers.js";
 import { accountParams } from "./configured-sql.js";
 
 export { CALLING_CODES, phonesMatch, splitInternational, storedPhoneDigits } from "./phone-numbers.js";
@@ -70,7 +70,7 @@ function truthy(value: CustomerDbCell): boolean {
 export function decideOwner(
   senderDigits: string | null,
   rows: Array<Record<string, CustomerDbCell>>,
-  accountCountryCode: string = DEFAULT_ACADEMY_COUNTRY_CODE,
+  accountCountryCode: string = defaultAccountCountryCode(),
 ): OwnerCheck {
   if (!senderDigits) return { owner: false, reason: "sender_has_no_number" };
   const matching = rows.filter((row) => phonesMatch(senderDigits, row.phone ?? null, accountCountryCode));
@@ -121,7 +121,7 @@ export async function verifyAccountOwner(
   const missing = OWNER_LOOKUP_COLUMNS.filter((column) => !answer.columns.some((name) => name.toLowerCase() === column));
   if (answer.rows.length > 0 && missing.length > 0) throw new CustomerDbQueryError("owner_lookup_invalid", `The owner lookup must return the columns ${OWNER_LOOKUP_COLUMNS.join(", ")}.`);
   const rows = answer.rows.map((row) => Object.fromEntries(answer.columns.map((column, index) => [column.toLowerCase(), row[index] ?? null])));
-  return decideOwner(digits, rows, input.accountCountryCode ?? DEFAULT_ACADEMY_COUNTRY_CODE);
+  return decideOwner(digits, rows, input.accountCountryCode ?? defaultAccountCountryCode());
 }
 
 /** Comment ids that woke the run, oldest first (the last one is SupportToolContext.wakeCommentId). */

@@ -43,6 +43,8 @@ RUN mkdir -p /opt/skills && cd /tmp && git init -q rs && cd rs && git fetch -q -
 COPY bin/ /usr/local/bin/
 COPY sshd_config /etc/ssh/sshd_config.d/studio.conf
 COPY STUDIO.md /opt/templates/STUDIO.md
+COPY locales/ /opt/templates/locales/
+COPY agents/ /opt/templates/agents/
 RUN chmod 755 /usr/local/bin/studio-*
 
 EXPOSE 22

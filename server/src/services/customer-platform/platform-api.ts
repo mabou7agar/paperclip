@@ -5,7 +5,7 @@ import { unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { normalizeAccountId, CustomerDbQueryError } from "./queries.js";
 import { secretFields, type SecretFields } from "./secret-fields.js";
-import { DEFAULT_ACADEMY_COUNTRY_CODE, normalizeCountryCode } from "./phone-numbers.js";
+import { defaultAccountCountryCode, normalizeCountryCode } from "./phone-numbers.js";
 import { assertConfiguredSql } from "./configured-sql.js";
 
 /**
@@ -863,7 +863,7 @@ export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFie
     if (!current) {
       return {
         configured: false, baseUrl: null, token: { saved: false }, signingSecret: { saved: false }, testAccountId: null,
-        defaultCountryCode: DEFAULT_ACADEMY_COUNTRY_CODE, profile: resolvePlatformProfile(null), lastTest: { at: null, status: null, message: null }, updatedAt: null,
+        defaultCountryCode: defaultAccountCountryCode(), profile: resolvePlatformProfile(null), lastTest: { at: null, status: null, message: null }, updatedAt: null,
       };
     }
     const active = await secrets.active(companyId, [current.tokenSecretId, current.signingSecretId]);
@@ -876,7 +876,7 @@ export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFie
       token: { saved: tokenSaved },
       signingSecret: { saved: signingSaved },
       testAccountId: current.testAcademyId,
-      defaultCountryCode: current.defaultCountryCode ?? DEFAULT_ACADEMY_COUNTRY_CODE,
+      defaultCountryCode: current.defaultCountryCode ?? defaultAccountCountryCode(),
       profile,
       lastTest: { at: current.lastTestAt?.toISOString() ?? null, status: current.lastTestStatus, message: current.lastTestMessage },
       updatedAt: current.updatedAt.toISOString(),
@@ -930,7 +930,7 @@ export function platformApiConnectionService(db: Db, deps: { secrets?: SecretFie
 
     /** The accounts' country for national-form phone numbers. */
     async accountCountryCode(companyId: string): Promise<string> {
-      return (await row(companyId))?.defaultCountryCode ?? DEFAULT_ACADEMY_COUNTRY_CODE;
+      return (await row(companyId))?.defaultCountryCode ?? defaultAccountCountryCode();
     },
 
     async save(companyId: string, input: SavePlatformApiConnectionInput, actorUserId: string | null): Promise<PlatformApiConnectionView> {

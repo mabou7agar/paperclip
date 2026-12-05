@@ -262,8 +262,8 @@ export function findAccountTool(profile: Pick<PlatformProfile, "accountNoun">): 
   return {
     name: FIND_ACCOUNT_TOOL_NAME,
     description:
-      `Find ${noun}s by (part of) their name or domain, in Arabic or English. Returns up to 10 matches with their ids. ` +
-      `Search with the distinctive part of the name (for example "Mansooj", not "the academy Mansooj"); if nothing matches, try another spelling or the other language. ` +
+      `Find ${noun}s by (part of) their name or domain, in any language the names are stored in. Returns up to 10 matches with their ids. ` +
+      `Search with the distinctive part of the name (for example "Acme", not "the Acme ${noun}"); if nothing matches, try another spelling or the other language. ` +
       `With one match use its id; with several, show them (id and name) and ask which one.`,
     inputSchema: {
       type: "object",
