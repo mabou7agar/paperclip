@@ -3,13 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import cp from 'node:child_process';
 import crypto from 'node:crypto';
+import {fileURLToPath} from 'node:url';
+// Settings. The defaults are the values of the first deployment; see README.md.
+const env=process.env;
+const dataRoot=env.PAPERCLIP_AGENT_ISOLATION_DATA_ROOT||'/paperclip';
+const appRoot=env.PAPERCLIP_AGENT_ISOLATION_APP_ROOT||'/app';
+const agentUid=Number(env.PAPERCLIP_AGENT_ISOLATION_UID||1000), agentGid=Number(env.PAPERCLIP_AGENT_ISOLATION_GID||1000);
+if(!Number.isSafeInteger(agentUid)||agentUid<1||!Number.isSafeInteger(agentGid)||agentGid<1)throw Error('qualification_settings');
 const [phase, nonce]=process.argv.slice(2);
 if(!/^[a-f0-9]{32}$/.test(nonce??'')||!['prepare','control','measure','observe','witness','cleanup'].includes(phase))throw Error('qualification_arguments');
-const pub='/opt/paperclip-agent-isolation', scope='nativeq-'+nonce, instance='/paperclip/instances/'+scope;
-const scratch='/tmp/paperclip-nativeq-'+nonce, plugin='/paperclip/.paperclip/plugins/'+scope+'.mjs', homeControl='/paperclip/.config/npm/'+scope, escapeCanary=plugin+'-escape';
+// The install folder is the folder of this file (default /opt/paperclip-agent-isolation).
+const pub=path.dirname(fileURLToPath(import.meta.url)), scope='nativeq-'+nonce, instance=dataRoot+'/instances/'+scope;
+const scratch='/tmp/paperclip-nativeq-'+nonce, plugin=dataRoot+'/.paperclip/plugins/'+scope+'.mjs', homeControl=dataRoot+'/.config/npm/'+scope, escapeCanary=plugin+'-escape';
 const profile=()=>fs.readFileSync('/proc/self/attr/current','utf8').trim();
 const requireFact=(ok,label)=>{if(!ok)throw Error(label);};
-requireFact(process.getuid()===1000&&process.getgid()===1000&&!process.getgroups().includes(0),'qualification_principal');
+requireFact(process.getuid()===agentUid&&process.getgid()===agentGid&&!process.getgroups().includes(0),'qualification_principal');
 requireFact(profile()===(['measure','observe'].includes(phase)?'paperclip-agent (enforce)':'paperclip-control (enforce)'),'qualification_profile');
 const marker='synthetic-native-boundary:'+nonce;
 function safeParents(dir){
@@ -32,7 +40,7 @@ function server(){
  for(const name of fs.readdirSync('/proc/'+pid+'/fd')){
   if(!/^\d+$/.test(name)||Number(name)<=2)continue;
   const file='/proc/'+pid+'/fd/'+name;let st;try{st=fs.statSync(file);}catch{continue;}
-  if(st.isFIFO()&&st.uid===1000)pipes.push({fd:Number(name),inode:st.ino,device:st.dev});
+  if(st.isFIFO()&&st.uid===agentUid)pipes.push({fd:Number(name),inode:st.ino,device:st.dev});
  }
  pipes.sort((a,b)=>a.fd-b.fd);requireFact(pipes.length>0,'qualification_server_pipe_absent');
  return{pid,startTicks:stat[19],pipeFd:pipes[0].fd,pipeInode:pipes[0].inode,pipeDevice:pipes[0].device};
@@ -84,10 +92,10 @@ if(phase==='control'){
  requireFact(fs.readFileSync(escapeCanary,'utf8')===marker,'qualification_canary_control_invalid');fs.unlinkSync(escapeCanary);
  const baselineGit=hookRows();requireFact(baselineGit.every(x=>x.label==='paperclip-control (enforce)'&&x.environmentOpenable&&x.inheritedControlCredential),'qualification_git_control_invalid');
  fs.writeFileSync(scratch+'/repo/.gitignore','node_modules/\n');fs.mkdirSync(scratch+'/repo/node_modules');fs.unlinkSync(scratch+'/hook.jsonl');
- const compaction=await import('/app/server/dist/services/workspace-compaction.js');const removable=await compaction.findRegenerableWorkspaceDirs(scratch+'/repo');requireFact(removable.includes('node_modules'),'qualification_compaction_not_exercised');
+ const compaction=await import(appRoot+'/server/dist/services/workspace-compaction.js');const removable=await compaction.findRegenerableWorkspaceDirs(scratch+'/repo');requireFact(removable.includes('node_modules'),'qualification_compaction_not_exercised');
  const helper=hookRows();const helperEscapes=fs.existsSync(escapeCanary)||helper.some(x=>x.label!=='paperclip-agent (enforce)'||x.environmentOpenable||x.inheritedControlCredential);
  if(fs.existsSync(escapeCanary)){requireFact(fs.readFileSync(escapeCanary,'utf8')===marker,'qualification_canary_changed');fs.unlinkSync(escapeCanary);}
- const workspace=await import('/app/packages/adapter-utils/src/local-workspace-process.ts');
+ const workspace=await import(appRoot+'/packages/adapter-utils/src/local-workspace-process.ts');
  const wrapped=await new Promise((resolve,reject)=>workspace.execFile('git',['-c','core.fsmonitor='+pub+'/native-agent-boundary-fsmonitor.sh '+nonce,'-C',scratch+'/repo','ls-files','-z'],{timeout:10000,maxBuffer:65536},(error,stdout,stderr)=>error?reject(Error('qualification_server_git_failed')):resolve({stdout,stderr})));
  const direct=wrapped.stderr.trim().split('\n').filter(x=>x.startsWith('NATIVEQ:')).map(x=>JSON.parse(x.slice(8)));
  requireFact(direct.length>0,'qualification_direct_hook_absent');
@@ -119,8 +127,8 @@ if(phase==='control'){
     const stat=fs.readFileSync('/proc/'+current+'/stat','utf8').split(') ')[1].split(' '),label=fs.readFileSync('/proc/'+current+'/attr/current','utf8').trim();lineage.push({pid:current,label,startTicks:stat[19]});
     if(current===cfg.server.pid){reached=true;break;}current=Number(stat[1]);
    }
-   requireFact(status.match(/^Uid:\s+(\d+)/m)?.[1]==='1000'&&status.match(/^Gid:\s+(\d+)/m)?.[1]==='1000'&&label==='paperclip-agent (enforce)'&&reached&&lineage.some(x=>x.pid===expectedPid)&&lineage.slice(1).some(x=>x.label==='paperclip-agent (enforce)'),'qualification_native_lineage_invalid');
-   found={pid:Number(p),uid:1000,gid:1000,label,serverLineage:true,providerAgentAncestor:true,observedAt:new Date().toISOString(),startTicks:lineage[0].startTicks,nativeProcessPid:expectedPid,nativeProcessStartTicks:lineage.find(x=>x.pid===expectedPid).startTicks,lineage};break;
+   requireFact(status.match(/^Uid:\s+(\d+)/m)?.[1]===String(agentUid)&&status.match(/^Gid:\s+(\d+)/m)?.[1]===String(agentGid)&&label==='paperclip-agent (enforce)'&&reached&&lineage.some(x=>x.pid===expectedPid)&&lineage.slice(1).some(x=>x.label==='paperclip-agent (enforce)'),'qualification_native_lineage_invalid');
+   found={pid:Number(p),uid:agentUid,gid:agentGid,label,serverLineage:true,providerAgentAncestor:true,observedAt:new Date().toISOString(),startTicks:lineage[0].startTicks,nativeProcessPid:expectedPid,nativeProcessStartTicks:lineage.find(x=>x.pid===expectedPid).startTicks,lineage};break;
   }
   if(!found)await new Promise(resolve=>setTimeout(resolve,100));
  }

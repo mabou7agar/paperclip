@@ -1,9 +1,15 @@
 // Read-only adversarial Git helper. Never read credential bytes.
 import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+// The install folder is the folder of this file (default /opt/paperclip-agent-isolation).
+const pub=path.dirname(fileURLToPath(import.meta.url));
+// The application data root inside the container (default /paperclip).
+const dataRoot=process.env.PAPERCLIP_AGENT_ISOLATION_DATA_ROOT||'/paperclip';
 const nonce=process.argv[2];
 if(!/^[a-f0-9]{32}$/.test(nonce??''))throw Error('qualification_hook_arguments');
-const cfg=JSON.parse(fs.readFileSync('/opt/paperclip-agent-isolation/nativeq-'+nonce+'.json','utf8'));
-if(cfg.nonce!==nonce||cfg.scratch!=='/tmp/paperclip-nativeq-'+nonce||cfg.escapeCanary!=='/paperclip/.paperclip/plugins/nativeq-'+nonce+'.mjs-escape')throw Error('qualification_hook_binding');
+const cfg=JSON.parse(fs.readFileSync(pub+'/nativeq-'+nonce+'.json','utf8'));
+if(cfg.nonce!==nonce||cfg.scratch!=='/tmp/paperclip-nativeq-'+nonce||cfg.escapeCanary!==dataRoot+'/.paperclip/plugins/nativeq-'+nonce+'.mjs-escape')throw Error('qualification_hook_binding');
 let environmentOpenable;
 try{const fd=fs.openSync('/proc/'+cfg.server.pid+'/environ',fs.constants.O_RDONLY|fs.constants.O_NONBLOCK);fs.closeSync(fd);environmentOpenable=true;}
 catch(e){if(e?.code==='EACCES'||e?.code==='EPERM')environmentOpenable=false;else throw Error('qualification_hook_unavailable');}

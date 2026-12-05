@@ -1,2 +1,5 @@
 #!/bin/sh
-exec /usr/local/bin/node /opt/paperclip-agent-isolation/native-agent-boundary-hook.mjs "$@"
+# Git fsmonitor hook used by the qualification probe. It runs the hook next to
+# this file with the configured Node.js (default /usr/local/bin/node).
+dir=$(dirname "$0")
+exec "${PAPERCLIP_AGENT_ISOLATION_NODE:-/usr/local/bin/node}" "$dir/native-agent-boundary-hook.mjs" "$@"
