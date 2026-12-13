@@ -5,7 +5,7 @@ import {
   bundleHash, evaluateStagingApproval, validateStagingPolicy, verifyStagingDecisionAtUse,
 } from "./staging-approval.mjs";
 import { classifyStagingChange, isLiteralPhpArray } from "./staging-classify.mjs";
-import { createMemoryLedger, gateIdentity, invalidate, recordAttempt } from "./staging-ledger.mjs";
+import { attemptKey, createMemoryLedger, gateIdentity, invalidate, recordAttempt } from "./staging-ledger.mjs";
 import { evidenceVocabulary, rulesHashFor, sanitizeEvidence } from "./staging-sanitize.mjs";
 import { githubChecksSource, paperclipReviewSource, resolveReceipt, runnerJobSource } from "./staging-sources.mjs";
 
@@ -407,15 +407,20 @@ test("21 receipt from another repository, company or task refuses with receipt_u
   assert.deepEqual(embedded.reasons, ["ci_not_clean", "receipt_unverifiable"]);
 });
 
-test("22 duplicate input returns the stored outcome and adds no entry", async () => {
+test("22 duplicate input returns the current decision and adds no entry", async () => {
   const ledger = createMemoryLedger();
   const first = await evaluate({ ledger });
   assert.equal(first.decision, "would_grant_dry_run");
+  assert.equal(first.ledgerWrite, "appended");
   const second = await evaluate({ ledger });
-  assert.equal(second.decision, "duplicate_input");
-  assert.deepEqual(second.reasons, ["duplicate_input"]);
-  assert.equal(second.storedOutcome.status, "would_grant_dry_run");
-  assert.equal(second.storedOutcome.inputsHash, first.inputsHash);
+  assert.equal(second.decision, "would_grant_dry_run");
+  assert.deepEqual(second.reasons, []);
+  assert.equal(second.ledgerWrite, "duplicate_input");
+  // The stored would-grant outcome is entry 2, after its pending marker.
+  assert.equal(second.duplicateOfAttempt, 2);
+  assert.equal(second.inputsHash, first.inputsHash);
+  assert.equal(second.storedOutcome, undefined);
+  assert.equal(second.ledgerEntry, undefined);
   // One pending marker and one outcome from the first attempt; nothing more.
   const { entries } = await ledger.read(first.gateIdentity);
   assert.deepEqual(entries.map((entry) => entry.status), ["pending", "would_grant_dry_run"]);
@@ -426,7 +431,9 @@ test("23 two concurrent grants leave exactly one granted entry; the loser return
     const ledger = createMemoryLedger();
     const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
     let evaluations = 0;
-    const attempt = (inputsHash) => recordAttempt(ledger, identity, { inputsHash, policyVersion: "v1" }, async () => {
+    const attempt = (inputsHash) => recordAttempt(ledger, identity, {
+      inputsHash, dedupKey: attemptKey(inputsHash, "granted", []), policyVersion: "v1",
+    }, async () => {
       evaluations += 1;
       await new Promise((resolve) => setImmediate(resolve));
       return { status: "granted", reasons: [] };
@@ -445,7 +452,8 @@ test("23 two concurrent grants leave exactly one granted entry; the loser return
 test("24 a policy-version change on a granted identity never grants twice", async () => {
   const ledger = createMemoryLedger();
   const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
-  const grant = (policyVersion, inputsHash) => recordAttempt(ledger, identity, { policyVersion, inputsHash },
+  const grant = (policyVersion, inputsHash) => recordAttempt(ledger, identity,
+    { policyVersion, inputsHash, dedupKey: attemptKey(inputsHash, "granted", []) },
     async () => ({ status: "granted", reasons: [] }));
   assert.equal((await grant("v1", "in-1")).entry.status, "granted");
   const second = await grant("v2", "in-2");
@@ -661,4 +669,111 @@ test("OSA786-FU-3 a changed receipt outcome under the same reference is a new in
   const changed = await evaluate({ ledger: ledger3, trusted });
   assert.equal(changed.decision, "would_grant_dry_run");
   assert.equal(changed.ledgerEntry.attempt, 3);
+});
+
+test("OSA786-FU-3b a changed unresolved-thread state after a stored would-grant returns the current refusal", async () => {
+  // The Tech Lead's reproduction on OSA-786 (comment cc3608b0).
+  const ledger = createMemoryLedger();
+  const first = await evaluate({ ledger });
+  assert.equal(first.decision, "would_grant_dry_run");
+  const unresolved = (f) => { f.pr.hasUnresolvedThreads = true; };
+  const second = await evaluate({ ledger, change: unresolved });
+  const withoutLedger = await evaluate({ change: unresolved });
+  assert.equal(second.decision, "refused");
+  assert.deepEqual(second.reasons, ["ci_not_clean"]);
+  assert.deepEqual([second.decision, second.reasons], [withoutLedger.decision, withoutLedger.reasons]);
+  assert.notEqual(second.inputsHash, first.inputsHash);
+  assert.equal(second.ledgerWrite, "appended");
+  assert.equal(second.ledgerEntry.status, "refused");
+  const pr = basePr();
+  unresolved({ pr });
+  assert.deepEqual((await verifyStagingDecisionAtUse(policy, first, pr, baseBundle(), sources(baseReceipts()))).reasons,
+    ["stale_at_use"]);
+  const { entries } = await ledger.read(first.gateIdentity);
+  assert.deepEqual(entries.map((entry) => entry.status), ["pending", "would_grant_dry_run", "pending", "refused"]);
+});
+
+test("OSA786-FU-3b any refusal-relevant change after a stored would-grant returns the current refusal", async () => {
+  const early = () => ({ ...sources(baseReceipts()), now: () => "2026-12-13T09:59:59Z" });
+  const cases = [
+    ["threads unavailable", { change: (f) => { delete f.pr.hasUnresolvedThreads; } }],
+    ["github check failed", { change: (f) => { f.pr.githubChecks[0].conclusion = "failure"; } }],
+    ["required check missing", { change: (f) => { f.pr.requiredGithubChecks.push({ name: "lint", appPinned: false }); } }],
+    ["required check app-pinned", { change: (f) => { f.pr.requiredGithubChecks[0].appPinned = true; } }],
+    ["ci receipt failed", { change: (f) => { f.receipts.ci.conclusion = "failure"; } }],
+    ["unit case failed", { change: (f) => { f.receipts.unit.failedCases = ["placeholder_parity"]; } }],
+    ["review revoked", { change: (f) => { f.receipts.sec.outcome = "revoked"; } }],
+    ["decision time outside the interval", { trusted: early }],
+  ];
+  for (const [label, { change, trusted }] of cases) {
+    const ledger = createMemoryLedger();
+    const receipts = baseReceipts();
+    const first = await evaluate({ ledger, receipts });
+    assert.equal(first.decision, "would_grant_dry_run", label);
+    const options = (withLedger) => {
+      const fixture = { pr: basePr(), bundle: baseBundle(), receipts };
+      if (change) change(fixture);
+      return { pr: fixture.pr, bundle: fixture.bundle, receipts: fixture.receipts, trusted: trusted?.(), ledger: withLedger };
+    };
+    const current = await evaluate(options(ledger));
+    const expected = await evaluate(options(undefined));
+    assert.equal(current.decision, "refused", label);
+    assert.deepEqual(current.reasons, expected.reasons, label);
+    assert.ok(current.reasons.length > 0, label);
+    assert.equal(current.ledgerWrite, "appended", label);
+    assert.equal(current.ledgerEntry.status, "refused", label);
+    // Repeating the refused input is a duplicate of the refusal, not the grant.
+    const repeated = await evaluate(options(ledger));
+    assert.equal(repeated.decision, "refused", label);
+    assert.equal(repeated.ledgerWrite, "duplicate_input", label);
+    // Entries: pending, would-grant, pending, refused. It matches the refusal.
+    assert.equal(repeated.duplicateOfAttempt, 4, label);
+  }
+});
+
+test("OSA786-FU-3b the ledger dedups on the outcome-bound key and requires one", async () => {
+  const ledger = createMemoryLedger();
+  const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
+  const attempt = (status, reasons) => recordAttempt(ledger, identity,
+    { inputsHash: "in-1", dedupKey: attemptKey("in-1", status, reasons), policyVersion: "v1" },
+    async () => ({ status, reasons }));
+  assert.equal((await attempt("would_grant_dry_run", [])).duplicate, false);
+  // Same inputsHash, different outcome: appended, never deduplicated.
+  const refused = await attempt("refused", ["ci_not_clean"]);
+  assert.equal(refused.duplicate, false);
+  assert.equal(refused.entry.status, "refused");
+  assert.equal((await attempt("refused", ["ci_not_clean"])).duplicate, true);
+  assert.equal(attemptKey("in-1", "refused", ["b", "a"]), attemptKey("in-1", "refused", ["a", "b"]));
+  await assert.rejects(recordAttempt(ledger, identity, { inputsHash: "in-1" }, async () => ({ status: "refused", reasons: [] })),
+    /dedup key/);
+  const { entries } = await ledger.read(identity);
+  assert.deepEqual(entries.map((entry) => entry.status), ["pending", "would_grant_dry_run", "pending", "refused"]);
+});
+
+test("OSA786-FU-3b an outcome change with an unchanged inputsHash is appended, not deduplicated", async () => {
+  // A target edit without a policyVersion bump leaves inputsHash unchanged;
+  // only the outcome-bound key separates the attempts.
+  const ledger = createMemoryLedger();
+  const first = await evaluate({ ledger });
+  assert.equal(first.decision, "would_grant_dry_run");
+  const stricter = { ...policy, targets: policy.targets.map((target) => ({ ...target, requiredChecks: [...target.requiredChecks, "lint"] })) };
+  const current = await evaluateStagingApproval(stricter, basePr(), baseBundle(), sources(baseReceipts()), ledger);
+  assert.equal(current.inputsHash, first.inputsHash);
+  assert.equal(current.decision, "refused");
+  assert.deepEqual(current.reasons, ["ci_not_clean"]);
+  assert.equal(current.ledgerWrite, "appended");
+});
+
+test("OSA786-FU-3b a stored entry is never returned as the current decision", async () => {
+  // A store whose matching entry disagrees with the evaluation (corruption or
+  // an older writer) only suppresses the append.
+  const ledger = createMemoryLedger();
+  const first = await evaluate({ ledger });
+  const { revision, entries } = await ledger.read(first.gateIdentity);
+  entries[1] = { ...entries[1], status: "refused", reasons: ["tampered"] };
+  assert.equal((await ledger.compareAndSet(first.gateIdentity, revision, entries)).ok, true);
+  const current = await evaluate({ ledger });
+  assert.equal(current.ledgerWrite, "duplicate_input");
+  assert.equal(current.decision, "would_grant_dry_run");
+  assert.deepEqual(current.reasons, []);
 });

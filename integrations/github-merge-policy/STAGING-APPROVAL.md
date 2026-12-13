@@ -16,7 +16,7 @@ CTO and owner gates. It does not create a Paperclip approval or advance a stage.
 | Mode | Result |
 |---|---|
 | `disabled` (default when `mode` is omitted) | `disabled` / `policy_disabled` |
-| `dry_run` | `would_grant_dry_run`, `not_applicable_no_runtime_change`, `duplicate_input`, `out_of_scope`, or `refused` with reason codes |
+| `dry_run` | `would_grant_dry_run`, `not_applicable_no_runtime_change`, `out_of_scope`, or `refused` with reason codes |
 | `internal_record` | **Not implemented.** `validateStagingPolicy` throws. Enabling it is CTO decision U-6. |
 
 The new path can never return an `admin_*` state (test 26). The existing
@@ -90,6 +90,13 @@ A rename must be eligible on both sides. The high-risk rules match words such as
 Laravel files such as `source/lang/*/auth.php` and `passwords.php` are refused.
 That is deliberate.
 
+> **Note for i18n authors (OSA786-D-3).** In v1 the `auth_permissions` rule
+> refuses `source/lang/*/auth.php` and `source/lang/*/passwords.php` with
+> `high_risk:auth_permissions`, even when the file is a proven literal array.
+> This is intended fail-closed behaviour: v1 does not tell a translation of a
+> login or password message from a change to authentication. A change to these
+> files goes through the normal review and approval path, not this gate.
+
 `integration`, `billing_idempotency` and `cross_tenant` never apply in v1,
 because every category that would need them is denied.
 
@@ -115,7 +122,6 @@ because every category that would need them is denied.
 | `evidence_not_sanitized` | Missing scan receipt, a field outside the allowlist, an identifier outside the policy vocabulary, a finding, an unscanned artifact, a rules-hash change, or a scanner error |
 | `bundle_hash_mismatch` | The bundle bytes changed after hashing |
 | `high_risk:<c>`, `unknown_category` | Classifier refusals |
-| `duplicate_input` | Same identity and same inputs. The stored outcome is returned and no entry is added |
 | `stale_at_use` | From `verifyStagingDecisionAtUse`: anything changed between record and use, or could not be read |
 | `not_applicable_no_runtime_change` | Docs only |
 
@@ -132,11 +138,13 @@ because every category that would need them is denied.
 ## Decision at use (C-4)
 
 The result is a receipt for one observation. Its `inputsHash` covers the tuple,
-policy version, rules hash, bundle hash, the **full** resolved receipts
-(implementation, CI, reviews, tests), the staging attestation and live
-generation, the isolation attestation, and the GitHub checks. A source that
-later reports a different outcome under the same reference is therefore a new
-input. The ledger never answers it with an older stored outcome. A consumer calls
+the classification, policy version, rules hash, bundle hash, the **full**
+resolved receipts (implementation, CI, reviews, tests), the staging attestation
+and live generation, the isolation attestation, the GitHub checks and the
+unresolved-thread state. A source that later reports a different outcome under
+the same reference is therefore a new input. The result is always the decision
+evaluated now; the ledger never answers with an older stored outcome
+(OSA786-FU-3b). A consumer calls
 `verifyStagingDecisionAtUse` with a fresh PR snapshot and the same trusted
 sources. Any difference, or any read failure, returns `stale_at_use`.
 
@@ -149,7 +157,14 @@ use, not on an atomic read-and-record.
   `policyVersion` and `inputsHash` are attributes of an attempt, not part of the identity.
 - **State machine:** `none → refused* → granted (once) → invalidated`.
   - Entries are only appended: a `pending` marker, then the outcome.
-  - Same inputs return the stored outcome.
+  - **Dedup key (OSA786-FU-3b):** `attemptKey = sha256(canonicalJson({inputsHash, status, reasons}))`,
+    over the outcome-affecting inputs **and** the computed outcome. A changed
+    outcome is never a duplicate, even if an input were missing from `inputsHash`.
+    Each stored outcome carries the key of what was actually written.
+  - A stored outcome with the same key only suppresses the append. The evaluator
+    still returns the decision it has just computed, with `ledgerWrite:
+    "duplicate_input"` and `duplicateOfAttempt`; otherwise `ledgerWrite: "appended"`
+    and `ledgerEntry`. `duplicate_input` is not a decision.
   - A second grant on the same identity records `already_granted`, and a grant after invalidation records `invalidated`.
   - A writer that loses a concurrent grant returns the winner's entry.
 - **Evaluator use:** the evaluator records only `refused` and `would_grant_dry_run`.

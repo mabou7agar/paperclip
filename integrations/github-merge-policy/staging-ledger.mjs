@@ -1,4 +1,4 @@
-import { sha256 } from "./staging-sanitize.mjs";
+import { canonicalJson, sha256 } from "./staging-sanitize.mjs";
 
 // Decision ledger interface for the staging approval gate (OSA-783 synthesis
 // C-5). Only an in-memory compare-and-set store exists here. A persistent
@@ -45,24 +45,38 @@ export function effectiveState(entries) {
   return entries.some((entry) => TERMINAL.has(entry.status)) ? "evaluated" : "none";
 }
 
-function storedOutcome(entries, inputsHash) {
-  return entries.find((entry) => entry.inputsHash === inputsHash && TERMINAL.has(entry.status)) ?? null;
+// The dedup key of an attempt (OSA786-FU-3b). It binds the outcome-affecting
+// inputs to the computed outcome, so a changed outcome is never a duplicate,
+// even when an input was left out of inputsHash.
+export function attemptKey(inputsHash, status, reasons) {
+  return sha256(canonicalJson({ inputsHash, status, reasons: [...reasons].sort() }));
+}
+
+function storedOutcome(entries, dedupKey) {
+  return entries.find((entry) => entry.dedupKey === dedupKey && TERMINAL.has(entry.status)) ?? null;
 }
 
 // Appends an attempt for one identity. Writes `pending` first, evaluates, then
 // compare-and-sets the outcome. Entries are only ever appended; a `pending`
 // entry left by a crash stays as history and the next attempt with the same
-// inputs is evaluated again. Same inputs with a stored outcome return that
-// outcome with no new entry. `granted` is accepted at most once per identity
-// and never after `invalidated`: a grant that was already decided records a
-// refusal, and a writer that loses a concurrent grant returns the winner.
+// key is evaluated again. `attempt.dedupKey` is the caller's attemptKey over
+// its inputs and its computed outcome. A stored outcome with the same key
+// suppresses only the append: `duplicate` is true and `entry` is the matching
+// history entry, which the caller must not use as its current decision.
+// Each stored outcome carries the key of what was actually written.
+// `granted` is accepted at most once per identity and never after
+// `invalidated`: a grant that was already decided records a refusal, and a
+// writer that loses a concurrent grant returns the winner.
 export async function recordAttempt(ledger, identity, attempt, evaluate) {
+  if (typeof attempt?.dedupKey !== "string" || attempt.dedupKey === "") {
+    throw new Error("An attempt needs a dedup key.");
+  }
   let claimed = null;
   let state = "none";
   let pending = null;
   for (let tries = 0; tries < MAX_CAS_ATTEMPTS && !claimed; tries += 1) {
     const { revision, entries } = await ledger.read(identity);
-    const previous = storedOutcome(entries, attempt.inputsHash);
+    const previous = storedOutcome(entries, attempt.dedupKey);
     if (previous) return { duplicate: true, entry: previous };
     state = effectiveState(entries);
     pending = { ...attempt, status: "pending", attempt: entries.length + 1 };
@@ -75,14 +89,16 @@ export async function recordAttempt(ledger, identity, attempt, evaluate) {
   if (entry.status === "granted" && (state === "granted" || state === "invalidated")) {
     entry = { ...entry, status: "refused", reasons: [state === "granted" ? "already_granted" : "invalidated"] };
   }
+  const keyed = (value) => ({ ...value, dedupKey: attemptKey(value.inputsHash, value.status, value.reasons ?? []) });
+  entry = keyed(entry);
   for (let tries = 0; tries < MAX_CAS_ATTEMPTS; tries += 1) {
     const { revision, entries } = await ledger.read(identity);
-    const previous = storedOutcome(entries, attempt.inputsHash);
+    const previous = storedOutcome(entries, entry.dedupKey);
     if (previous) return { duplicate: true, entry: previous };
     if (entry.status === "granted") {
       const winner = entries.find((candidate) => candidate.status === "granted");
       if (winner) return { duplicate: true, entry: winner };
-      if (effectiveState(entries) === "invalidated") entry = { ...entry, status: "refused", reasons: ["invalidated"] };
+      if (effectiveState(entries) === "invalidated") entry = keyed({ ...entry, status: "refused", reasons: ["invalidated"] });
     }
     const written = await ledger.compareAndSet(identity, revision, [...entries, { ...entry, attempt: entries.length + 1 }]);
     if (written.ok) return { duplicate: false, entry };

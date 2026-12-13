@@ -1,6 +1,6 @@
 import { PROVIDERS, SHA, githubCheckBlockers, isPath, isText } from "./policy.mjs";
 import { classifyStagingChange } from "./staging-classify.mjs";
-import { gateIdentity, recordAttempt } from "./staging-ledger.mjs";
+import { attemptKey, gateIdentity, recordAttempt } from "./staging-ledger.mjs";
 import { canonicalJson, evidenceVocabulary, rulesHashFor, sha256, verifySanitization } from "./staging-sanitize.mjs";
 import { resolveReceipt } from "./staging-sources.mjs";
 
@@ -212,7 +212,8 @@ function hostOf(url) {
 //   H-2 interval/generation contract and `isolation` the H-3 pre-flight
 //   attestation. Without them the result refuses.
 // - ledger: optional store (see staging-ledger.mjs) for one record per
-//   identity and no repeat on unchanged inputs.
+//   identity and no repeated append for an unchanged input and outcome. The
+//   result is always the decision evaluated now, never a stored outcome.
 export async function evaluateStagingApproval(policy, pr, bundle, trustedSources, ledger) {
   const observedAt = trustedSources?.now?.() ?? new Date().toISOString();
   const result = (decision, reasons, details = {}) => ({
@@ -312,16 +313,22 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
   // The observation that a consumer must re-check at use (C-4). It holds the
   // full resolved receipts and attestations, not only their references, so a
   // source that later reports a different outcome under the same reference is
-  // a new input and never matches a stored outcome.
+  // a new input and never matches a stored outcome. It also holds the
+  // classification and every GitHub field the CI rule reads.
   const observation = {
     tuple,
+    classification,
     policyVersion: policy.policyVersion,
     rulesHash: rulesHashFor(vocabulary),
     bundleHash: computedBundleHash,
     receipts: [...implementation, ...ci, ...reviews, ...tests],
     staging: staging.attestation ? { attestation: staging.attestation, generation: staging.generation } : null,
     isolation: isolation.record,
-    github: { checks: pr.githubChecks ?? null, required: pr.requiredGithubChecks ?? null },
+    github: {
+      checks: pr.githubChecks ?? null,
+      required: pr.requiredGithubChecks ?? null,
+      hasUnresolvedThreads: pr.hasUnresolvedThreads ?? null,
+    },
   };
   let inputsHash;
   try {
@@ -354,14 +361,19 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
     gateIdentity: identity,
     policyVersion: policy.policyVersion,
     inputsHash,
+    dedupKey: attemptKey(inputsHash, decision, sorted),
     bundleHash: computedBundleHash,
     observedAt,
     evaluator: trustedSources?.evaluator ?? null,
   }, async () => ({ status: decision, reasons: sorted }));
+  // OSA786-FU-3b: the decision returned is always the one evaluated now. A
+  // duplicate only means that no entry was appended.
   if (recorded.duplicate) {
-    return result("duplicate_input", ["duplicate_input"], { ...details, gateIdentity: identity, storedOutcome: recorded.entry });
+    return result(decision, sorted, {
+      ...details, gateIdentity: identity, ledgerWrite: "duplicate_input", duplicateOfAttempt: recorded.entry.attempt,
+    });
   }
-  return result(decision, sorted, { ...details, gateIdentity: identity, ledgerEntry: recorded.entry });
+  return result(decision, sorted, { ...details, gateIdentity: identity, ledgerWrite: "appended", ledgerEntry: recorded.entry });
 }
 
 // Consumption check (C-4). A consumer re-reads the current PR snapshot and the
