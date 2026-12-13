@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "merge-policy:dry-run": "node integrations/github-merge-policy/dry-run.mjs",
     "perf:workspace-admission": "node --import ./server/node_modules/tsx/dist/loader.mjs server/scripts/benchmark-workspace-admission.ts",
     "postinstall": "node scripts/link-plugin-dev-sdk.mjs",
     "preflight:workspace-links": "node cli/node_modules/tsx/dist/cli.mjs scripts/ensure-workspace-package-links.ts",
