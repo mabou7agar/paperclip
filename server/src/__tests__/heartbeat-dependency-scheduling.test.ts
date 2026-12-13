@@ -1,3 +1,4 @@
+import { isUniqueViolation } from "../db-errors.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -962,6 +963,62 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     });
     return { companyId, askerId, answererId, blockerId, issueId, interactionId, wake };
   }
+
+  async function seedQuestionWait() {
+    const seeded = await seedAnsweredQuestionOnBlockedTask({ withSourceComment: false });
+    const { companyId, askerId, issueId, interactionId, blockerId } = seeded;
+    const sourceRunId = randomUUID();
+    const blockedAt = new Date(Date.now() - 5000);
+    const descriptor = { owner: { agentId: askerId }, action: `Await lead answer to ${interactionId}` };
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: askerId, status: "succeeded" });
+    await db.update(issueThreadInteractions).set({
+      sourceRunId, createdAt: new Date(blockedAt.getTime() - 1000), resolvedAt: new Date(),
+    }).where(eq(issueThreadInteractions.id, interactionId));
+    await db.update(issues).set({ blockedTransitionAt: blockedAt, unblockDescriptor: descriptor })
+      .where(eq(issues.id, issueId));
+    await db.insert(activityLog).values({
+      companyId, actorType: "agent", actorId: askerId, agentId: askerId, runId: sourceRunId,
+      action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: blockedAt,
+      details: { status: "blocked", unblockDescriptor: descriptor },
+    });
+    return seeded;
+  }
+
+  it("delivers the exact self-parked question answer once without clearing the hold", async () => {
+    const seeded = await seedQuestionWait();
+    // Match question-response-delivery's handling of concurrent lease holders.
+    const attempts = await Promise.allSettled([seeded.wake(), seeded.wake()]);
+    for (const attempt of attempts) {
+      if (attempt.status === "rejected") {
+        expect(isUniqueViolation(attempt.reason, "agent_wakeup_requests_question_response_delivery_idempotency_uq")).toBe(true);
+      }
+    }
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, seeded.companyId));
+    expect(runs.filter(run => run.wakeupRequestId)).toHaveLength(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+    expect(issue).toMatchObject({ status: "blocked", checkoutRunId: null });
+  });
+
+  it.each(["repark", "board", "other question", "wrong key", "other author"])(
+    "keeps an unrelated question wait parked (%s)", async change => {
+      const s = await seedQuestionWait();
+      if (change === "repark") await db.update(issues).set({ blockedTransitionAt: new Date() }).where(eq(issues.id, s.issueId));
+      if (change === "board" || change === "other question") {
+        await db.update(issues).set({ unblockDescriptor: {
+          owner: change === "board" ? "board" : { agentId: s.askerId },
+          action: change === "board" ? s.interactionId : randomUUID(),
+        } }).where(eq(issues.id, s.issueId));
+      }
+      if (change === "other author") await db.update(activityLog).set({ actorId: s.answererId })
+        .where(eq(activityLog.entityId, s.issueId));
+      await s.wake(change === "wrong key" ? { idempotencyKey: randomUUID() } : {});
+      await heartbeat.drainActiveRunExecutions();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { name: "with the question's source comment", withSourceComment: true },

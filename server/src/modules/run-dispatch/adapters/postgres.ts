@@ -44,7 +44,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
-import { ANSWERABLE_WAITING_TASK_STATUSES, isAnsweredQuestionForBlockedTask } from "../../../services/blocked-task-question-answer.js";
+import { ANSWERABLE_WAITING_TASK_STATUSES, isAnsweredQuestionForBlockedTask, isCurrentQuestionWait } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -667,6 +667,18 @@ export function createPostgresRunDispatchAdapter(
     const retryReasonKind = classifyRetryReasonKind(retryReason);
     // Dependency edges can change after scheduled promotion without changing
     // the displayed status. Read them again under the queued/final issue lock.
+    let isBlockedTaskQuestionAnswer = false;
+    if (isResolvedInteractionContinuation && issue &&
+        ANSWERABLE_WAITING_TASK_STATUSES.includes(issue.status) && !input.scheduledRetryReason) {
+      const answer = {
+        companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
+        idempotencyKey: await readRunWakeIdempotencyKey(dbOrTx as Db, { companyId: input.companyId, runId: input.runId }),
+      };
+      const ready = (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId);
+      isBlockedTaskQuestionAnswer = ready?.isDependencyReady === false
+        ? await isAnsweredQuestionForBlockedTask(dbOrTx as Db, answer)
+        : Boolean(ready?.isDependencyReady && issue.status === "blocked" && await isCurrentQuestionWait(dbOrTx as Db, answer));
+    }
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
@@ -697,14 +709,7 @@ export function createPostgresRunDispatchAdapter(
       isResolvedInteractionContinuation,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
-      // Only a task waiting on unresolved blockers: a task parked for any other reason stays parked.
-      // The statuses match the enqueue and claim gates, which admit the same wake.
-      isBlockedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue &&
-        ANSWERABLE_WAITING_TASK_STATUSES.includes(issue.status) &&
-        !input.scheduledRetryReason &&
-        await isAnsweredQuestionForBlockedTask(dbOrTx as Db, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
-          idempotencyKey: await readRunWakeIdempotencyKey(dbOrTx as Db, { companyId: input.companyId, runId: input.runId }) }) &&
-        (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)?.isDependencyReady === false),
+      isBlockedTaskQuestionAnswer,
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,

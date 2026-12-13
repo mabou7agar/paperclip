@@ -9,7 +9,7 @@ import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
-import { isAnsweredQuestionForBlockedTask } from "./blocked-task-question-answer.js";
+import { isAnsweredQuestionForBlockedTask, isCurrentQuestionWait } from "./blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey } from "./unblock-owner-wake.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
@@ -2304,10 +2304,19 @@ export function heartbeatService(
       // An answer to the assignee's own question on a task still waiting on
       // blockers runs one restricted turn, like a comment on a blocked task.
       // It never checks the task out: the dependency is not satisfied.
-      const answersBlockedTask = Boolean(issueId && issueContext &&
-        issueDependencyReadiness?.isDependencyReady === false &&
-        await isAnsweredQuestionForBlockedTask(db, { companyId: agent.companyId, issueId, agentId: agent.id, contextSnapshot: context,
-          idempotencyKey: await readRunWakeIdempotencyKey(db, { companyId: agent.companyId, runId: run.id }) }));
+      let answersBlockedTask = false;
+      if (issueId && issueContext && issueDependencyReadiness && !run.scheduledRetryReason &&
+          isResolvedInteractionContinuationWakeContext(context) &&
+          (!issueDependencyReadiness.isDependencyReady || issueContext.status === "blocked")) {
+        const answer = {
+          companyId: agent.companyId, issueId, agentId: agent.id, contextSnapshot: context,
+          idempotencyKey: await readRunWakeIdempotencyKey(db, { companyId: agent.companyId, runId: run.id }),
+        };
+        answersBlockedTask = issueDependencyReadiness.isDependencyReady
+          ? await isCurrentQuestionWait(db, answer)
+          : await isAnsweredQuestionForBlockedTask(db, answer);
+        if (answersBlockedTask) context.dependencyBlockedInteraction = true;
+      }
       if (
         issueId &&
         issueContext &&

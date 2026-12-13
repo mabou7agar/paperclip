@@ -1,5 +1,5 @@
-import { and, eq, isNotNull, ne, notInArray, or } from "drizzle-orm";
-import { issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { and, eq, gte, lte, sql, isNotNull, ne, notInArray, or } from "drizzle-orm";
+import { activityLog, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 
 /** The key of the single wake the question-response delivery issues per answered question. */
@@ -84,4 +84,42 @@ export async function isAnsweredQuestionForBlockedTask(
     ))
     .limit(1);
   return rows.length > 0;
+}
+
+/**
+ * A worker can explicitly park on its own directed question without a child issue.
+ * Bind the current hold to the originating run and its recorded transition. The
+ * action text alone is never authority. This permits only an answer turn, not
+ * checkout, removal of the hold, or a scheduled retry.
+ */
+export async function isCurrentQuestionWait(
+  db: Db,
+  input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
+): Promise<boolean> {
+  if (!await isAnsweredQuestionForBlockedTask(db, input)) return false;
+  const interactionId = input.contextSnapshot!.interactionId as string;
+  const q = issueThreadInteractions;
+  const [match] = await db.select({ id: q.id }).from(q)
+    .innerJoin(issues, and(eq(issues.id, q.issueId), eq(issues.companyId, q.companyId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, q.sourceRunId), eq(heartbeatRuns.companyId, q.companyId)))
+    .innerJoin(activityLog, and(
+      eq(activityLog.companyId, q.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, input.issueId), eq(activityLog.action, "issue.updated"),
+      eq(activityLog.runId, q.sourceRunId), eq(activityLog.actorType, "agent"),
+      eq(activityLog.actorId, input.agentId), eq(activityLog.agentId, input.agentId),
+    ))
+    .where(and(
+      eq(q.id, interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
+      eq(q.status, "answered"), eq(q.continuationPolicy, "wake_assignee"),
+      eq(q.addresseeAgentId, q.resolvedByAgentId), eq(q.createdByAgentId, input.agentId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "succeeded"),
+      eq(issues.assigneeAgentId, input.agentId), eq(issues.status, "blocked"),
+      gte(issues.blockedTransitionAt, q.createdAt), lte(issues.blockedTransitionAt, q.resolvedAt),
+      gte(activityLog.createdAt, issues.blockedTransitionAt), lte(activityLog.createdAt, q.resolvedAt),
+      sql`${activityLog.details}->>'status' = 'blocked'`,
+      sql`${activityLog.details}->'unblockDescriptor' = ${issues.unblockDescriptor}`,
+      sql`${issues.unblockDescriptor}->'owner'->>'agentId' = ${input.agentId}`,
+      sql`${issues.unblockDescriptor}->>'action' ~* ${"(^|[^a-z0-9-])" + interactionId + "([^a-z0-9-]|$)"}`,
+    )).limit(1);
+  return Boolean(match);
 }
