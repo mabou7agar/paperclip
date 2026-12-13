@@ -6,7 +6,7 @@ Use a GitHub CLI identity with repository read access. Modes are `disabled` and
 `dry_run`.
 
 ```sh
-pnpm merge-policy:dry-run \
+node integrations/github-merge-policy/dry-run.mjs \
   --policy /secure/merge-policy.json --repo example/project --pr 123 \
   --evidence /secure/verified-pr-123.json
 ```
