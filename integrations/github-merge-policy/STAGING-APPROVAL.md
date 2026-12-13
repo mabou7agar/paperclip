@@ -107,18 +107,18 @@ because every category that would need them is denied.
 | `stale_head` | The bundle's head or tree is not the current PR head |
 | `base_mismatch` | The bundle's base ref, base SHA or merge-base is not current |
 | `candidate_identity_unavailable` | The snapshot lacks a full head, base, merge-base or tree SHA |
-| `receipt_tuple_mismatch` | A resolved receipt or artifact is bound to another tuple (for example the B1→B2 replay) |
-| `receipt_unverifiable` | An unknown source, a source that cannot bind base, a read failure, the wrong kind, or another repository, company or task |
+| `receipt_tuple_mismatch` | A resolved receipt or artifact is bound to another tuple (for example the B1→B2 replay), or a receipt's scope and tuple name different repositories |
+| `receipt_unverifiable` | An unknown source; a source that cannot bind base or does not declare every scope-contract field; a read failure; a missing or malformed binding field; the wrong kind; another environment than the source declares; or another repository, company or task |
 | `staging_sha_mismatch` | The staging branch tip or deploy run is not the candidate |
 | `staging_interval_unproven` | No H-2 contract; served app, assets or workers not the candidate; generation changed; live generation differs; the attested interval does not contain the decision time; a staging test ran outside the interval; or a test ended before it started |
 | `isolation_unproven` | No H-3 attestation, incomplete coverage, or another generation |
 | `test_class_missing:<c>` | No receipt for the class from the configured suite, a required case not executed or skipped, zero tests, or a staging class not run against `https://osarh.xyz` |
 | `test_failed:<c>` | A failed case |
 | `ci_not_clean` | GitHub checks not all successful, a required check missing or app-pinned, unresolved threads, or a missing or failed CI receipt |
-| `review_missing:<stage>` | No accepted review from a configured reviewer and provider for the stage |
-| `review_stale_sha` | The review is for another head |
-| `review_revoked` | The review was revoked or dismissed |
-| `review_provider_not_independent` | The reviewer is a contributor; an independent stage shares a provider with any contributor; a provider is unknown; or there is no implementation receipt |
+| `review_missing:<stage>` | No accepted review from a configured reviewer and provider for the stage, or a review not bound to its stage decision, the reviewer's run and a full candidate SHA |
+| `review_stale_sha` | The review, or the candidate SHA its stage decision accepted, is for another head |
+| `review_revoked` | The stage decision was revoked, dismissed or invalidated |
+| `review_provider_not_independent` | The reviewer is a contributor; an independent stage shares a provider with any contributor; the reviewer's run records no known provider; or there is no implementation receipt |
 | `evidence_not_sanitized` | Missing scan receipt, a field outside the allowlist, an identifier outside the policy vocabulary, a finding, an unscanned artifact, a rules-hash change, or a scanner error |
 | `bundle_hash_mismatch` | The bundle bytes changed after hashing |
 | `high_risk:<c>`, `unknown_category` | Classifier refusals |
@@ -236,6 +236,69 @@ time. Examples:
 - a Paperclip review record that stores the reviewed head and base
 
 Each of these is a separate change for the source's owner.
+
+## Scope contract per source (OSA786-D-1)
+
+Every source declares the `environment` it reads and `binds`, the fields it
+can bind from the real record. A receipt counts only when the source binds
+base (`bindsBase`, U-3) **and** declares every field of the scope contract:
+
+`companyId`, `repository`, `prNumber`, `headSha`, `baseSha`, `mergeBaseSha`,
+`treeSha`, `environment`, `runId`.
+
+A field a source cannot bind stays `null`. It is never filled in from
+configuration or from the bundle. `resolveReceipt` then checks the resolved
+receipt:
+
+- a missing or malformed field refuses with `receipt_unverifiable`;
+- another company, repository, task, or an environment other than the declared
+  one, refuses with `receipt_unverifiable`;
+- a scope and tuple that name different repositories refuse with
+  `receipt_tuple_mismatch`.
+
+The evaluator then compares the tuple with the candidate, as before.
+
+| Source | `environment` | `binds` | Cannot bind |
+|---|---|---|---|
+| `githubChecksSource` | `ci` | repository, headSha, environment, runId | companyId, prNumber, baseSha, mergeBaseSha, treeSha |
+| `paperclipReviewSource` | `paperclip` | companyId, environment, runId | repository, prNumber and every SHA |
+| `runnerJobSource` | `buildfarm` | companyId, environment, runId | repository, prNumber and every SHA |
+
+Setting `bindsBase` to true on any of these alone changes nothing: the source
+still lacks fields of the contract and keeps refusing. No source sets it in
+this change.
+
+## Paperclip review receipts (OSA786-D-2)
+
+A review counts only when its receipt binds the native stage decision, the
+reviewer's run and the candidate's full SHA:
+
+- `decision`: `{ id, stageId, outcome, actorId, runId, candidateSha }`, read from
+  the stored `issue_execution_decisions` row;
+- `run`: `{ id, agentId, provider }`, the run that created the decision. The
+  provider is read from that run only;
+- the receipt's `runId` is that run, the decision's run is that run, and the
+  decision's actor is the run's agent.
+
+Outcome and reviewer come from the decision, and the provider from the run.
+Fields claimed anywhere else in the receipt are ignored. A review that is not
+bound in this way, or whose candidate SHA is missing or abbreviated, refuses
+with `review_missing:<stage>`. A candidate SHA for another head refuses with
+`review_stale_sha`. A revoked, dismissed or invalidated decision refuses with
+`review_revoked`. A run with no known provider, or one that shares a provider
+with a contributor, refuses with `review_provider_not_independent`.
+
+`paperclipReviewSource` takes `paperclip_review:<issueId>:<decisionId>`. It
+reads the decision through an injected `readDecision(issueId, decisionId)`,
+because this base has no read route for `issue_execution_decisions`. It reads
+the issue and its runs with `GET`. An approval whose stage is no longer in
+`completedStageIds` is returned as `invalidated`. The decision row records no
+SHA, so `candidateSha` is `null` and every review from this source refuses.
+For it to count, two things are needed, each a separate change for the
+Paperclip owner:
+
+- a stage decision that records the candidate SHA it accepted;
+- a read route for the decision.
 
 ## Holds (not addressed here)
 

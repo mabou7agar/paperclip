@@ -141,6 +141,17 @@ async function resolveAll(trustedSources, refs, scope, kind, reasons) {
   return receipts;
 }
 
+// OSA786-D-2: a review is bound only when the receipt carries the native stage
+// decision, the run that created it and the candidate SHA the decision
+// accepted. The decision and run must agree on the run and the reviewer, and
+// the receipt's own run is that run. Outcome and reviewer come from the
+// decision and the provider from the run; nothing else in the receipt counts.
+function reviewBound(review) {
+  const { decision, run } = review;
+  return isText(decision?.id) && isText(decision.stageId) && isText(decision.actorId) && isText(run?.id)
+    && decision.runId === run.id && review.runId === run.id && decision.actorId === run.agentId;
+}
+
 function checkReviews(target, candidate, contributors, reviews, reasons) {
   const authors = new Set(contributors.map((actor) => actor.actorId));
   for (const stage of target.reviewStages) {
@@ -150,13 +161,19 @@ function checkReviews(target, candidate, contributors, reviews, reasons) {
       continue;
     }
     for (const review of matching) {
-      if (review.tuple?.headSha !== candidate.headSha) reasons.add("review_stale_sha");
-      else if (!sameTuple(review.tuple, candidate)) reasons.add("receipt_tuple_mismatch");
-      else if (REVOKED.has(review.outcome)) reasons.add("review_revoked");
-      else if (review.outcome !== "accepted" || !stage.reviewerIds.includes(review.actorId)
-          || (stage.provider && review.provider !== stage.provider)) reasons.add(`review_missing:${stage.stage}`);
-      else if (contributors.length === 0 || authors.has(review.actorId) || !PROVIDERS.has(review.provider)
-          || (stage.independent && contributors.some((actor) => actor.provider === review.provider))) {
+      const outcome = review.decision?.outcome;
+      const actorId = review.decision?.actorId;
+      const provider = review.run?.provider;
+      // An unbound review, or one not bound to a full candidate SHA, does not count.
+      if (!reviewBound(review) || !SHA.test(review.decision.candidateSha ?? "")) reasons.add(`review_missing:${stage.stage}`);
+      else if (review.decision.candidateSha !== candidate.headSha || review.tuple?.headSha !== candidate.headSha) {
+        reasons.add("review_stale_sha");
+      } else if (!sameTuple(review.tuple, candidate)) reasons.add("receipt_tuple_mismatch");
+      else if (REVOKED.has(outcome)) reasons.add("review_revoked");
+      else if (outcome !== "accepted" || !stage.reviewerIds.includes(actorId)
+          || (stage.provider && provider !== stage.provider)) reasons.add(`review_missing:${stage.stage}`);
+      else if (contributors.length === 0 || authors.has(actorId) || !PROVIDERS.has(provider)
+          || (stage.independent && contributors.some((actor) => actor.provider === provider))) {
         reasons.add("review_provider_not_independent");
       }
     }

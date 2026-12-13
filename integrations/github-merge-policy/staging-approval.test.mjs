@@ -7,7 +7,9 @@ import {
 import { classifyStagingChange, isLiteralPhpArray } from "./staging-classify.mjs";
 import { attemptKey, createMemoryLedger, gateIdentity, invalidate, recordAttempt } from "./staging-ledger.mjs";
 import { evidenceVocabulary, rulesHashFor, sanitizeEvidence } from "./staging-sanitize.mjs";
-import { githubChecksSource, paperclipReviewSource, resolveReceipt, runnerJobSource } from "./staging-sources.mjs";
+import {
+  BINDING_FIELDS, githubChecksSource, paperclipReviewSource, receiptBinding, resolveReceipt, runnerJobSource,
+} from "./staging-sources.mjs";
 
 // Fail-closed tests 1-28 from the OSA-783 synthesis §3.6, plus unit tests for
 // the classifier, sanitizer, sources and ledger. All fixtures are synthetic.
@@ -65,6 +67,16 @@ function testReceipt(id, testClass, suite, overrides = {}) {
   };
 }
 
+// A review receipt bound to its native stage decision and the reviewer's run
+// (OSA786-D-2). The provider is read from the run only.
+function reviewReceipt(id, stage, actorId, provider) {
+  return {
+    kind: "review", stage,
+    decision: { id: `decision-${id}`, stageId: `stage-${id}`, outcome: "accepted", actorId, runId: `run-${id}`, candidateSha: H },
+    run: { id: `run-${id}`, agentId: actorId, provider },
+  };
+}
+
 function baseReceipts() {
   const common = (id) => ({
     source: "fixture", ref: `fixture:${id}`, scope: { companyId, repository, issueId: "issue-1" },
@@ -73,8 +85,8 @@ function baseReceipts() {
   const receipts = {
     impl: { kind: "implementation", contributors: [{ actorId: "platform-engineer", provider: "anthropic" }] },
     ci: { kind: "ci", name: "test", conclusion: "success" },
-    sec: { kind: "review", stage: "independent", outcome: "accepted", actorId: "security-reviewer", provider: "openai" },
-    acp: { kind: "review", stage: "claude_acp", outcome: "accepted", actorId: "tech-lead", provider: "anthropic" },
+    sec: reviewReceipt("sec", "independent", "security-reviewer", "openai"),
+    acp: reviewReceipt("acp", "claude_acp", "tech-lead", "anthropic"),
     unit: testReceipt("unit", "unit", policy.suites.unit),
     browser: testReceipt("browser", "http_browser", policy.suites.http_browser),
     negative: testReceipt("negative", "negative", policy.suites.negative),
@@ -87,6 +99,8 @@ function sources(receipts, overrides = {}) {
     receipts: {
       fixture: {
         bindsBase: true,
+        environment: "fixture",
+        binds: [...BINDING_FIELDS],
         async resolve(id) {
           return receipts[id] ? structuredClone(receipts[id]) : null;
         },
@@ -357,8 +371,8 @@ test("17 missing review refuses with review_missing:<stage>", async () => {
   await refusedWith(["review_missing:independent"], {
     change: (f) => { f.bundle = seal({ ...f.bundle, reviews: ["fixture:acp"], bundleHash: undefined }); },
   });
-  await refusedWith(["review_missing:claude_acp"], { change: (f) => { f.receipts.acp.outcome = "changes_requested"; } });
-  await refusedWith(["review_missing:independent"], { change: (f) => { f.receipts.sec.actorId = "someone-else"; } });
+  await refusedWith(["review_missing:claude_acp"], { change: (f) => { f.receipts.acp.decision.outcome = "changes_requested"; } });
+  await refusedWith(["review_missing:independent"], { change: (f) => { f.receipts.sec.decision.actorId = "someone-else"; f.receipts.sec.run.agentId = "someone-else"; } });
 });
 
 test("18 review on an older SHA after a new commit refuses with review_stale_sha", async () => {
@@ -382,7 +396,7 @@ test("19 reviewer sharing a provider with any contributor refuses with review_pr
 
 test("20 revoked review refuses with review_revoked", async () => {
   for (const outcome of ["revoked", "dismissed"]) {
-    await refusedWith(["review_revoked"], { change: (f) => { f.receipts.sec.outcome = outcome; } });
+    await refusedWith(["review_revoked"], { change: (f) => { f.receipts.sec.decision.outcome = outcome; } });
   }
 });
 
@@ -482,7 +496,7 @@ test("25 head, base, force-push, revoked review or staging change between record
   // Force-push or rebase to a new head with the same tree.
   assert.deepEqual(await atUse({ ...basePr(), headSha: J, treeSha: TREE }), stale);
   const revoked = structuredClone(receipts);
-  revoked.sec.outcome = "revoked";
+  revoked.sec.decision.outcome = "revoked";
   assert.deepEqual(await atUse(basePr(), sources(revoked)), stale);
   const moved = sources(receipts);
   moved.staging.currentGeneration = async () => 42;
@@ -560,7 +574,8 @@ test("disabled is the default and internal_record is not implemented", async () 
   assert.throws(() => validateStagingPolicy({ ...policy, targets: [{ ...policy.targets[0], reviewStages: [{ ...policy.targets[0].reviewStages[1] }] }] }));
 });
 
-test("real trusted sources cannot bind base and are excluded (U-3)", async () => {
+// Read-only fakes of the three real sources over synthetic records.
+function realSources({ decision = {}, issue = {}, runs } = {}) {
   const requests = [];
   const github = githubChecksSource({
     repository,
@@ -573,27 +588,118 @@ test("real trusted sources cannot bind base and are excluded (U-3)", async () =>
   const review = paperclipReviewSource({
     companyId,
     getJson: async (path) => (path.endsWith("/runs")
-      ? [{ runId: "run-1", agentId: "security-reviewer", usageJson: { provider: "openai" } }]
-      : { id: "issue-1", companyId, executionPolicy: { stages: [{ id: "stage-1" }] }, executionState: { completedStageIds: ["stage-1"] } }),
+      ? runs ?? [{ runId: "run-1", agentId: "security-reviewer", adapterType: "codex_local", usageJson: { provider: "openai" } }]
+      : { id: "issue-1", companyId, executionPolicy: { stages: [{ id: "stage-1" }] },
+        executionState: { completedStageIds: ["stage-1"] }, ...issue }),
+    readDecision: async (issueId, id) => ({
+      id, companyId, issueId, stageId: "stage-1", stageType: "review", actorAgentId: "security-reviewer",
+      outcome: "approved", createdByRunId: "run-1", ...decision,
+    }),
   });
   const runner = runnerJobSource({ companyId, readJob: async (id) => ({ id, companyId, status: "succeeded", packetSha256: "0".repeat(64) }) });
-  for (const source of [github, review, runner]) assert.equal(source.bindsBase, false);
-  const resolved = await github.resolve("151220190715");
+  return { github, review, runner, requests };
+}
+
+const REAL_REFS = [["github_checks", "github", "151220190715"], ["paperclip_review", "review", "issue-1:decision-1"],
+  ["runner_job", "runner", "00000000-0000-4000-8000-000000000000"]];
+
+test("real trusted sources cannot bind base and are excluded (U-3)", async () => {
+  const real = realSources();
+  for (const [, key] of REAL_REFS) assert.equal(real[key].bindsBase, false);
+  const resolved = await real.github.resolve("151220190715");
   assert.equal(resolved.tuple.headSha, H);
   assert.equal(resolved.tuple.baseSha, null);
-  assert.equal((await review.resolve("issue-1:stage-1:run-1")).tuple.headSha, null);
-  assert.equal((await runner.resolve("00000000-0000-4000-8000-000000000000")).tuple.headSha, null);
-  assert.ok(requests.every((args) => args.includes("GET")));
+  assert.equal((await real.review.resolve("issue-1:decision-1")).tuple.headSha, null);
+  assert.equal((await real.runner.resolve("00000000-0000-4000-8000-000000000000")).tuple.headSha, null);
+  assert.ok(real.requests.every((args) => args.includes("GET")));
   const scope = { companyId, repository, issueIds: ["issue-1"] };
-  for (const [name, source, id] of [["github_checks", github, "151220190715"], ["paperclip_review", review, "issue-1:stage-1:run-1"],
-    ["runner_job", runner, "00000000-0000-4000-8000-000000000000"]]) {
-    assert.deepEqual(await resolveReceipt({ [name]: source }, `${name}:${id}`, scope), { reason: "receipt_unverifiable" });
+  for (const [name, key, id] of REAL_REFS) {
+    assert.deepEqual(await resolveReceipt({ [name]: real[key] }, `${name}:${id}`, scope), { reason: "receipt_unverifiable" });
   }
   // The evaluator therefore refuses any bundle that relies on them.
-  const realOnly = { ...sources(baseReceipts()), receipts: { github_checks: github } };
+  const realOnly = { ...sources(baseReceipts()), receipts: { github_checks: real.github } };
   const outcome = await evaluate({ trusted: realOnly });
   assert.equal(outcome.decision, "refused");
   assert.ok(outcome.reasons.includes("receipt_unverifiable"));
+});
+
+test("OSA786-D-1 each real source declares exactly the fields it binds and never fills in the rest", async () => {
+  const real = realSources();
+  const declared = {
+    github: ["repository", "headSha", "environment", "runId"],
+    review: ["companyId", "environment", "runId"],
+    runner: ["companyId", "environment", "runId"],
+  };
+  for (const [name, key, id] of REAL_REFS) {
+    assert.deepEqual(real[key].binds, declared[key], name);
+    assert.ok(real[key].binds.every((field) => BINDING_FIELDS.includes(field)), name);
+    const binding = receiptBinding(await real[key].resolve(id));
+    for (const field of BINDING_FIELDS) {
+      assert.equal(binding[field] !== null, declared[key].includes(field), `${name}.${field}`);
+    }
+    assert.equal(binding.environment, real[key].environment, name);
+  }
+  // Flipping bindsBase alone (U-3) is not enough: each source still lacks
+  // fields of the scope contract, so it keeps refusing.
+  const scope = { companyId, repository, issueIds: ["issue-1"] };
+  for (const [name, key, id] of REAL_REFS) {
+    const flipped = { ...real[key], bindsBase: true };
+    assert.deepEqual(await resolveReceipt({ [name]: flipped }, `${name}:${id}`, scope), { reason: "receipt_unverifiable" }, name);
+  }
+});
+
+test("OSA786-D-1 a source that does not declare every binding field refuses with receipt_unverifiable", async () => {
+  for (const missing of [...BINDING_FIELDS, "environment-declaration", "bindsBase"]) {
+    const trusted = sources(baseReceipts());
+    const fixture = trusted.receipts.fixture;
+    if (missing === "environment-declaration") delete fixture.environment;
+    else if (missing === "bindsBase") fixture.bindsBase = false;
+    else fixture.binds = fixture.binds.filter((field) => field !== missing);
+    const outcome = await evaluate({ trusted });
+    assert.equal(outcome.decision, "refused", missing);
+    assert.ok(outcome.reasons.includes("receipt_unverifiable"), `${missing}: ${JSON.stringify(outcome.reasons)}`);
+  }
+});
+
+test("OSA786-D-1 a missing or malformed binding field refuses with receipt_unverifiable", async () => {
+  const scope = { companyId, repository, issueIds: ["issue-1"] };
+  const cases = {
+    companyId: (r) => { r.scope.companyId = null; },
+    repository: (r) => { r.tuple.repository = null; },
+    prNumber: (r) => { r.tuple.prNumber = "7"; },
+    headSha: (r) => { r.tuple.headSha = "b".repeat(12); },
+    baseSha: (r) => { r.tuple.baseSha = null; },
+    mergeBaseSha: (r) => { delete r.tuple.mergeBaseSha; },
+    treeSha: (r) => { r.tuple.treeSha = "F".repeat(40); },
+    environment: (r) => { delete r.environment; },
+    runId: (r) => { r.runId = ""; },
+  };
+  assert.deepEqual(Object.keys(cases), BINDING_FIELDS);
+  for (const [field, change] of Object.entries(cases)) {
+    const receipts = baseReceipts();
+    change(receipts.unit);
+    const trusted = sources(receipts);
+    assert.deepEqual(await resolveReceipt(trusted.receipts, "fixture:unit", scope), { reason: "receipt_unverifiable" }, field);
+    await refusedWith(["receipt_unverifiable", "test_class_missing:unit"], { trusted, receipts });
+  }
+});
+
+test("OSA786-D-1 a mismatched binding refuses with receipt_unverifiable or receipt_tuple_mismatch", async () => {
+  const scope = { companyId, repository, issueIds: ["issue-1"] };
+  // Outside scope: another environment than the source declares.
+  const other = baseReceipts();
+  other.unit.environment = "ci";
+  assert.deepEqual(await resolveReceipt(sources(other).receipts, "fixture:unit", scope), { reason: "receipt_unverifiable" });
+  await refusedWith(["receipt_unverifiable", "test_class_missing:unit"], { receipts: other, trusted: sources(other) });
+  // Scope and tuple naming different repositories.
+  const split = baseReceipts();
+  split.unit.tuple.repository = "osarh-admin/osarh-app";
+  assert.deepEqual(await resolveReceipt(sources(split).receipts, "fixture:unit", scope), { reason: "receipt_tuple_mismatch" });
+  await refusedWith(["receipt_tuple_mismatch", "test_class_missing:unit"], { receipts: split, trusted: sources(split) });
+  // A well-formed tuple for another pull request, merge base or tree.
+  for (const [field, value] of [["prNumber", 8], ["mergeBaseSha", B2], ["treeSha", J]]) {
+    await refusedWith(["ci_not_clean", "receipt_tuple_mismatch"], { change: (f) => { f.receipts.ci.tuple[field] = value; } });
+  }
 });
 
 test("sanitizer binds the scan receipt to the sanitized bytes", () => {
@@ -658,7 +764,7 @@ test("OSA786-FU-3 a changed receipt outcome under the same reference is a new in
   const revoked = baseReceipts();
   const ledger2 = createMemoryLedger();
   await evaluate({ ledger: ledger2, receipts: revoked });
-  revoked.sec.outcome = "revoked";
+  revoked.sec.decision.outcome = "revoked";
   assert.deepEqual((await evaluate({ ledger: ledger2, receipts: revoked })).reasons, ["review_revoked"]);
   // A staging attestation that changes under the same reference is also new.
   const ledger3 = createMemoryLedger();
@@ -702,7 +808,7 @@ test("OSA786-FU-3b any refusal-relevant change after a stored would-grant return
     ["required check app-pinned", { change: (f) => { f.pr.requiredGithubChecks[0].appPinned = true; } }],
     ["ci receipt failed", { change: (f) => { f.receipts.ci.conclusion = "failure"; } }],
     ["unit case failed", { change: (f) => { f.receipts.unit.failedCases = ["placeholder_parity"]; } }],
-    ["review revoked", { change: (f) => { f.receipts.sec.outcome = "revoked"; } }],
+    ["review revoked", { change: (f) => { f.receipts.sec.decision.outcome = "revoked"; } }],
     ["decision time outside the interval", { trusted: early }],
   ];
   for (const [label, { change, trusted }] of cases) {
@@ -776,4 +882,85 @@ test("OSA786-FU-3b a stored entry is never returned as the current decision", as
   assert.equal(current.ledgerWrite, "duplicate_input");
   assert.equal(current.decision, "would_grant_dry_run");
   assert.deepEqual(current.reasons, []);
+});
+
+test("OSA786-D-2 an unbound review does not count and refuses with review_missing:<stage>", async () => {
+  for (const [name, change] of [
+    ["no decision", (r) => { delete r.decision; }],
+    ["no decision id", (r) => { r.decision.id = ""; }],
+    ["no native stage", (r) => { delete r.decision.stageId; }],
+    ["no run", (r) => { delete r.run; }],
+    ["decision from another run", (r) => { r.decision.runId = "run-other"; }],
+    ["receipt run is not the reviewer run", (r) => { r.runId = "run-other"; }],
+    ["run of another agent", (r) => { r.run.agentId = "someone-else"; }],
+    ["no candidate SHA", (r) => { r.decision.candidateSha = null; }],
+    ["abbreviated candidate SHA", (r) => { r.decision.candidateSha = H.slice(0, 12); }],
+  ]) {
+    const outcome = await evaluate({ change: (f) => change(f.receipts.sec) });
+    assert.deepEqual([outcome.decision, outcome.reasons], ["refused", ["review_missing:independent"]], name);
+  }
+  // Outcome, reviewer and provider claimed outside the bound records are ignored.
+  await refusedWith(["review_missing:independent"], {
+    change: (f) => {
+      Object.assign(f.receipts.sec, { outcome: "accepted", actorId: "security-reviewer", provider: "openai" });
+      f.receipts.sec.decision.outcome = "changes_requested";
+    },
+  });
+});
+
+test("OSA786-D-2 a decision bound to another candidate SHA refuses with review_stale_sha", async () => {
+  await refusedWith(["review_stale_sha"], { change: (f) => { f.receipts.sec.decision.candidateSha = J; } });
+});
+
+test("OSA786-D-2 an invalidated or revoked stage decision refuses with review_revoked", async () => {
+  for (const outcome of ["invalidated", "revoked"]) {
+    await refusedWith(["review_revoked"], { change: (f) => { f.receipts.acp.decision.outcome = outcome; } });
+  }
+});
+
+test("OSA786-D-2 independence uses the provider from the reviewer's run", async () => {
+  const [independent, acp] = policy.targets[0].reviewStages;
+  const { provider: _provider, ...unpinned } = independent;
+  const open = validateStagingPolicy({ ...policy, targets: [{ ...policy.targets[0], reviewStages: [unpinned, acp] }] });
+  for (const [name, provider] of [["same provider as the author", "anthropic"], ["no provider on the run", null]]) {
+    const receipts = baseReceipts();
+    // The receipt claims openai at the top level; only the run counts.
+    receipts.sec.provider = "openai";
+    receipts.sec.run.provider = provider;
+    const outcome = await evaluateStagingApproval(open, basePr(), baseBundle(), sources(receipts));
+    assert.deepEqual([outcome.decision, outcome.reasons], ["refused", ["review_provider_not_independent"]], name);
+  }
+  // With the stage pinned to openai, a run on another provider is not that stage's review.
+  await refusedWith(["review_missing:independent"], { change: (f) => { f.receipts.sec.run.provider = "anthropic"; } });
+});
+
+test("OSA786-D-2 the Paperclip source resolves only a native decision and its own run", async () => {
+  const resolved = await realSources().review.resolve("issue-1:decision-1");
+  assert.deepEqual(resolved.decision, {
+    id: "decision-1", stageId: "stage-1", outcome: "accepted", actorId: "security-reviewer", runId: "run-1", candidateSha: null,
+  });
+  assert.deepEqual(resolved.run, { id: "run-1", agentId: "security-reviewer", provider: "openai" });
+  assert.equal(resolved.runId, "run-1");
+  // A stage that is no longer completed invalidates its approval.
+  const reset = await realSources({ issue: { executionState: { completedStageIds: [] } } }).review.resolve("issue-1:decision-1");
+  assert.equal(reset.decision.outcome, "invalidated");
+  for (const [name, options, id] of [
+    ["the old stage:run reference", {}, "issue-1:stage-1:run-1"],
+    ["a decision of another company", { decision: { companyId: "company-2" } }, "issue-1:decision-1"],
+    ["a decision of another issue", { decision: { issueId: "issue-9" } }, "issue-1:decision-1"],
+    ["a decision without a run", { decision: { createdByRunId: null } }, "issue-1:decision-1"],
+    ["a decision whose run is not on the issue", { runs: [{ runId: "run-2", agentId: "security-reviewer" }] }, "issue-1:decision-1"],
+    ["a decision for a stage not in the policy", { decision: { stageId: "stage-9" } }, "issue-1:decision-1"],
+  ]) {
+    assert.equal(await realSources(options).review.resolve(id), null, name);
+  }
+  const noReader = paperclipReviewSource({ companyId, getJson: async () => null });
+  assert.equal(await noReader.resolve("issue-1:decision-1"), null);
+  // Even through a source that declared the full contract, the decision
+  // binds no candidate SHA, so the review refuses.
+  const full = { ...realSources().review, bindsBase: true, binds: [...BINDING_FIELDS] };
+  assert.deepEqual(
+    await resolveReceipt({ paperclip_review: full }, "paperclip_review:issue-1:decision-1", { companyId, repository, issueIds: ["issue-1"] }),
+    { reason: "receipt_unverifiable" },
+  );
 });
