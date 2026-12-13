@@ -85,7 +85,7 @@ test("rejects writable, unscoped, or mismatched identities", async () => {
   };
   const messages = {
     "/app": /must be repository-owner managed/,
-    "/app/installations/2": /must use selected repositories/,
+    "/app/installations/2": /must match the configured repository selection/,
     "/app/installations/2/access_tokens": /did not issue a verified read-only/,
     "/installation/repositories?per_page=2": /must expose exactly the configured repository/,
   };
@@ -98,6 +98,24 @@ test("rejects writable, unscoped, or mismatched identities", async () => {
     }),
       messages[path]);
   }
+});
+
+test("organization-wide installation still issues and verifies a one-repository token", async () => {
+  const calls = [];
+  const token = await authorizeReadOnlyApp({ ...identity, repositorySelection: "all" }, async (path, auth, body) => {
+    calls.push(path);
+    if (path === "/app") return registration;
+    if (path === "/app/installations/2") return { ...installation, repository_selection: "all" };
+    if (path === "/app/installations/2/access_tokens") {
+      assert.deepEqual(body, { repository_ids: [3], permissions });
+      return { token: "scoped-token", permissions };
+    }
+    assert.equal(path, "/installation/repositories?per_page=2");
+    assert.equal(auth, "scoped-token");
+    return { total_count: 1, repositories: [repo] };
+  });
+  assert.equal(token, "scoped-token");
+  assert.equal(calls.filter((path) => path.endsWith("/access_tokens")).length, 1);
 });
 
 test("scans each open PR once, keeps sensitive changes held and reports unavailable evidence", async () => {

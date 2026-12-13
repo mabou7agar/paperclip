@@ -56,6 +56,7 @@ export async function runScan(args, {
     policy: { type: "string" }, repo: { type: "string" }, "base-ref": { type: "string" },
     "app-id": { type: "string" }, "installation-id": { type: "string" },
     "repository-id": { type: "string" }, "private-key": { type: "string" },
+    "repository-selection": { type: "string", default: "selected" },
     "evidence-dir": { type: "string" }, pr: { type: "string", multiple: true },
   } });
   const policy = validatePolicy(JSON.parse(await readFile(values.policy, "utf8")));
@@ -69,6 +70,7 @@ export async function runScan(args, {
   const token = await authorize({
     appId: values["app-id"], installationId: values["installation-id"], repositoryId: values["repository-id"],
     repository: target.repository,
+    repositorySelection: values["repository-selection"],
     key: values["private-key"] === "-" ? readFileSync(0) : await readFile(values["private-key"]),
   });
   process.env.GH_TOKEN = token;

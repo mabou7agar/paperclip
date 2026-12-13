@@ -24,6 +24,7 @@ status=0
   --entrypoint /usr/local/bin/node "${RUNTIME_IMAGE:?}" /release/integrations/github-merge-policy/scan.mjs \
   --policy /release/osarh-policy.json --repo "${REPOSITORY:?}" --base-ref "${BASE_REF:?}" \
   --app-id "${APP_ID:?}" --installation-id "${INSTALLATION_ID:?}" --repository-id "${REPOSITORY_ID:?}" \
+  --repository-selection "${REPOSITORY_SELECTION:-selected}" \
   --private-key - --evidence-dir /release/evidence "$@" \
   < "${CREDENTIALS_DIRECTORY:?}/github-app.pem" > "$report" || status=$?
 if [ "$status" -eq 0 ] || [ "$status" -eq 2 ]; then

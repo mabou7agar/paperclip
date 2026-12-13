@@ -119,6 +119,13 @@ directory contains operator-verified `<number>.json` files in the format
 above. GitHub states alone cannot substitute for those receipts.
 Use `--private-key -` to pass the app key through standard input.
 
+The default `--repository-selection selected` requires an installation
+containing only the target repository. Use `--repository-selection all` (or
+`REPOSITORY_SELECTION=all` in the service environment) only for an explicitly
+authorized organization-wide installation. The app can then mint read-only
+tokens for the organization's repositories, but each scan still mints and
+verifies a token limited to its one configured repository and branch.
+
 Schedule invocations without overlap. A thrown per-PR read or receipt error
 gets an owner-approval hold and the scan exits 2. Inspect each decision's
 reasons for other incomplete input. A partial scan reports a failed service

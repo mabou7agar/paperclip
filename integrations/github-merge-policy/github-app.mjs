@@ -51,7 +51,27 @@ function assertOnlyRepository(listed, repoId, repository) {
   }
 }
 
-export async function authorizeReadOnlyApp({ appId, installationId, repositoryId, repository, key }, api = githubApi) {
+async function verifySingleRepositoryInstallation(api, tokenPath, jwt, repoId, repository) {
+  const metadata = await api(tokenPath, jwt, { permissions: { metadata: "read" } });
+  if (typeof metadata.token !== "string" || !metadata.token) {
+    throw new Error("GitHub did not issue a metadata token to verify the installation scope.");
+  }
+  try {
+    if (Object.keys(metadata.permissions ?? {}).length !== 1 || metadata.permissions.metadata !== "read") {
+      throw new Error("The installation scope must be verified with metadata-only access.");
+    }
+    assertOnlyRepository(await api("/installation/repositories?per_page=2", metadata.token), repoId, repository);
+  } finally {
+    await revokeInstallationToken(metadata.token, api);
+  }
+}
+
+export async function authorizeReadOnlyApp({
+  appId, installationId, repositoryId, repository, key, repositorySelection = "selected",
+}, api = githubApi) {
+  if (repositorySelection !== "selected" && repositorySelection !== "all") {
+    throw new Error("Invalid GitHub App repository selection.");
+  }
   const app = asId(appId);
   const installation = asId(installationId);
   const repoId = asId(repositoryId);
@@ -64,23 +84,14 @@ export async function authorizeReadOnlyApp({ appId, installationId, repositoryId
       || !Array.isArray(registration.events) || registration.events.length !== 0 || !isReadOnly(registration.permissions)) {
     throw new Error("The GitHub App must be repository-owner managed, read-only and installed once without event subscriptions.");
   }
-  if (selected.id !== installation || selected.app_id !== app || selected.repository_selection !== "selected"
+  if (selected.id !== installation || selected.app_id !== app || selected.repository_selection !== repositorySelection
       || selected.suspended_at !== null || selected.account?.login?.toLowerCase() !== owner
       || !isReadOnly(selected.permissions)) {
-    throw new Error("The GitHub App installation must use selected repositories and read-only permissions.");
+    throw new Error("The GitHub App installation must match the configured repository selection and use read-only permissions.");
   }
   const tokenPath = `${installationPath}/access_tokens`;
-  const metadata = await api(tokenPath, jwt, { permissions: { metadata: "read" } });
-  if (typeof metadata.token !== "string" || !metadata.token) {
-    throw new Error("GitHub did not issue a metadata token to verify the installation scope.");
-  }
-  try {
-    if (Object.keys(metadata.permissions ?? {}).length !== 1 || metadata.permissions.metadata !== "read") {
-      throw new Error("The installation scope must be verified with metadata-only access.");
-    }
-    assertOnlyRepository(await api("/installation/repositories?per_page=2", metadata.token), repoId, repository);
-  } finally {
-    await revokeInstallationToken(metadata.token, api);
+  if (repositorySelection === "selected") {
+    await verifySingleRepositoryInstallation(api, tokenPath, jwt, repoId, repository);
   }
   const issued = await api(tokenPath, jwt, {
     repository_ids: [repoId],
