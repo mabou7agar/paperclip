@@ -18,6 +18,18 @@ import { canonicalJson } from "@paperclipai/shared/portability-hash";
 
 export const PHASE_QUOTA_FALLBACK_RETRY_REASON = "phase_quota_fallback";
 export const PHASE_QUOTA_RESET_WAKE_REASON = "phase_quota_reset";
+
+const CODEX_ACCOUNT_MODEL_REJECTION_RE = /The '[^'\r\n]{1,200}' model is not supported when using Codex with a ChatGPT account/;
+
+/**
+ * Codex refused the routed model for the signed-in ChatGPT plan. The turn never
+ * started, so the next profile in the phase chain can take the task. Retrying
+ * the same profile cannot succeed.
+ */
+export function isRoutedModelRejection(run: { error: string | null }, route: { profile: { adapterType: string } | null; maxFallbackAttempts: number } | undefined): boolean {
+  return Boolean(route?.profile && route.profile.adapterType === "codex_local" && route.maxFallbackAttempts > 0
+    && CODEX_ACCOUNT_MODEL_REJECTION_RE.test(run.error ?? ""));
+}
 export const phaseRouteDispatchSchema = z.object({
   phase: z.enum(["planning", "implementation", "review"]),
   workMode: z.enum(["planning", "standard"]).optional(),

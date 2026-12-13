@@ -27,6 +27,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "linear",
   "google-sheets",
   "context7",
+  "fish-audio",
   "shopify",
   "composio",
   "gmail",
@@ -45,6 +46,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "microsoft-teams",
   "telegram",
   "imessage-photon",
+  "whatsapp",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>

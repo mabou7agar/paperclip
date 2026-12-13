@@ -1,0 +1,41 @@
+#!/opt/venv/bin/python
+"""studio-tighten <in> <out.wav> [--gap 0.10] [--min 0.16] [--below 13] [--dry-run]
+Shortens every pause in a voice track, including soft breaths studio-silence misses.
+A pause is any stretch at least --min long that stays --below dB under the speech level; it is cut to --gap,
+from its quietest middle, with a short crossfade. Use it on the voice alone, before music. Prints the pauses as JSON."""
+import argparse, json, subprocess
+import numpy as np
+p = argparse.ArgumentParser()
+p.add_argument("src"); p.add_argument("out", nargs="?")
+p.add_argument("--gap", type=float, default=0.10); p.add_argument("--min", type=float, default=0.16)
+p.add_argument("--below", type=float, default=13.0); p.add_argument("--dry-run", action="store_true")
+a = p.parse_args()
+SR = 48000
+x = np.frombuffer(subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i", a.src, "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"]), np.float32).copy()
+H = SR // 200  # 5 ms steps, 15 ms window
+e = np.sqrt(np.convolve(x * x, np.ones(H * 3) / (H * 3), "same")[::H] + 1e-12); db = 20 * np.log10(e)
+level = float(np.percentile(db, 85)); low = db < level - a.below
+pauses, s = [], None
+for i, q in enumerate(list(low) + [False]):
+    if q and s is None: s = i
+    elif not q and s is not None:
+        if (i - s) * H / SR >= a.min: pauses.append((s * H, min(i * H, len(x))))
+        s = None
+report = {"speechLevelDb": round(level, 1), "duration": round(len(x) / SR, 2), "pauses": [{"at": round(s / SR, 2), "seconds": round((t - s) / SR, 2)} for s, t in pauses]}
+F = int(0.008 * SR); out, cur = None, 0
+def join(o, seg):
+    if o is None: return seg
+    n = min(F, len(o), len(seg)); r = np.linspace(0, 1, n, dtype=np.float32)
+    return np.concatenate([o[:len(o) - n], o[len(o) - n:] * (1 - r) + seg[:n] * r, seg[n:]])
+for s, t in pauses:
+    lead = s == 0; tail = t >= len(x) - H
+    keep = int(a.gap * SR / 2)
+    if lead: cur = max(0, t - keep); continue
+    out = join(out, x[cur:s + keep + F // 2])
+    cur = t if tail else max(s + keep, t - keep - F // 2)
+if cur < len(x): out = join(out, x[cur:])
+report["after"] = round(len(out) / SR, 2)
+if a.out and not a.dry_run:
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "-", "-c:a", "pcm_s16le", a.out], input=out.astype(np.float32).tobytes(), check=True)
+    report["out"] = a.out
+print(json.dumps(report))

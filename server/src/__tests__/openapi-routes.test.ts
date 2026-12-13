@@ -88,6 +88,8 @@ const apiPrefixes: Record<string, string> = {
   "primary-agent.ts": "/api",
   "public-mcp.ts": "/api",
   "project-tools.ts": "/api",
+  "support-tools.ts": "/api",
+  "database-connections.ts": "/api",
   "resource-memberships.ts": "/api",
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
@@ -203,6 +205,7 @@ function resolveMountedPath(file: string, prefix: string, routePath: string) {
     return routePath;
   }
   if (file === "voice-sessions.ts" && routePath.startsWith("/api/voice-webhooks/")) return routePath;
+  if (file === "database-connections.ts" && routePath.startsWith("/api/osarh-db-sidecar/")) return routePath;
   if (file === "tool-gateway.ts" && routePath.startsWith("/mcp/gateways/")) {
     return routePath;
   }
@@ -808,6 +811,15 @@ describe("openapi routes", () => {
       ["post", "/api/chat-endpoints/{endpointId}/setup-secret"],
       ["post", "/api/chat-endpoints/{endpointId}/test"],
       ["post", "/api/chat-endpoints/{endpointId}/photon/inspect"],
+      ["post", "/api/chat-endpoints/{endpointId}/whatsapp/link"],
+      ["get", "/api/chat-endpoints/{endpointId}/whatsapp/link-status"],
+      ["post", "/api/chat-endpoints/{endpointId}/whatsapp/unlink"],
+      ["get", "/api/chat-endpoints/{endpointId}/whatsapp/known-people"],
+      ["put", "/api/chat-endpoints/{endpointId}/whatsapp/known-people"],
+      ["get", "/api/chat-endpoints/{endpointId}/telegram/known-people"],
+      ["put", "/api/chat-endpoints/{endpointId}/telegram/known-people"],
+      ["get", "/api/chat-endpoints/{endpointId}/client-groups"],
+      ["put", "/api/chat-endpoints/{endpointId}/client-groups/{resourceId}"],
       ["get", "/api/chat-endpoints/{endpointId}/resources"],
       ["put", "/api/chat-endpoints/{endpointId}/resources"],
       ["get", "/api/chat-endpoints/{endpointId}/principals"],
@@ -879,7 +891,7 @@ describe("openapi routes", () => {
         properties: {
           provider: {
             type: "string",
-            enum: ["slack", "github", "discord", "microsoft-teams", "telegram", "speko", "imessage-photon"],
+            enum: ["slack", "github", "discord", "microsoft-teams", "telegram", "speko", "imessage-photon", "whatsapp"],
           },
           assignedAgentId: { type: "string", format: "uuid" },
         },

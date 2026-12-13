@@ -2,6 +2,7 @@ import { signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-
 
 /** Topics for existing durable queues; register intent before their writes. */
 export const DELIVERY_QUEUES = {
+  runnerPolicyRecovery: "runner-policy-recovery",
   mcpClientMirror: "mcp-client-mirror",
   mcpIngressHandoffs: "mcp-ingress-handoffs",
   mcpRevocationIndex: "mcp-revocation-index",
@@ -157,6 +158,9 @@ export const DELIVERY_QUEUES = {
   caseHandoffs: "case-handoffs",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  jiraStatusSync: "jira-status-sync",
+  chatQuietClose: "chat-quiet-close",
+  planUpgradeLinks: "plan-upgrade-links",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

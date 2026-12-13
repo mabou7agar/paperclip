@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { type Db, companySecrets, connectionGrants } from "@paperclipai/db";
+import { aiAccountUserFor } from "./ai-account-fallback.js";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema, aiRoutingHarness,
@@ -247,9 +248,12 @@ export async function prepareManagedAiRuntime(
   const harness = aiRoutingHarness(input.adapterType, input.config.provider, input.config.acpxAgent);
   await assertManagedAiProjectAuth(input.config, harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider);
   const service = aiConnectionService(db);
+  // The account that pays for this run: the responsible user's own default,
+  // or an account its owner lent to this agent when they have none.
+  const accountUserId = await aiAccountUserFor(db, input);
   let selection = await service.select({
     ...input,
-    userId: input.responsibleUserId,
+    userId: accountUserId,
     model: input.config.model,
     runnerProvider: input.config.provider,
     acpxAgent: input.config.acpxAgent,
@@ -266,7 +270,7 @@ export async function prepareManagedAiRuntime(
     const selectedGrantId = selection.grant.id;
     selection = await service.select({
       ...input,
-      userId: input.responsibleUserId,
+      userId: accountUserId,
       model: input.config.model,
       runnerProvider: input.config.provider,
       acpxAgent: input.config.acpxAgent,
@@ -402,8 +406,8 @@ export async function prepareManagedAiRuntime(
       .update(originalCredential)
       .digest("hex")
       .slice(0, 16);
-    const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const identity = `${selection.grant.id}:${accountUserId ?? "shared"}:${generation}`;
+    const sessionIdentity = `${selection.grant.id}:${accountUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;

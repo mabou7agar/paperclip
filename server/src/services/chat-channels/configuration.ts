@@ -101,6 +101,12 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   nativeBotIdentityClaimBarrier?: () => Promise<void>;
   allowLocalVoiceBoard?: boolean;
   stageConfigurationEffects?: (transaction: Db, endpointId: string, actorUserId: string | null | undefined) => Promise<void>;
+  /** Best effort: log the linked WhatsApp number out once its endpoint is archived. */
+  unlinkWhatsApp?: (endpoint: EndpointRow) => Promise<void>;
+  /** Best effort: the sidecar closes the socket but keeps the login while paused. */
+  pauseWhatsApp?: (endpoint: EndpointRow) => Promise<void>;
+  /** Reconnect the paused login before resume verifies the number again. */
+  resumeWhatsApp?: (endpoint: EndpointRow) => Promise<void>;
 };
 export function createChatConfiguration(db: Db, options: ChatConfigurationOptions) {
   const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, leasedChatProvider, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
@@ -144,6 +150,15 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             unsupportedKeys,
           },
         );
+      }
+      // A WhatsApp channel's sidecar account is the channel's own public id; never another channel's.
+      if (record.endpoint.provider === "whatsapp" && input.credentials && "accountId" in input.credentials
+          && (input.credentials as Record<string, unknown>).accountId !== record.endpoint.publicId) {
+        throw unprocessable("A WhatsApp channel can only use its own linked account", {
+          code: "chat_endpoint_credentials_invalid",
+          provider: record.endpoint.provider,
+          action: input.action,
+        });
       }
       // These keys establish provider authentication or inbound trust. They
       // must come from the human setup step or a verified provider handoff.
@@ -244,6 +259,9 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         await credentialLease.assertOwned(tx);
       });
       await invalidateRuntime(endpoint.id);
+      // Paperclip's paused status is authoritative (inbound is filtered while
+      // paused); the sidecar pause additionally stops the socket.
+      if (endpoint.provider === "whatsapp") await options.pauseWhatsApp?.(endpoint).catch(() => undefined);
       await logActivity(db, {
         companyId: endpoint.companyId,
         ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
@@ -268,6 +286,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           code: "chat_endpoint_credentials_missing",
         });
       });
+      if (endpoint.provider === "whatsapp") await options.resumeWhatsApp?.(endpoint);
       const identity = await verifyCredentials(endpoint.provider, credentials);
       const upgradingLegacyGitHubIdentity =
         endpoint.provider === "github" &&
@@ -550,6 +569,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       });
       if (endpoint.provider === "slack") await options.slackRegistration.cleanup(endpoint.id, credentialLease);
       await invalidateRuntime(endpoint.id).catch(() => undefined);
+      if (endpoint.provider === "whatsapp") await options.unlinkWhatsApp?.(endpoint).catch(() => undefined);
       if (endpoint.provider === "telegram") {
         await credentialLease.assertOwned();
         const action = await stageTelegramMaintenance(
@@ -571,7 +591,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     ) {
       throw unprocessable("Unsupported chat endpoint setup action");
     }
-    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
+    // WhatsApp events arrive from the sidecar on the private network, so it needs no public URL.
+    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && endpoint.provider !== "whatsapp" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
       throw unprocessable(
         `A public HTTPS Paperclip URL is required before connecting ${PROVIDER_LABELS[endpoint.provider]}`,
       );
@@ -960,6 +981,14 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       intakeAfter: Date.parse(String((endpoint.setup as InternalSetupState).photonIntakeAfter ?? endpoint.setup.testStartedAt ?? endpoint.createdAt.toISOString())),
       credentials: { allocation: credentials.allocation === "shared" ? "shared" : "dedicated", projectId: credentials.projectId, lineId: credentials.lineId, projectSecret: credentials.projectSecret, phoneNumber: endpoint.botExternalId! },
     };
+    if (endpoint.provider === "whatsapp") {
+      if (!endpoint.botExternalId) throw conflict("Link WhatsApp before starting this channel");
+      return {
+        provider: "whatsapp",
+        userName,
+        credentials: { accountId: endpoint.publicId, phoneNumber: endpoint.botExternalId },
+      };
+    }
     if (endpoint.provider === "slack")
       return slackRuntimeConfig(endpoint, userName, credentials);
     if (endpoint.provider === "telegram")

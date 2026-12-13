@@ -1,3 +1,5 @@
+import { databaseConnectionService } from "../services/customer-platform/connections.js";
+import { conversationAgentId, endpointServingAgentIds } from "../services/chat-channels/customer-agent.js";
 import { guardSlackFixtureNetwork } from "./helpers/slack-cloud/transport.js";
 import { chatHistoryActionBlocks } from "./helpers/chat-history-proof.js";
 import type { NativeExecutionInput, NativeSession, NativeSessionBackend, PrpEvent } from "../vendor/paperclip-runner/index.js";
@@ -1381,6 +1383,190 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await coordinator.stop(); vi.useRealTimers();
       await retirePublicationFixture(context.service, context.endpoint.id);
     }
+  });
+
+  it("configures a WhatsApp channel once its number is linked, and only with its own account", async () => {
+    const fixture = await seedCompany();
+    const saved = { url: process.env.PAPERCLIP_WHATSAPP_SIDECAR_URL, secret: process.env.PAPERCLIP_WHATSAPP_SIDECAR_SECRET };
+    process.env.PAPERCLIP_WHATSAPP_SIDECAR_URL = "http://whatsapp-sidecar.test:8787";
+    process.env.PAPERCLIP_WHATSAPP_SIDECAR_SECRET = "s".repeat(40);
+    const seen: string[] = [];
+    const sidecarFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      seen.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (url.hostname !== "whatsapp-sidecar.test") return fakeSlackFetch()(input as never, init as never);
+      if (url.pathname.endsWith("/status")) return new Response(JSON.stringify({ state: "linked", me: "201500000001" }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof globalThis.fetch;
+    try {
+      const { service } = createService(new FakeChatSdkRuntime(), sidecarFetch);
+      const endpoint = await service.create(fixture.companyId, { provider: "whatsapp", assignedAgentId: fixture.assignedAgentId, name: "WhatsApp" }, "owner-user");
+      const other = await service.create(fixture.companyId, { provider: "whatsapp", assignedAgentId: fixture.assignedAgentId, name: "Other WhatsApp" }, "owner-user");
+      // Another channel's sidecar account is refused.
+      await expect(service.configure(endpoint.id, { action: "configure", credentials: { accountId: other.publicId } }, "owner-user"))
+        .rejects.toMatchObject({ status: 422 });
+      // The link-status step configures the channel with its own account once the number is linked.
+      const view = await service.whatsAppLinkStatus(endpoint.id, "owner-user");
+      expect(view.state).toBe("linked");
+      expect(seen).toContain(`GET /accounts/${endpoint.publicId}/status`);
+      // Once linked, the stored pre-approved numbers go to the sidecar (hidden-id senders resolve to them).
+      expect(seen).toContain(`POST /accounts/${endpoint.publicId}/known-phones`);
+      const [row] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id));
+      expect(row!.botExternalId).toBe("201500000001");
+      expect(["verifying", "active"]).toContain(row!.status);
+    } finally {
+      if (saved.url === undefined) delete process.env.PAPERCLIP_WHATSAPP_SIDECAR_URL; else process.env.PAPERCLIP_WHATSAPP_SIDECAR_URL = saved.url;
+      if (saved.secret === undefined) delete process.env.PAPERCLIP_WHATSAPP_SIDECAR_SECRET; else process.env.PAPERCLIP_WHATSAPP_SIDECAR_SECRET = saved.secret;
+    }
+  });
+
+  it("introduces a client for a WhatsApp group, refreshes its guidance, and pre-approves Telegram people", async () => {
+    const fixture = await seedCompany();
+    const { service } = createService(new FakeChatSdkRuntime());
+    const endpoint = await service.create(fixture.companyId, { provider: "whatsapp", assignedAgentId: fixture.assignedAgentId, name: "WhatsApp" }, "owner-user");
+    const [group] = await db.insert(chatEndpointResources).values({
+      companyId: fixture.companyId, endpointId: endpoint.id, type: "group_chat", providerResourceId: "120363025246125486@g.us",
+      label: "Academy X support", availability: "available", enabled: false,
+    }).returning();
+    // A direct-message resource is never a client group.
+    await db.insert(chatEndpointResources).values({
+      companyId: fixture.companyId, endpointId: endpoint.id, type: "direct_message", providerResourceId: "dm", label: "DM", availability: "available", enabled: true,
+    });
+    expect((await service.chatClientGroups(endpoint.id)).groups.map((g) => g.resourceId)).toEqual([group!.id]);
+
+    const set = await service.setChatClientGroup(endpoint.id, group!.id, { client: { academyName: "Academy X", academyId: "42" } }, "owner-user");
+    expect(set.client).toMatchObject({ academyName: "Academy X", academyId: "42", introducedByUserId: "owner-user", source: "paperclip" });
+    const [stored] = await db.select().from(chatEndpointResources).where(eq(chatEndpointResources.id, group!.id));
+    expect(stored!.enabled).toBe(true);
+    expect(stored!.metadata).toMatchObject({ clientGroup: { academyName: "Academy X", academyId: "42" } });
+    const activity = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), eq(activityLog.action, "chat_client_group.set")));
+    expect(activity).toHaveLength(1);
+
+    const cleared = await service.setChatClientGroup(endpoint.id, group!.id, { client: null }, "owner-user");
+    expect(cleared.client).toBeNull();
+    const telegram = await service.create(fixture.companyId, { provider: "telegram", assignedAgentId: fixture.assignedAgentId, name: "Telegram" }, "owner-user");
+    const replaced = await service.replaceTelegramKnownPeople(telegram.id, { people: [{ username: "@Lead_Dev", paperclipUserId: "owner-user" }] }, "owner-user");
+    expect(replaced.people).toEqual([{ username: "lead_dev", paperclipUserId: "owner-user" }]);
+    expect((await service.telegramKnownPeople(telegram.id)).people).toEqual([{ username: "lead_dev", paperclipUserId: "owner-user" }]);
+    await expect(service.replaceTelegramKnownPeople(telegram.id, { people: [{ username: "outsider", paperclipUserId: "nobody-here" }] }, "owner-user"))
+      .rejects.toMatchObject({ status: 422 });
+  });
+
+  it("routes a client group's customers to a restricted customer agent, and keeps server and database secrets out of responses and activity", async () => {
+    const fixture = await seedCompany();
+    const { service } = createService(new FakeChatSdkRuntime());
+    const endpoint = await service.create(fixture.companyId, { provider: "whatsapp", assignedAgentId: fixture.assignedAgentId, name: "WhatsApp" }, "owner-user");
+    const customerAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: customerAgentId, companyId: fixture.companyId, name: "Customer Support", role: "general", status: "idle", adapterType: "claude_local",
+      adapterConfig: { engine: "cli", model: "claude-sonnet-5-5", restrictedTools: { allow: ["academy_info", "file_customer_request"] } },
+      runtimeConfig: {}, permissions: {},
+    });
+    // Customer runs skip the sandbox only for a restricted agent, so nothing else can be the customer agent.
+    await expect(service.update(endpoint.id, { customerAgentId: fixture.replacementAgentId }, "owner-user")).rejects.toMatchObject({ status: 422 });
+    const updated = await service.update(endpoint.id, { customerAgentId }, "owner-user");
+    expect(updated.setup?.customerAgentId).toBe(customerAgentId);
+    const [stored] = await readChatEndpointsById(endpoint.id);
+    expect(conversationAgentId(stored!, { clientGroup: true, customerSender: true, isDirectMessage: false })).toBe(customerAgentId);
+    expect(conversationAgentId(stored!, { clientGroup: false, customerSender: false, isDirectMessage: true })).toBe(fixture.assignedAgentId);
+    expect(endpointServingAgentIds(stored!)).toEqual([fixture.assignedAgentId, customerAgentId]);
+
+    const password = `pw-${randomUUID()}`;
+    const jumpFingerprint = `SHA256:${"J".repeat(43)}`;
+    const fingerprint = `SHA256:${"Q".repeat(43)}`;
+    type Push = {
+      version: number;
+      servers: Array<{ id: string; privateKey: string; hostKeyFingerprint: string | null; viaServerId: string | null }>;
+      databases: Array<{ id: string; serverId: string | null; password: string }>;
+    };
+    const pushes: Push[] = [];
+    const presented = new Map<string, string>();
+    const sidecar = {
+      pushConfig: vi.fn(async (payload: Push) => { pushes.push(payload); return { applied: true, version: payload.version }; }),
+      testServer: vi.fn(async (serverId: string) => ({ ok: true as const, hostKeyFingerprint: presented.get(serverId) ?? null, pinned: false })),
+      testDatabase: vi.fn(async () => ({ ok: true as const, serverVersion: "8.0.36", databaseCount: 3596 })),
+      clearConfig: vi.fn(async () => undefined),
+      query: vi.fn(), schema: vi.fn(), databases: vi.fn(),
+    };
+    const connections = databaseConnectionService(db, { sidecar: sidecar as never });
+    const { servers } = connections;
+
+    // Servers: a jump server and a server reached through it. Loops are refused.
+    const jump = await servers.create(fixture.companyId, { name: "Bastion", host: "bastion.example.com", username: "tunnel", generateKey: true }, "owner-user");
+    const inner = await servers.create(fixture.companyId, { name: "DB host", host: "10.0.0.2", username: "tunnel", viaServerId: jump.id, generateKey: true }, "owner-user");
+    expect(jump.privateKey).toMatchObject({ saved: true, publicKey: expect.stringMatching(/^ssh-ed25519 /) });
+    await expect(servers.update(fixture.companyId, jump.id, { viaServerId: inner.id }, "owner-user")).rejects.toMatchObject({ status: 422 });
+    await expect(servers.update(fixture.companyId, inner.id, { viaServerId: inner.id }, "owner-user")).rejects.toMatchObject({ status: 422 });
+
+    // Databases: two on the inner server, reached through the jump.
+    const osarh = await connections.create(fixture.companyId, { name: "OSARH", serverId: inner.id, host: "10.0.0.5", user: "readonly", centralDatabase: "platform", password, staffAgentIds: [fixture.assignedAgentId] }, "owner-user");
+    const reporting = await connections.create(fixture.companyId, { name: "Reporting", serverId: inner.id, host: "10.0.0.6", user: "readonly", centralDatabase: "reporting", password }, "owner-user");
+    for (const value of [jump, inner, osarh, reporting, await connections.list(fixture.companyId), await servers.list(fixture.companyId)]) {
+      expect(JSON.stringify(value)).not.toContain(password);
+      expect(JSON.stringify(value)).not.toContain("PRIVATE KEY");
+    }
+    // The push carries every server and database; decrypted secrets travel only there.
+    const lastPush = () => pushes.at(-1)!;
+    const ours = (push: Push) => ({
+      servers: push.servers.filter((server) => [jump.id, inner.id].includes(server.id)),
+      databases: push.databases.filter((database) => [osarh.id, reporting.id].includes(database.id)),
+    });
+    expect(ours(lastPush()).servers).toHaveLength(2);
+    expect(ours(lastPush()).databases).toHaveLength(2);
+    expect(ours(lastPush()).databases.every((database) => database.serverId === inner.id && database.password === password)).toBe(true);
+    expect(lastPush().servers.find((server) => server.id === inner.id)!.viaServerId).toBe(jump.id);
+    expect(ours(lastPush()).servers.every((server) => server.privateKey.includes("BEGIN OPENSSH PRIVATE KEY"))).toBe(true);
+    expect(pushes.every((push, index) => index === 0 || push.version > pushes[index - 1]!.version)).toBe(true);
+
+    // A server in use cannot be removed.
+    await expect(servers.remove(fixture.companyId, inner.id, "owner-user")).rejects.toMatchObject({ status: 409 });
+    await expect(servers.remove(fixture.companyId, jump.id, "owner-user")).rejects.toMatchObject({ status: 409 });
+
+    // No pins yet: a test shows each key; queries stay refused until an admin pins exactly that key, at each hop.
+    presented.set(jump.id, jumpFingerprint);
+    presented.set(inner.id, fingerprint);
+    expect(await servers.test(fixture.companyId, jump.id, "owner-user")).toMatchObject({ ok: true, needsPin: true, hostKeyFingerprint: jumpFingerprint });
+    await expect(servers.pinHostKey(fixture.companyId, jump.id, `SHA256:${"Z".repeat(43)}`, "owner-user")).rejects.toMatchObject({ status: 422 });
+    await servers.pinHostKey(fixture.companyId, jump.id, jumpFingerprint, "owner-user");
+    await servers.test(fixture.companyId, inner.id, "owner-user");
+    expect((await connections.test(fixture.companyId, osarh.id, "owner-user")).ok).toBe(true);
+    await expect(connections.readyDatabase(fixture.companyId, osarh.id)).rejects.toMatchObject({ status: 422 });
+    const pinned = await servers.pinHostKey(fixture.companyId, inner.id, fingerprint, "owner-user");
+    expect(pinned).toMatchObject({ status: "ready", hostKey: { pinnedFingerprint: fingerprint } });
+    expect(lastPush().servers.find((server) => server.id === inner.id)!.hostKeyFingerprint).toBe(fingerprint);
+    expect(lastPush().servers.find((server) => server.id === jump.id)!.hostKeyFingerprint).toBe(jumpFingerprint);
+    expect((await connections.readyDatabase(fixture.companyId, osarh.id)).id).toBe(osarh.id);
+
+    // Staff tools respect each database's allow list.
+    await connections.test(fixture.companyId, reporting.id, "owner-user");
+    expect((await connections.staffDatabases(fixture.companyId, fixture.assignedAgentId)).map((database) => database.name)).toEqual(["OSARH"]);
+    expect((await connections.resolveStaffDatabase(fixture.companyId, fixture.assignedAgentId, undefined)).id).toBe(osarh.id);
+    await expect(connections.resolveStaffDatabase(fixture.companyId, fixture.assignedAgentId, "Reporting")).rejects.toMatchObject({ status: 422 });
+    expect(await connections.staffDatabases(fixture.companyId, fixture.replacementAgentId)).toEqual([]);
+
+    // The academy data source: unset until chosen, and a source cannot be removed.
+    expect(await connections.academyDataSourceId(fixture.companyId)).toBeNull();
+    await connections.setAcademyDataSource(fixture.companyId, osarh.id, "owner-user");
+    expect((await connections.list(fixture.companyId)).academyDataSourceId).toBe(osarh.id);
+    await expect(connections.remove(fixture.companyId, osarh.id, "owner-user")).rejects.toMatchObject({ status: 409 });
+
+    const activity = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), inArray(activityLog.entityType, ["database_connection", "database_server", "company"])));
+    expect(activity.map((row) => row.action)).toEqual(expect.arrayContaining([
+      "database_server.created", "database_server.tested", "database_server.host_key_pinned",
+      "database_connection.created", "database_connection.tested", "database_connection.academy_data_source_set",
+    ]));
+    expect(JSON.stringify(activity.map((row) => row.details))).not.toContain(password);
+    expect(JSON.stringify(activity.map((row) => row.details))).not.toContain("PRIVATE KEY");
+
+    // Removing in order: databases, then the inner server, then the jump server.
+    await connections.setAcademyDataSource(fixture.companyId, null, "owner-user");
+    await connections.remove(fixture.companyId, osarh.id, "owner-user");
+    await connections.remove(fixture.companyId, reporting.id, "owner-user");
+    await servers.remove(fixture.companyId, inner.id, "owner-user");
+    await servers.remove(fixture.companyId, jump.id, "owner-user");
+    expect((await connections.list(fixture.companyId)).databases).toEqual([]);
+    expect(await servers.list(fixture.companyId)).toEqual([]);
+    expect(ours(lastPush())).toEqual({ servers: [], databases: [] });
   });
 
   it("retries a colliding company fixture prefix and creates a distinct complete fixture", async () => {
@@ -8538,6 +8724,74 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       } finally {
         await service.shutdown();
       }
+    }
+  });
+
+  it("rolls a Telegram chat over to a new session when its agent changes, without telling the chat", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, service } = await configuredTelegramEndpoint(fixture);
+    try {
+      const thread = makeThread({ channelId: "55115511", id: "telegram:55115511", isDM: true, name: "Rollover customer" });
+      const send = (id: number, text: string) => deliverMessage({
+        callbacks,
+        endpointId: endpoint.id,
+        provider: "telegram",
+        thread: thread.thread,
+        message: makeMessage({ id: String(id), text, userId: "55115511", raw: { message_id: id, chat: { id: 55115511, type: "private", username: "rollover_customer" } } }),
+        trigger: "direct_message",
+      });
+      await send(201, "Hello, I need help with my subscription");
+      const [first] = await readChatConversationsByEndpointId(endpoint.id);
+      expect(first).toBeDefined();
+      const [firstIssue] = await db.select().from(issues).where(eq(issues.id, first!.issueId));
+      expect(firstIssue!.assigneeAgentId).toBe(fixture.assignedAgentId);
+
+      // The channel gets a restricted customer agent; this unlinked person's
+      // direct chat now routes to it. Reassigning the bound task used to fail
+      // with "Agent assignment cannot change while this task is bound".
+      const customerAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: customerAgentId, companyId: fixture.companyId, name: "Customer Support", role: "general", status: "idle", adapterType: "claude_local",
+        adapterConfig: { engine: "cli", model: "claude-sonnet-5-5", restrictedTools: { allow: ["academy_info", "file_customer_request"] } },
+        runtimeConfig: {}, permissions: {},
+      });
+      const [stored] = await readChatEndpointsById(endpoint.id);
+      await db.update(chatEndpoints).set({ setup: { ...(stored!.setup ?? {}), customerAgentId } }).where(eq(chatEndpoints.id, endpoint.id));
+      const publicationsBefore = (await db.select({ id: chatPublications.id }).from(chatPublications).where(eq(chatPublications.conversationId, first!.id))).length;
+
+      await send(202, "Are you still there?");
+
+      const conversations = await readChatConversationsByEndpointId(endpoint.id);
+      expect(conversations).toHaveLength(2);
+      const previous = conversations.find((row) => row.id === first!.id)!;
+      const next = conversations.find((row) => row.id !== first!.id)!;
+      expect(previous.state).toBe("completed");
+      expect(next).toMatchObject({ state: "active", sessionGeneration: first!.sessionGeneration + 1, externalThreadId: first!.externalThreadId });
+      const [cancelled] = await db.select().from(issues).where(eq(issues.id, first!.issueId));
+      expect(cancelled).toMatchObject({ status: "cancelled", assigneeAgentId: fixture.assignedAgentId });
+      const [replacement] = await db.select().from(issues).where(eq(issues.id, next.issueId));
+      expect(replacement).toMatchObject({ assigneeAgentId: customerAgentId, originKind: "chat_channel" });
+      const oldComments = await readIssueCommentsByIssueId(first!.issueId);
+      expect(oldComments.find((comment) => comment.body.startsWith("Superseded: this chat is now handled by Customer Support"))?.authorType).toBe("system");
+      // The message is processed in the new session.
+      expect((await readIssueCommentsByIssueId(next.issueId)).map((comment) => comment.body)).toContain("Are you still there?");
+      // Nothing is published to the chat for the closed session.
+      expect((await db.select({ id: chatPublications.id }).from(chatPublications).where(eq(chatPublications.conversationId, first!.id))).length).toBe(publicationsBefore);
+      // The new session starts with a summary of the earlier one.
+      expect(next.communicationGuidance).toContain("## Earlier sessions of this chat");
+      expect(next.communicationGuidance).toContain("Hello, I need help with my subscription");
+      const rollover = await db.select().from(activityLog).where(and(eq(activityLog.companyId, fixture.companyId), eq(activityLog.action, "chat_conversation.agent_rollover")));
+      expect(rollover).toHaveLength(1);
+
+      // Removing the customer agent rolls back to the channel's agent the same way.
+      await db.update(chatEndpoints).set({ setup: { ...(stored!.setup ?? {}), customerAgentId: null } }).where(eq(chatEndpoints.id, endpoint.id));
+      await send(203, "One more question");
+      const third = (await readChatConversationsByEndpointId(endpoint.id)).find((row) => row.sessionGeneration === first!.sessionGeneration + 2);
+      expect(third).toBeDefined();
+      const [thirdIssue] = await db.select().from(issues).where(eq(issues.id, third!.issueId));
+      expect(thirdIssue!.assigneeAgentId).toBe(fixture.assignedAgentId);
+    } finally {
+      await service.shutdown();
     }
   });
 

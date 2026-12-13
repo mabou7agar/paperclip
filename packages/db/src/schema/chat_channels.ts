@@ -120,7 +120,7 @@ export const chatEndpoints = pgTable(
     check("chat_endpoints_email_policy_check", sql`${table.provider} <> 'agentmail' or (${table.publicationMode} = 'explicit' and ${table.externalExecutionPolicy} = 'agent')`),
     check(
       "chat_endpoints_provider_check",
-      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'speko', 'agentmail', 'imessage-photon')`,
+      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'speko', 'agentmail', 'imessage-photon', 'whatsapp')`,
     ),
     check(
       "chat_endpoints_status_check",
@@ -162,6 +162,9 @@ export const chatEndpoints = pgTable(
     uniqueIndex("chat_endpoints_photon_number_uq")
       .on(table.botExternalId)
       .where(sql`${table.provider} = 'imessage-photon' and ${table.status} <> 'archived' and ${table.botExternalId} is not null`),
+    uniqueIndex("chat_endpoints_whatsapp_number_uq")
+      .on(table.botExternalId)
+      .where(sql`${table.provider} = 'whatsapp' and ${table.status} <> 'archived' and ${table.botExternalId} is not null`),
     uniqueIndex("chat_endpoints_live_discord_bot_external_uq")
       .on(table.provider, table.botExternalId)
       .where(
@@ -286,7 +289,7 @@ export const chatExternalPrincipals = pgTable(
   (table) => [
     check(
       "chat_external_principals_provider_check",
-      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'speko', 'agentmail', 'imessage-photon')`,
+      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'speko', 'agentmail', 'imessage-photon', 'whatsapp')`,
     ),
     check(
       "chat_external_principals_kind_check",
@@ -400,6 +403,10 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    // The quiet-chat sweep reads active conversations by last activity.
+    index("chat_conversations_quiet_close_idx").on(table.lastActivityAt)
+      .where(sql`${table.state} = 'active'`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,
@@ -638,6 +645,8 @@ export const chatMessageLinks = pgTable(
       table.conversationId,
       table.providerMessageId,
     ),
+    // The latest chat message of a conversation (quiet-chat sweep).
+    index("chat_message_links_conversation_created_idx").on(table.conversationId, table.createdAt).concurrently(),
     foreignKey({
       columns: [table.companyId, table.conversationId],
       foreignColumns: [chatConversations.companyId, chatConversations.id],

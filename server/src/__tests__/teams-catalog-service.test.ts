@@ -121,7 +121,7 @@ describe("teamsCatalogService", () => {
     expect(prepared.source.files[".paperclip.yaml"]).toEqual(expect.stringContaining("reportsToExistingAgentSlug: \"engineering-manager\""));
   });
 
-  it.each(["core-exec-team", "product-engineering", "product-design", "content-machine"])(
+  it.each(["core-exec-team", "product-engineering", "product-design", "content-machine", "marketing-studio"])(
     "preserves %s role files and canonical skill references through catalog import",
     async (teamRef) => {
       const svc = teamsCatalogService(testDb as any);

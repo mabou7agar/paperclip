@@ -1,4 +1,8 @@
+import { quietChatCloseMinutes } from "./quiet-close.js";
+import { isRestrictedCustomerAgent } from "../restricted-agents.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
+import { whatsAppCustomerRateLimit, whatsAppUnknownSenderPolicy } from "./whatsapp/customers.js";
+import { supportsChatCommunicationInstructions } from "../chat-communication-guidance.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import { slackSetupState } from "./slack/setup.js";
@@ -35,6 +39,7 @@ import type {
   ChatAdapterCapabilities,
   ChatEndpoint,
   ChatProvider,
+  ChatRoleRouting,
   CreateChatEndpointInput,
   UpdateChatEndpointInput,
 } from "@paperclipai/shared";
@@ -55,6 +60,8 @@ import {
 } from "../activity-log.js";
 
 import type { EndpointRecord } from "./runtime-types.js";
+import { roleRoutingOf } from "./role-routing.js";
+import { activeNonViewerMembers } from "./known-people.js";
 type ChatEndpointsOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities>;
@@ -93,6 +100,7 @@ function providerSetupState(
     case "speko":
       return { step, providerUrl: "https://platform.speko.ai/", webhookUrl } as const;
     case "imessage-photon": return { step, providerUrl: "https://photon.codes/", testStartedAt: endpoint.setup.testStartedAt } as const;
+    case "whatsapp": return { step, providerUrl: "https://web.whatsapp.com/", testStartedAt: endpoint.setup.testStartedAt } as const;
     case "agentmail": return endpoint.setup;
     case "slack": {
       return slackSetupState({ endpoint, webhookUrl, step, assignedAgentName });
@@ -175,6 +183,23 @@ function providerSetupState(
           getWebhookPublicBaseUrl(),
           row.assignedAgentName,
         ),
+        ...(endpoint.provider === "telegram" ? { ownerCardPush: endpoint.setup?.ownerCardPush !== false } : {}),
+        ...(endpoint.provider === "whatsapp"
+          ? {
+              ownerCardPush: endpoint.setup?.ownerCardPush !== false,
+              whatsAppUnknownSenders: whatsAppUnknownSenderPolicy(endpoint),
+              whatsAppCustomerRateLimit: whatsAppCustomerRateLimit(endpoint.setup),
+            }
+          : {}),
+        quietChatCloseMinutes: quietChatCloseMinutes(endpoint.setup) ?? 0,
+        ...(endpoint.provider === "whatsapp" || endpoint.provider === "telegram"
+          ? {
+              answerClientGroups: endpoint.setup?.answerClientGroups !== false,
+              customerAgentId: endpoint.setup?.customerAgentId ?? null,
+              customerRequestAssigneeAgentId: endpoint.setup?.customerRequestAssigneeAgentId ?? null,
+              roleRouting: roleRoutingOf(endpoint.setup),
+            }
+          : {}),
         ...(endpoint.provider === "github"
           ? {
               webhookSecretConfigured: row.credentialSecretRefs.some(
@@ -358,7 +383,7 @@ function providerSetupState(
         // database created before the column default was hardened.
         requireAtMention: input.provider === "slack",
         allowGroupChats: !["microsoft-teams", "speko"].includes(input.provider),
-        allowUnlinkedPeople: !["slack", "imessage-photon", "speko"].includes(input.provider),
+        allowUnlinkedPeople: !["slack", "imessage-photon", "whatsapp", "speko"].includes(input.provider),
         capabilities: CAPABILITIES[input.provider],
         setup: {
           step: "provider_setup",
@@ -406,8 +431,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (existing.endpoint.provider !== "slack") {
-            throw unprocessable("Communication instructions are currently supported for Slack connections");
+          if (!supportsChatCommunicationInstructions(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are not supported for this connection type");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
@@ -452,12 +477,71 @@ function providerSetupState(
           values.allowGroupChats = input.allowGroupChats;
         if (input.allowUnlinkedPeople !== undefined)
           values.allowUnlinkedPeople = input.allowUnlinkedPeople;
+        if (input.ownerCardPush !== undefined) {
+          if (existing.endpoint.provider !== "telegram" && existing.endpoint.provider !== "whatsapp")
+            throw unprocessable("Owner card push only applies to Telegram and WhatsApp connections");
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), ownerCardPush: input.ownerCardPush };
+        }
+        // WhatsApp's unknown-sender policy is the provider-neutral unlinked-people
+        // switch: "client" answers unlinked senders as restricted customers.
+        if (input.whatsAppUnknownSenders !== undefined || input.whatsAppCustomerRateLimit !== undefined) {
+          if (existing.endpoint.provider !== "whatsapp")
+            throw unprocessable("Unknown-sender settings only apply to WhatsApp connections");
+          if (input.whatsAppUnknownSenders !== undefined) {
+            if (input.allowUnlinkedPeople !== undefined && input.allowUnlinkedPeople !== (input.whatsAppUnknownSenders === "client"))
+              throw unprocessable("allowUnlinkedPeople and whatsAppUnknownSenders disagree");
+            values.allowUnlinkedPeople = input.whatsAppUnknownSenders === "client";
+          }
+          if (input.whatsAppCustomerRateLimit !== undefined)
+            values.setup = { ...(values.setup ?? existing.endpoint.setup), whatsAppCustomerRateLimit: input.whatsAppCustomerRateLimit };
+        }
+        if (input.answerClientGroups !== undefined) {
+          if (existing.endpoint.provider !== "whatsapp" && existing.endpoint.provider !== "telegram")
+            throw unprocessable("Client groups only apply to WhatsApp and Telegram connections");
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), answerClientGroups: input.answerClientGroups };
+        }
+        // The customer agent must be a restricted agent limited to the customer
+        // tools: customer runs skip the sandbox only for such an agent.
+        for (const field of ["customerAgentId", "customerRequestAssigneeAgentId"] as const) {
+          const value = input[field];
+          if (value === undefined) continue;
+          if (existing.endpoint.provider !== "whatsapp" && existing.endpoint.provider !== "telegram")
+            throw unprocessable("Customer agents only apply to WhatsApp and Telegram connections");
+          if (value !== null) {
+            const [agent] = await db
+              .select({ id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+              .from(agents)
+              .where(eq(agents.id, value));
+            if (!agent || agent.companyId !== existing.endpoint.companyId) throw unprocessable("Agent not found in this company");
+            if (field === "customerAgentId" && !isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+              throw unprocessable("The customer agent must be a restricted claude_local agent whose tools are limited to account_info, file_customer_request, account_action and ask_database_admin");
+            if (field === "customerAgentId" && value === existing.endpoint.assignedAgentId)
+              throw unprocessable("The customer agent must differ from the channel's assigned agent");
+            if (field === "customerRequestAssigneeAgentId" && isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+              throw unprocessable("Customer requests must go to a team agent, not a restricted one");
+          }
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), [field]: value };
+        }
+        // Role routing: each route and the support group agent must be an agent
+        // the channel already serves; the database administrator a team
+        // (unrestricted) agent of the company; every member an active member.
+        if (input.roleRouting !== undefined) {
+          if (existing.endpoint.provider !== "whatsapp" && existing.endpoint.provider !== "telegram")
+            throw unprocessable("Role routing only applies to WhatsApp and Telegram connections");
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), roleRouting: input.roleRouting === null ? null : await validatedRoleRouting(existing.endpoint, values.setup ?? existing.endpoint.setup, input.roleRouting) };
+        }
+        // Stored on the channel; unset means the default, 0 means off.
+        if (input.quietChatCloseMinutes !== undefined)
+          values.setup = { ...(values.setup ?? existing.endpoint.setup), quietChatCloseMinutes: input.quietChatCloseMinutes ?? 0 };
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
           if ((input.allowDirectMessages === true && !existing.endpoint.allowDirectMessages)
             || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
-            || (input.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)) {
+            || (values.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)
+            || (input.answerClientGroups === true && existing.endpoint.setup?.answerClientGroups === false)
+            || (input.customerAgentId !== undefined && input.customerAgentId !== (existing.endpoint.setup?.customerAgentId ?? null))
+            || input.roleRouting !== undefined) {
             await notifyChatCompanyAuthorityChange(tx, { companyId: existing.endpoint.companyId });
           }
           if (input.executionDefaults !== undefined) {
@@ -487,5 +571,52 @@ function providerSetupState(
     );
     return get(endpointId);
   }
+  /** The role routing to store, after checking every agent and member against the company. */
+  async function validatedRoleRouting(
+    endpoint: EndpointRow,
+    setup: { customerAgentId?: string | null } | null | undefined,
+    input: NonNullable<UpdateChatEndpointInput["roleRouting"]>,
+  ): Promise<ChatRoleRouting> {
+    const companyId = endpoint.companyId;
+    const customerAgentId = typeof setup?.customerAgentId === "string" ? setup.customerAgentId : null;
+    const served = (agentId: string) => agentId === endpoint.assignedAgentId || agentId === customerAgentId;
+    for (const [role, route] of Object.entries(input.routes)) {
+      if (served(route.agentId)) continue;
+      // Any other route must be an active team agent of this company (never a restricted customer agent).
+      const [agent] = await db
+        .select({ companyId: agents.companyId, status: agents.status, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(eq(agents.id, route.agentId));
+      if (!agent || agent.companyId !== companyId || agent.status === "terminated")
+        throw unprocessable(`Route '${role}' must use the channel's assigned agent, its customer agent, or an active agent of this company`);
+      if (isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+        throw unprocessable(`Route '${role}' must use a team agent, not a restricted one`);
+    }
+    if (input.supportGroupAgentId && !served(input.supportGroupAgentId))
+      throw unprocessable("The support group agent must be the channel's assigned agent or its customer agent");
+    if (input.databaseAdminAgentId) {
+      const [agent] = await db
+        .select({ companyId: agents.companyId, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(eq(agents.id, input.databaseAdminAgentId));
+      if (!agent || agent.companyId !== companyId) throw unprocessable("Database administrator agent not found in this company");
+      if (isRestrictedCustomerAgent({ adapterType: agent.adapterType, adapterConfig: agent.adapterConfig as Record<string, unknown> }))
+        throw unprocessable("The database administrator must be a team agent, not a restricted one");
+      if (input.databaseAdminAgentId === customerAgentId) throw unprocessable("The database administrator must differ from the customer agent");
+    }
+    const userIds = [...new Set(Object.keys(input.memberRoles))];
+    if (userIds.length > 0) {
+      const members = await activeNonViewerMembers(db, companyId, userIds);
+      const missing = userIds.filter((userId) => !members.has(userId));
+      if (missing.length > 0) throw unprocessable(`${missing.length} member${missing.length === 1 ? " is" : "s are"} not an active, non-viewer member of this company: ${missing.slice(0, 5).join(", ")}`);
+    }
+    return {
+      memberRoles: { ...input.memberRoles },
+      routes: Object.fromEntries(Object.entries(input.routes).map(([role, route]) => [role, { agentId: route.agentId, mode: "staff" as const }])),
+      supportGroupAgentId: input.supportGroupAgentId ?? null,
+      databaseAdminAgentId: input.databaseAdminAgentId ?? null,
+    };
+  }
+
   return { list, get, create, update };
 }

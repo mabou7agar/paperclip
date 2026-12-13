@@ -22,7 +22,7 @@ export type {
 } from "@paperclipai/shared";
 
 export type ChatProvider =
-  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "agentmail" | "imessage-photon" | "speko";
+  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "agentmail" | "imessage-photon" | "whatsapp" | "speko";
 export type ChatEndpointStatus =
   | "draft"
   | "verifying"
@@ -31,6 +31,17 @@ export type ChatEndpointStatus =
   | "attention"
   | "revoked"
   | "archived";
+
+/** WhatsApp linking state from the server; carries no sidecar address or secret. */
+export interface WhatsAppLinkView {
+  state: "qr" | "pairing_code" | "linked" | "logged_out" | "connecting" | "paused";
+  qrPngDataUrl?: string;
+  qrIssuedAt?: string;
+  code?: string;
+  linkedAs?: string;
+  lastError?: string;
+  endpointStatus: ChatEndpointStatus;
+}
 
 export type ChatEndpointSetupAction =
   "configure" | "verify" | "pause" | "resume" | "reconnect" | "remove";
@@ -159,6 +170,21 @@ export interface ChatEndpoint {
       slashCommands: ChatCallbackSurfaceState;
     };
     callbacksNeedUpdate?: boolean;
+    /** Telegram and WhatsApp: owner cards are pushed to the linked owner's DM. */
+    ownerCardPush?: boolean;
+    /** WhatsApp: ignore unlinked senders, or answer them as customers. */
+    whatsAppUnknownSenders?: import("@paperclipai/shared").WhatsAppUnknownSenderPolicy;
+    whatsAppCustomerRateLimit?: import("@paperclipai/shared").WhatsAppCustomerRateLimit;
+    /** WhatsApp and Telegram: unlinked people in client groups are answered as the client's customers. */
+    answerClientGroups?: boolean;
+    /** WhatsApp and Telegram: the restricted agent that answers customers. */
+    customerAgentId?: string | null;
+    /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
+    customerRequestAssigneeAgentId?: string | null;
+    /** WhatsApp and Telegram: role routing (member roles, staff routes, support group and database administrator agents). */
+    roleRouting?: import("@paperclipai/shared").ChatRoleRouting | null;
+    /** Minutes after which a quiet chat closes silently; 0 means off. */
+    quietChatCloseMinutes?: number;
   };
 }
 
@@ -199,6 +225,11 @@ function rows<T>(response: ListResponse<T>): T[] {
 }
 
 export const chatEndpointsApi = {
+  /** The Chats view: one row per chat (group, thread or direct contact). */
+  listChats: (companyId: string) =>
+    api.get<import("@paperclipai/shared").ChatSummaryRow[]>(`/companies/${companyId}/chats`),
+  chatDetail: (companyId: string, chatKey: string) =>
+    api.get<import("@paperclipai/shared").ChatDetail>(`/companies/${companyId}/chats/${encodeURIComponent(chatKey)}`),
   list: async (companyId: string) =>
     rows(
       await api.get<ListResponse<ChatEndpoint>>(
@@ -236,6 +267,16 @@ export const chatEndpointsApi = {
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/slack/resume`, {}),
   inspectPhoton: (endpointId: string, input: { projectId: string; projectSecret: string }) =>
     api.post<PhotonProjectInspection>(`/chat-endpoints/${endpointId}/photon/inspect`, input),
+  startWhatsAppLink: (endpointId: string, input: { mode: "qr" } | { mode: "code"; phone: string }) =>
+    api.post<WhatsAppLinkView>(`/chat-endpoints/${endpointId}/whatsapp/link`, input),
+  whatsAppLinkStatus: (endpointId: string) =>
+    api.get<WhatsAppLinkView>(`/chat-endpoints/${endpointId}/whatsapp/link-status`),
+  unlinkWhatsApp: (endpointId: string) =>
+    api.post<WhatsAppLinkView>(`/chat-endpoints/${endpointId}/whatsapp/unlink`, {}),
+  clientGroups: (endpointId: string) =>
+    api.get<{ groups: import("@paperclipai/shared").ChatClientGroup[] }>(`/chat-endpoints/${endpointId}/client-groups`),
+  setClientGroup: (endpointId: string, resourceId: string, client: { academyName: string; academyId: string } | null) =>
+    api.put<import("@paperclipai/shared").ChatClientGroup>(`/chat-endpoints/${endpointId}/client-groups/${resourceId}`, { client }),
   generateSetupSecret: (endpointId: string) =>
     api.post<ChatEndpointSetupSecret>(
       `/chat-endpoints/${endpointId}/setup-secret`,

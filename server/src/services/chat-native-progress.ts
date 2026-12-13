@@ -1,3 +1,4 @@
+import { isCustomerChatConversation } from "./chat-channels/customer-agent.js";
 import { and, asc, desc, eq, gt, gte, inArray, like, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -173,6 +174,8 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
     for (const row of rows) {
       options.signal?.throwIfAborted();
       if (inserted >= input.limit) break;
+      // Customers never see run progress.
+      if (await isCustomerChatConversation(db as never, { companyId: row.companyId, conversationId: row.conversationId, agentId: row.agentId })) continue;
       const result = await db.transaction(async (tx) => {
         // Keep the normal issue -> run order used by native finalization. The
         // publication insert takes an issue FK lock, so locking the run first

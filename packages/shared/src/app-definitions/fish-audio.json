@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "slug": "fish-audio",
+  "name": "Fish Audio",
+  "description": "Make voice-overs, clone voices with permission, and turn speech into text.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/fish-audio.svg"
+  },
+  "urlPatterns": [
+    "https://api.fish.audio/mcp*"
+  ],
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "customer",
+        "dcr"
+      ],
+      "whenToUse": "Use the provider-hosted connection for the quickest setup.",
+      "defaults": {
+        "serverUrl": "https://api.fish.audio/mcp",
+        "authorizationEndpoint": "https://fish.audio/oauth/authorize",
+        "tokenEndpoint": "https://api.fish.audio/oauth/token",
+        "scopesHint": [
+          "mcp"
+        ]
+      },
+      "guidanceMd": "Connect Fish Audio for voice-overs, sound effects and transcripts. Paperclip registers its own OAuth client with Fish Audio; no developer-console setup is needed. Recordings use the credits of the Fish Audio team you pick when you sign in.",
+      "riskTier": "S2",
+      "label": "Sign in with Fish Audio",
+      "consoleLinks": {
+        "docs": "https://docs.fish.audio"
+      },
+      "warnings": [
+        "Recording speech spends Fish Audio credits.",
+        "Clone a voice only with the speaker's permission."
+      ]
+    }
+  ],
+  "docsUrl": "https://docs.fish.audio"
+}

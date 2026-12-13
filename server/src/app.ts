@@ -1,3 +1,4 @@
+import { runnerRecoveryPolicyRoutes } from "./routes/runner-recovery-policies.js";
 import { connectionCapacityRecoveryService } from "./services/connection-capacity-recovery.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
@@ -56,6 +57,14 @@ import { phaseRoutingRoutes } from "./routes/phase-routing.js";
 import { monitoringRoutes } from "./routes/monitoring.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
+import { supportToolRoutes } from "./routes/support-tools.js";
+import { databaseConnectionRoutes, customerDbSidecarCallbackRoutes } from "./routes/database-connections.js";
+import { databaseConnectionService } from "./services/customer-platform/connections.js";
+import { customerDbQueryService } from "./services/customer-platform/queries.js";
+import { customerRequestService } from "./services/customer-platform/customer-requests.js";
+import { platformApiConnectionService } from "./services/customer-platform/platform-api.js";
+import { accountActionService } from "./services/customer-platform/account-actions.js";
+import { optionalCustomerDbSidecarConfig } from "./services/customer-platform/sidecar-config.js";
 import { emailChannelService } from "./services/email-channels.js";
 import { emailRoutes, emailWebhookRoutes } from "./routes/email.js";
 import { toolActionDeliveryService } from "./services/tool-action-delivery.js";
@@ -644,6 +653,16 @@ export async function createApp(
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
   });
   app.use(chatWebhookRoutes(chatChannels));
+  // Read-only customer databases: server and database settings (encrypted
+  // secrets), the database sidecar's signed "push again" callback, and the
+  // customer and staff tools agents reach over MCP.
+  const databaseConnections = databaseConnectionService(db);
+  const customerDbQueries = customerDbQueryService(db, { connections: databaseConnections });
+  const platformApiConnection = platformApiConnectionService(db);
+  const customerRequests = customerRequestService(db, { heartbeat: connectionIntentHeartbeat, platformApi: platformApiConnection });
+  const accountActions = accountActionService(db, { connections: databaseConnections, queries: customerDbQueries, platformApi: platformApiConnection });
+  app.use(customerDbSidecarCallbackRoutes({ connections: databaseConnections }));
+  if (optionalCustomerDbSidecarConfig()) void databaseConnections.pushAll("startup");
   // The instance validates single-use registration state and its trusted
   // current origin. These exact callback routes are the public setup returns.
   app.get("/api/chat-github/manifest/callback", async (req, res) => {
@@ -798,6 +817,8 @@ export async function createApp(
   api.use(assetRoutes(db, opts.storageService));
   api.use(agentProfileAvatarRoutes(db, opts.storageService));
   api.use(projectToolRoutes(db));
+  api.use(supportToolRoutes(db, { connections: databaseConnections, queries: customerDbQueries, customerRequests, accountActions, platformApi: platformApiConnection }));
+  api.use(databaseConnectionRoutes(db, { connections: databaseConnections, platformApi: platformApiConnection }));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(caseRoutes(db, opts.storageService));
@@ -915,6 +936,7 @@ export async function createApp(
   api.use(fastResponseRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
   api.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
+  api.use(runnerRecoveryPolicyRoutes(db));
   api.use(phaseRoutingRoutes(db, async (companyId, scope) => {
     if (!scope) await notifyDeliveryWork(db, DELIVERY_QUEUES.providerApiQuotaHealth, companyId);
     return connectionCapacityRecoveryService(db, connectionIntentHeartbeat.retryScheduledRetryNow)

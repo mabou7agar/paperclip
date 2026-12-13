@@ -1,3 +1,4 @@
+import { academyDataSourceSchema, platformApiConnectionSchema, createDatabaseConnectionSchema, createServerSchema, pinHostKeySchema, updateDatabaseConnectionSchema, updateServerSchema } from "../services/customer-platform/schemas.js";
 import { monitoringPolicySchema } from "@paperclipai/shared";
 import { quotaRecoveryRequestSchema, usageHealthPolicySchema, usageHealthQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -344,6 +345,10 @@ import {
   inspectPhotonProjectSchema,
   photonProjectIdSchema,
   photonLineIdSchema,
+  whatsAppLinkSchema,
+  whatsAppKnownPeopleSchema,
+  telegramKnownPeopleSchema,
+  setChatClientGroupSchema,
   publishChatPublicationSchema,
   resolveChatActionSchema,
   resolveChatPublicationSchema,
@@ -1384,6 +1389,8 @@ const RUNTIME_TOOLS_OPERATIONS = new Set([
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
+  // Signed with the database sidecar's secret (HMAC v1); carries no data.
+  "POST /api/osarh-db-sidecar/config-request",
   "GET /api/agent-avatars/{version}/{palette}/{file}",
   "GET /api/health",
   "GET /api/liveness",
@@ -1701,7 +1708,8 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
-  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
+  if (key === "POST /api/mcp/project-tools" || key === "POST /api/mcp/customer-tools" || key === "POST /api/mcp/database-tools"
+      || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -2709,6 +2717,324 @@ registry.registerPath({
     502: { description: "Photon returned an invalid response; inspect provider health" },
     503: { description: "Photon temporarily unavailable; retry later" },
   },
+});
+
+const whatsAppLinkViewSchema = z.object({
+  state: z.enum(["qr", "pairing_code", "linked", "logged_out", "connecting", "paused"]),
+  qrPngDataUrl: z.string().optional(),
+  qrIssuedAt: z.string().datetime().optional(),
+  code: z.string().optional(),
+  linkedAs: z.string().optional(),
+  lastError: z.string().optional(),
+  endpointStatus: z.enum(["draft", "verifying", "active", "paused", "attention", "revoked", "archived"]),
+}).strict();
+const whatsAppErrorResponses = {
+  401: r.unauthorized,
+  403: r.forbidden,
+  404: r.notFound,
+  409: r.conflict,
+  422: r.unprocessable,
+  502: { description: "The WhatsApp service refused Paperclip's signature or answered invalidly" },
+  503: { description: "WhatsApp is not configured on this instance or its service is unavailable; retry later" },
+};
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/whatsapp/link",
+  tags: ["chat-channels"],
+  summary: "Start or restart linking a WhatsApp number to this channel",
+  description:
+    "Requires connection-management access. `qr` returns a QR code image that WhatsApp refreshes about every 20 seconds; `code` asks WhatsApp for a pairing code for `phone`. Poll the link status until the phone is linked. Responses are not cached.",
+  request: {
+    params: z.object({ endpointId: z.string().uuid() }),
+    body: jsonBody(whatsAppLinkSchema),
+  },
+  responses: { 200: r.ok(whatsAppLinkViewSchema), 400: r.badRequest, ...whatsAppErrorResponses },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/whatsapp/link-status",
+  tags: ["chat-channels"],
+  summary: "Read WhatsApp linking state; finishes channel setup once the phone is linked",
+  description:
+    "Requires connection-management access. The first read that sees a linked number verifies it and moves the channel to its test step, exactly like the provider setup action. A logout seen on a live channel moves it to attention. Never returns the WhatsApp service address or secret.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(whatsAppLinkViewSchema), ...whatsAppErrorResponses },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/whatsapp/unlink",
+  tags: ["chat-channels"],
+  summary: "Log the linked WhatsApp number out of this channel",
+  description:
+    "Requires connection-management access. Logs the number out of WhatsApp, deletes its saved login, forgets the number, and moves a live channel to attention until a number (the same or a different one) is linked again.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(whatsAppLinkViewSchema), ...whatsAppErrorResponses },
+});
+
+const whatsAppKnownPeopleResponseSchema = z.object({
+  people: z.array(z.object({ phone: z.string().optional(), username: z.string().optional(), paperclipUserId: z.string() }).strict()),
+}).strict();
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/whatsapp/known-people",
+  tags: ["chat-channels"],
+  summary: "List the WhatsApp numbers pre-approved for this channel",
+  description: "Requires connection-management access; people only. Each entry maps a number (E.164 digits) to a Paperclip user.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(whatsAppKnownPeopleResponseSchema), ...whatsAppErrorResponses },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "put",
+  path: "/api/chat-endpoints/{endpointId}/whatsapp/known-people",
+  tags: ["chat-channels"],
+  summary: "Replace the WhatsApp numbers pre-approved for this channel",
+  description:
+    "Requires connection-management access; people only. At most 500 entries; every user must be an active member of the company. The first message from a listed number links it to its user (a normal identity link) and is handled as that user. A link an admin removed is not recreated.",
+  request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(whatsAppKnownPeopleSchema) },
+  responses: { 200: r.ok(whatsAppKnownPeopleResponseSchema), 400: r.badRequest, ...whatsAppErrorResponses },
+});
+
+const lastTestSchema = z.object({ at: z.string().nullable(), status: z.string().nullable(), message: z.string().nullable() });
+const databaseServerViewSchema = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  name: z.string(),
+  host: z.string(),
+  port: z.number().int(),
+  username: z.string(),
+  viaServerId: z.string().uuid().nullable(),
+  notes: z.string().nullable(),
+  enabled: z.boolean(),
+  privateKey: z.object({ saved: z.boolean(), publicKey: z.string().nullable(), fingerprint: z.string().nullable() }),
+  hostKey: z.object({ pinnedFingerprint: z.string().nullable(), pinnedAt: z.string().nullable(), observedFingerprint: z.string().nullable(), needsConfirmation: z.boolean() }),
+  status: z.enum(["draft", "ready", "error"]),
+  revision: z.number().int(),
+  lastTest: lastTestSchema,
+  usedBy: z.object({ databases: z.number().int(), servers: z.number().int() }),
+  updatedAt: z.string(),
+});
+const databaseConnectionViewSchema = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  provider: z.literal("osarh_mysql"),
+  engine: z.enum(["mysql"]),
+  name: z.string(),
+  serverId: z.string().uuid().nullable(),
+  host: z.string(),
+  port: z.number().int(),
+  user: z.string(),
+  centralDatabase: z.string(),
+  tenantDatabasePattern: z.string(),
+  tenantLookupSql: z.string(),
+  statementTimeoutMs: z.number().int(),
+  maxRows: z.number().int(),
+  staffAgentIds: z.array(z.string().uuid()),
+  password: z.object({ saved: z.boolean() }),
+  enabled: z.boolean(),
+  academyDataSource: z.boolean(),
+  status: z.enum(["draft", "ready", "error"]),
+  revision: z.number().int(),
+  lastTest: lastTestSchema,
+  updatedAt: z.string(),
+});
+const databaseCompanyParams = z.object({ companyId: z.string().uuid() });
+const localizedTextSchema = z.object({ en: z.string(), ar: z.string() });
+const platformProfileSchema = z.object({
+  settingsPath: z.string().nullable(),
+  timestampHeader: z.string(),
+  signatureHeader: z.string(),
+  actorSource: z.string(),
+  accountNoun: localizedTextSchema,
+  actions: z.array(z.object({ id: z.string(), label: localizedTextSchema, warnings: z.object({ on: localizedTextSchema.optional(), off: localizedTextSchema.optional() }).optional() })),
+  ownerLookupSql: z.string().nullable(),
+  infoTopics: z.array(z.object({ id: z.string(), description: z.string(), queries: z.array(z.object({ name: z.string(), scope: z.enum(["central", "tenant"]), sql: z.string() })) })),
+  accountLookupSql: z.string().nullable(),
+  staffApproval: z.object({ enabled: z.boolean(), roles: z.array(z.string()) }),
+  planChanges: z.object({ enabled: z.boolean(), basePath: z.string().nullable() }),
+  mailLookup: z.object({ messagesSql: z.string(), blocksSql: z.string().nullable() }).nullable(),
+});
+const platformApiConnectionViewSchema = z.object({
+  configured: z.boolean(),
+  baseUrl: z.string().nullable(),
+  token: z.object({ saved: z.boolean() }),
+  signingSecret: z.object({ saved: z.boolean() }),
+  testAccountId: z.string().nullable(),
+  defaultCountryCode: z.string(),
+  profile: platformProfileSchema,
+  lastTest: lastTestSchema,
+  updatedAt: z.string().nullable(),
+});
+const databaseServerParams = z.object({ companyId: z.string().uuid(), serverId: z.string().uuid() });
+const databaseConnectionParams = z.object({ companyId: z.string().uuid(), databaseId: z.string().uuid() });
+const databaseConnectionNote = "Requires connection-management access; people only. Secret values (a server's SSH private key, a database password) are stored encrypted as company secrets and never returned: a saved secret shows as saved, a generated key only by its public half.";
+const serverTestResultSchema = z.object({ ok: z.boolean(), code: z.string(), message: z.string(), hostKeyFingerprint: z.string().nullable(), needsPin: z.boolean(), failedServerId: z.string().uuid().nullable() });
+const databaseTestResultSchema = z.object({ ok: z.boolean(), code: z.string(), message: z.string(), serverVersion: z.string().nullable(), databaseCount: z.number().int().nullable(), failedServerId: z.string().uuid().nullable() });
+
+const databaseRoutes: Array<{
+  method: "get" | "post" | "patch" | "put" | "delete";
+  path: string;
+  action: "connections:read" | "connections:configure";
+  summary: string;
+  description?: string;
+  params: z.ZodTypeAny;
+  body?: z.ZodTypeAny;
+  ok: z.ZodTypeAny;
+  status?: 200 | 201;
+  errors: Record<number, unknown>;
+}> = [
+  { method: "get", path: "/api/companies/{companyId}/database-servers", action: "connections:read", summary: "List the company's servers used to reach external databases",
+    params: databaseCompanyParams, ok: z.object({ servers: z.array(databaseServerViewSchema), sidecarConfigured: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers", action: "connections:configure", summary: "Add a server",
+    description: "generateKey creates an ed25519 key pair (only the public half is returned); paste privateKey to use an existing key. viaServerId reaches the server through one other server (one jump; loops are refused).",
+    params: databaseCompanyParams, body: createServerSchema, ok: databaseServerViewSchema, status: 201, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable } },
+  { method: "patch", path: "/api/companies/{companyId}/database-servers/{serverId}", action: "connections:configure", summary: "Change a server",
+    description: "Changing the host, port or jump server clears the pinned host key.",
+    params: databaseServerParams, body: updateServerSchema, ok: databaseServerViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/database-servers/{serverId}", action: "connections:configure", summary: "Remove a server and its key",
+    description: "Refused while a database or another server is reached through it.",
+    params: databaseServerParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers/{serverId}/test", action: "connections:configure", summary: "Test a server (SSH handshake and authentication only)",
+    description: "Without a pinned host key, the key the server presented is shown for an admin to confirm; databases behind it stay refused until it is pinned. A jump server must already be pinned.",
+    params: databaseServerParams, ok: serverTestResultSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers/{serverId}/generate-key", action: "connections:configure", summary: "Generate a new SSH key pair for a server",
+    description: "Replaces any saved key; only the public half is returned.",
+    params: databaseServerParams, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+  { method: "post", path: "/api/companies/{companyId}/database-servers/{serverId}/pin-host-key", action: "connections:configure", summary: "Pin the host key the last test showed",
+    description: "A later different key fails closed until an admin pins again.",
+    params: databaseServerParams, body: pinHostKeySchema, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/database-servers/{serverId}/pin-host-key", action: "connections:configure", summary: "Remove a server's pinned host key (databases behind it stop until a new key is pinned)",
+    params: databaseServerParams, ok: databaseServerViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+  { method: "get", path: "/api/companies/{companyId}/database-connections", action: "connections:read", summary: "List the company's read-only databases and its customer data source",
+    params: databaseCompanyParams, ok: z.object({ databases: z.array(databaseConnectionViewSchema), academyDataSourceId: z.string().uuid().nullable(), sidecarConfigured: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "post", path: "/api/companies/{companyId}/database-connections", action: "connections:configure", summary: "Add a database",
+    description: "serverId reaches it through one of the company's servers; null connects directly. host and port are as seen from that server.",
+    params: databaseCompanyParams, body: createDatabaseConnectionSchema, ok: databaseConnectionViewSchema, status: 201, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable } },
+  { method: "patch", path: "/api/companies/{companyId}/database-connections/{databaseId}", action: "connections:configure", summary: "Change a database",
+    params: databaseConnectionParams, body: updateDatabaseConnectionSchema, ok: databaseConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/database-connections/{databaseId}", action: "connections:configure", summary: "Remove a database and its password",
+    description: "Refused while it is the customer data source.",
+    params: databaseConnectionParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } },
+  { method: "post", path: "/api/companies/{companyId}/database-connections/{databaseId}/test", action: "connections:configure", summary: "Test a database (connect through its server, SELECT 1, count databases)",
+    params: databaseConnectionParams, ok: databaseTestResultSchema, errors: { 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable } },
+  { method: "put", path: "/api/companies/{companyId}/academy-data-source", action: "connections:configure", summary: "Choose the database the customer tools read (null unsets it)",
+    description: "The customer data source. With none, customer tools answer \"unknown\". (The path keeps its original name.)",
+    params: databaseCompanyParams, body: academyDataSourceSchema, ok: z.object({ academyDataSourceId: z.string().uuid().nullable() }), errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } },
+  { method: "get", path: "/api/companies/{companyId}/platform-api-connection", action: "connections:read", summary: "The company's customer platform API connection (base URL, whether the secrets are saved, test account, platform profile)",
+    params: databaseCompanyParams, ok: platformApiConnectionViewSchema, errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "put", path: "/api/companies/{companyId}/platform-api-connection", action: "connections:configure", summary: "Save the customer platform API connection and its profile",
+    description: "The service token and the request signing secret are write-only: stored as company secrets and never returned. Changing the base URL to another origin requires both again in the same request and deletes the old ones. The profile (settings path with {accountId}, signature header names, actor source, account noun, allowed actions, owner lookup SQL, info topics) is checked on save; saved SQL must pass the read-only guard. Account setting changes and facts from chat use this connection.",
+    params: databaseCompanyParams, body: platformApiConnectionSchema, ok: platformApiConnectionViewSchema, errors: { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable } },
+  { method: "delete", path: "/api/companies/{companyId}/platform-api-connection", action: "connections:configure", summary: "Remove the customer platform API connection and its secrets",
+    params: databaseCompanyParams, ok: z.object({ removed: z.boolean() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+  { method: "post", path: "/api/companies/{companyId}/platform-api-connection/test", action: "connections:configure", summary: "Test the customer platform API connection (reads the test account's settings)",
+    params: databaseCompanyParams, ok: z.object({ ok: z.boolean(), code: z.string(), message: z.string(), settingsCount: z.number().int().nullable() }), errors: { 401: r.unauthorized, 403: r.forbidden } },
+];
+
+for (const route of databaseRoutes) {
+  registry.registerPath({
+    "x-paperclip-transport": "rest",
+    "x-paperclip-connection-management": route.action,
+    method: route.method,
+    path: route.path,
+    tags: ["database-connections"],
+    summary: route.summary,
+    description: route.description ? `${databaseConnectionNote} ${route.description}` : databaseConnectionNote,
+    request: { params: route.params as never, ...(route.body ? { body: jsonBody(route.body as never) } : {}) },
+    responses: { [route.status ?? 200]: r.ok(route.ok as never), ...route.errors } as never,
+  });
+}
+
+registry.registerPath({
+  method: "post",
+  path: "/api/osarh-db-sidecar/config-request",
+  tags: ["database-connections"],
+  summary: "The database sidecar asks Paperclip to push its servers and databases again",
+  description: "Signed with the sidecar's shared secret (x-osarh-db-sidecar-signature, v1 HMAC-SHA256, five-minute window). The answer is a push to the sidecar; the response carries no data.",
+  request: { body: jsonBody(z.object({ reason: z.string().max(64).optional() })) },
+  responses: { 202: r.ok(z.object({ accepted: z.boolean(), throttled: z.boolean().optional() })), 401: r.unauthorized },
+});
+
+const telegramKnownPeopleResponseSchema = z.object({
+  people: z.array(z.object({ username: z.string().optional(), telegramUserId: z.string().optional(), paperclipUserId: z.string() }).strict()),
+}).strict();
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/telegram/known-people",
+  tags: ["chat-channels"],
+  summary: "List the Telegram people pre-approved for this channel",
+  description: "Requires connection-management access; people only. Each entry maps a Telegram username and/or numeric user id to a Paperclip user.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(telegramKnownPeopleResponseSchema), ...whatsAppErrorResponses },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "put",
+  path: "/api/chat-endpoints/{endpointId}/telegram/known-people",
+  tags: ["chat-channels"],
+  summary: "Replace the Telegram people pre-approved for this channel",
+  description:
+    "Requires connection-management access; people only. At most 500 entries; every user must be an active member of the company. The first message from a listed username or user id links it to its user and is handled as that user; a username match records the user id, which alone matches afterwards. A link an admin removed is not recreated.",
+  request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(telegramKnownPeopleSchema) },
+  responses: { 200: r.ok(telegramKnownPeopleResponseSchema), 400: r.badRequest, ...whatsAppErrorResponses },
+});
+
+const chatClientGroupSchema = z.object({
+  resourceId: z.string(),
+  providerResourceId: z.string(),
+  label: z.string(),
+  availability: z.enum(["available", "unavailable", "removed"]),
+  client: z.object({
+    academyName: z.string(),
+    academyId: z.string(),
+    introducedByUserId: z.string().nullable(),
+    introducedAt: z.string(),
+    source: z.enum(["group_command", "paperclip"]),
+  }).nullable(),
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/client-groups",
+  tags: ["chat-channels"],
+  summary: "List a WhatsApp or Telegram channel's groups and their clients",
+  description: "Requires connection-management access; people only.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(z.object({ groups: z.array(chatClientGroupSchema) })), ...whatsAppErrorResponses },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "put",
+  path: "/api/chat-endpoints/{endpointId}/client-groups/{resourceId}",
+  tags: ["chat-channels"],
+  summary: "Set or clear the client (academy) of a group",
+  description:
+    "Requires connection-management access; people only. With a client, people in the group who are not linked are answered as that client's customers (restricted, rate limited), and the group is enabled. null removes the client.",
+  request: { params: z.object({ endpointId: z.string().uuid(), resourceId: z.string().uuid() }), body: jsonBody(setChatClientGroupSchema) },
+  responses: { 200: r.ok(chatClientGroupSchema), 400: r.badRequest, ...whatsAppErrorResponses },
 });
 
 registry.registerPath({
@@ -4278,6 +4604,16 @@ registry.registerPath({
   summary: "List the current board user's agent conversations",
   description: "Requires Agent Chat to be enabled. Returns accessible conversations in the company, ordered by most recent activity. Each agent has one conversation per user.",
   request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/chats/{chatKey}",
+  tags: ["issues"],
+  summary: "Get one chat with its sessions and filed requests",
+  description: "Board-only. Returns one chat (a channel's group or contact) with its conversation sessions, each session's task, and the issue and feature requests filed for it. Only tasks the caller may read are included.",
+  request: { params: z.object({ companyId: z.string(), chatKey: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
@@ -11274,6 +11610,36 @@ for (const route of [
       : {}),
   });
 }
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/customer-tools",
+  tags: ["projects"],
+  summary: "Customer tools (account_info, file_customer_request, account_action; ask_database_admin in staff mode only; old names academy_info and academy_action still accepted) for a restricted agent's run",
+  description: "Run-token only. Tools are limited to the agent's restrictedTools allow list; the account is the conversation's client group, never an argument. Descriptions, questions and settings come from the company's platform profile.",
+  body: z.object({
+    jsonrpc: z.literal("2.0"),
+    id: z.union([z.string(), z.number()]).nullable().optional(),
+    method: z.string(),
+    params: z.record(z.string(), z.unknown()).optional(),
+  }),
+  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/database-tools",
+  tags: ["projects"],
+  summary: "Read-only customer database tools (customer_db_query, customer_db_schema, account_info; old names accepted) for staff agents an admin allowed on one of the company's databases",
+  description: "Run-token only. Never offered to restricted agents or in customer-sourced tasks. Queries are guarded, capped, masked and audited.",
+  body: z.object({
+    jsonrpc: z.literal("2.0"),
+    id: z.union([z.string(), z.number()]).nullable().optional(),
+    method: z.string(),
+    params: z.record(z.string(), z.unknown()).optional(),
+  }),
+  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
 
 // --- Connection intents ------------------------------------------------------
 

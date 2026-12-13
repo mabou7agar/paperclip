@@ -377,6 +377,39 @@ async function eventually(check: () => Promise<boolean>, attempts = 1200) {
     expect(mocks.execute.mock.calls[2][0].agent.adapterType).toBe("codex_local");
   }, 60_000);
 
+  it.each([
+    ["The 'codex-test' model is not supported when using Codex with a ChatGPT account.", true],
+    ["Some other Codex failure", false],
+  ])("moves to the next implementation profile only when Codex refuses the model for the account: %s", async (errorMessage, fallsBack) => {
+    const { companyId, agentId, issueId } = await seed();
+    await db.update(agents).set({ runtimeConfig: { phaseRouting: { ...policy, implementation: [codex, claude] }, heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    const models: unknown[] = [];
+    mocks.execute.mockImplementation(async ctx => {
+      models.push(ctx.config.model);
+      if (ctx.config.model === "codex-test") return { ...success(), exitCode: 1, errorMessage };
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      return success();
+    });
+    const run = await wake(agentId, issueId);
+    await eventually(async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]?.status === "failed");
+    await heartbeat.drainActiveRunExecutions();
+    for (let sweep = 0; sweep < 2; sweep++) {
+      await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5_000));
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+    }
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const fallback = runs.filter(entry => entry.scheduledRetryReason === "phase_quota_fallback");
+    expect(fallback).toHaveLength(fallsBack ? 1 : 0);
+    expect(models.filter(model => model === "claude-test")).toHaveLength(fallsBack ? 1 : 0);
+    if (fallsBack) {
+      expect(models).toEqual(["codex-test", "claude-test"]);
+      expect(fallback[0]).toMatchObject({ status: "succeeded", retryOfRunId: run!.id });
+    }
+    // A refused model is not a quota failure: no shared cooldown is recorded.
+    expect(await providerQuotaRepository(db).latestEvidence(companyId, codexId, new Date(), grantId)).toBeNull();
+  }, 90_000);
+
   it("uses saved company defaults when the agent has no override", async () => {
     const { companyId, agentId, issueId } = await seed();
     await phaseRoutingSettingsRepository(db).save(companyId, policy);

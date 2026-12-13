@@ -18,6 +18,10 @@ import {
   CHAT_PROVIDERS,
   configureChatEndpointSchema,
   inspectPhotonProjectSchema,
+  whatsAppLinkSchema,
+  whatsAppKnownPeopleSchema,
+  telegramKnownPeopleSchema,
+  setChatClientGroupSchema,
   confirmChatIdentityLinkSchema,
   createChatEndpointSchema,
   createChatIdentityLinkIntentSchema,
@@ -39,6 +43,8 @@ import {
   type ChatChannelServiceOptions,
 } from "../services/chat-channels.js";
 import { accessService } from "../services/access.js";
+import { chatsViewService } from "../services/chat-channels/chats-view.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recordChatWebhookStage } from "../services/chat-webhook-diagnostics.js";
 import {
@@ -182,6 +188,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     throw forbidden("Missing permission: tools:manage_connections");
   }
 
+  async function assertRoleRoutingAdmin(req: ExpressRequest) {
+    assertBoard(req);
+    const endpoint = await service.get(endpointId(req));
+    assertCompanyAccess(req, endpoint.companyId);
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+    const membership = req.actor.memberships?.find((item) => item.companyId === endpoint.companyId);
+    if (membership?.status === "active" && ["owner", "admin"].includes(String(membership.membershipRole))) return;
+    throw forbidden("Only a company owner or admin can change role routing");
+  }
+
   async function assertEndpointManagementAccess(
     req: ExpressRequest,
     res: ExpressResponse,
@@ -191,6 +207,23 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     await assertConnectionManager(req, endpoint.companyId);
     return true;
   }
+
+  // The Chats view: one row per chat (group, thread or direct contact) with
+  // its sessions. Human-facing; each row needs its latest task to be readable.
+  const chatsView = chatsViewService(db);
+  router.get("/companies/:companyId/chats", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const rawLimit = typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit) ? Number(req.query.limit) : undefined;
+    res.json(await chatsView.listChats(companyId, { readCondition: await issueReadSqlCondition(db, req.actor), limit: rawLimit }));
+  });
+  router.get("/companies/:companyId/chats/:chatKey", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    res.json(await chatsView.chatDetail(companyId, req.params.chatKey as string, { readCondition: await issueReadSqlCondition(db, req.actor) }));
+  });
 
   router.get("/companies/:companyId/chat-endpoints", managementGuard("connections:read", "GET /companies/:companyId/chat-endpoints"), async (req, res) => {
     assertBoardOrAgent(req);
@@ -427,6 +460,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     validate(updateChatEndpointSchema),
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
+      // Role routing decides who gets staff mode: people only, company owner or admin.
+      if (req.body.roleRouting !== undefined) await assertRoleRoutingAdmin(req);
       res.json(
         await service.update(endpointId(req), req.body, actorUserId(req), connectionRequestContext(req)),
       );
@@ -437,6 +472,68 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.inspectPhoton(endpointId(req), req.body));
+  });
+
+  // WhatsApp linking: people only (owner decision, 27 Nov 2026), on top of the
+  // provider setup authority. Agents never see or drive the QR or pairing code,
+  // which are one-time linking material, so responses are never cached.
+  const whatsAppPeopleOnly = (req: ExpressRequest, _res: ExpressResponse, next: () => void) => { assertBoard(req); next(); };
+  router.post("/chat-endpoints/:endpointId/whatsapp/link", whatsAppPeopleOnly, managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/whatsapp/link"), validate(whatsAppLinkSchema), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.startWhatsAppLink(endpointId(req), req.body));
+  });
+
+  router.get("/chat-endpoints/:endpointId/whatsapp/link-status", whatsAppPeopleOnly, managementGuard("connections:configure", "GET /chat-endpoints/:endpointId/whatsapp/link-status"), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.whatsAppLinkStatus(endpointId(req), actorUserId(req), connectionRequestContext(req)));
+  });
+
+  router.post("/chat-endpoints/:endpointId/whatsapp/unlink", whatsAppPeopleOnly, managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/whatsapp/unlink"), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.unlinkWhatsApp(endpointId(req)));
+  });
+
+  // Pre-approved WhatsApp numbers: people only, like linking.
+  router.get("/chat-endpoints/:endpointId/whatsapp/known-people", whatsAppPeopleOnly, managementGuard("connections:configure", "GET /chat-endpoints/:endpointId/whatsapp/known-people"), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.whatsAppKnownPeople(endpointId(req)));
+  });
+
+  router.put("/chat-endpoints/:endpointId/whatsapp/known-people", whatsAppPeopleOnly, managementGuard("connections:configure", "PUT /chat-endpoints/:endpointId/whatsapp/known-people"), validate(whatsAppKnownPeopleSchema), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.replaceWhatsAppKnownPeople(endpointId(req), req.body, actorUserId(req) ?? null));
+  });
+
+  // Pre-approved Telegram people (username and/or user id): people only, like WhatsApp's.
+  router.get("/chat-endpoints/:endpointId/telegram/known-people", whatsAppPeopleOnly, managementGuard("connections:configure", "GET /chat-endpoints/:endpointId/telegram/known-people"), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.telegramKnownPeople(endpointId(req)));
+  });
+
+  router.put("/chat-endpoints/:endpointId/telegram/known-people", whatsAppPeopleOnly, managementGuard("connections:configure", "PUT /chat-endpoints/:endpointId/telegram/known-people"), validate(telegramKnownPeopleSchema), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.replaceTelegramKnownPeople(endpointId(req), req.body, actorUserId(req) ?? null));
+  });
+
+  // Client groups (WhatsApp and Telegram): list a channel's groups and set or
+  // clear the client (academy) of one. People only.
+  router.get("/chat-endpoints/:endpointId/client-groups", whatsAppPeopleOnly, managementGuard("connections:configure", "GET /chat-endpoints/:endpointId/client-groups"), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.chatClientGroups(endpointId(req)));
+  });
+
+  router.put("/chat-endpoints/:endpointId/client-groups/:resourceId", whatsAppPeopleOnly, managementGuard("connections:configure", "PUT /chat-endpoints/:endpointId/client-groups/:resourceId"), validate(setChatClientGroupSchema), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.setChatClientGroup(endpointId(req), String(req.params.resourceId), req.body, actorUserId(req) ?? null));
   });
 
   router.post(

@@ -1,0 +1,40 @@
+#!/opt/venv/bin/python
+"""studio-silence <in> <out> [--threshold -35] [--min 0.6] [--pad 0.15] [--dry-run]
+Cuts silent gaps (FFmpeg silencedetect) and keeps short padding so speech never sounds clipped.
+Prints the kept ranges as JSON; --dry-run only prints them."""
+import argparse, json, re, subprocess, sys
+
+p = argparse.ArgumentParser()
+p.add_argument("src"); p.add_argument("out", nargs="?")
+p.add_argument("--threshold", type=float, default=-35.0); p.add_argument("--min", type=float, default=0.6); p.add_argument("--pad", type=float, default=0.15)
+p.add_argument("--dry-run", action="store_true")
+a = p.parse_args()
+dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", a.src]).strip())
+log = subprocess.run(["ffmpeg", "-hide_banner", "-i", a.src, "-af", f"silencedetect=noise={a.threshold}dB:d={a.min}", "-f", "null", "-"], capture_output=True, text=True).stderr
+starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", log)]
+ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", log)]
+silences = list(zip(starts, ends + [dur] * (len(starts) - len(ends))))
+keep, cur = [], 0.0
+for s, e in silences:
+    s2, e2 = max(cur, s + a.pad), max(cur, e - a.pad)
+    if s2 > cur: keep.append((cur, s2))
+    cur = e2
+if cur < dur: keep.append((cur, dur))
+keep = [(round(s, 3), round(e, 3)) for s, e in keep if e - s > 0.05]
+report = {"duration": dur, "kept": keep, "keptSeconds": round(sum(e - s for s, e in keep), 2), "removedSeconds": round(dur - sum(e - s for s, e in keep), 2)}
+if a.dry_run or not a.out:
+    print(json.dumps(report)); sys.exit(0)
+has_video = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0", a.src], capture_output=True, text=True).stdout.strip() != ""
+parts, labels = [], []
+for i, (s, e) in enumerate(keep):
+    if has_video: parts.append(f"[0:v]trim={s}:{e},setpts=PTS-STARTPTS[v{i}]")
+    parts.append(f"[0:a]atrim={s}:{e},asetpts=PTS-STARTPTS[a{i}]")
+    labels.append((f"[v{i}]" if has_video else "") + f"[a{i}]")
+n = len(keep)
+parts.append("".join(labels) + f"concat=n={n}:v={1 if has_video else 0}:a=1" + ("[v][a]" if has_video else "[a]"))
+graph = ";".join(parts)
+cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", a.src, "-filter_complex_script", "/dev/stdin"]
+cmd += (["-map", "[v]", "-c:v", "libx264", "-preset", "medium", "-crf", "18"] if has_video else []) + ["-map", "[a]", "-c:a", "aac", "-b:a", "192k", a.out]
+subprocess.run(cmd, input=graph, text=True, check=True)
+report["out"] = a.out
+print(json.dumps(report))

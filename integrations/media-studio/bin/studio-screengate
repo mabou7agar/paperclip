@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+/* The picture must pass here BEFORE sound is added.
+
+  studio-screengate check REMOTION_DIR COMPOSITION WORDS.json --out silent.mp4 [--entry src/index.ts] [--no-render]
+        WORDS.json: [[start, end, word, line], ...] from the voice that passed studio-voicegate.
+        Measures every frame. On PASS it renders silent.mp4 itself and writes screen-gate.json next to it.
+  studio-screengate verify VIDEO.mp4
+        Exit 0 only if the pictures in VIDEO.mp4 are exactly the ones that passed (add sound with -c:v copy).
+
+Rules: text inside the margins; nothing covering words or poking in behind them; 16 px between boxes; every word on time and readable 0.5 s;
+no large empty band; at least 1.2 s after the last word. Mark drawings that are only background with data-bg. Never mark text or boxes with it. */
+const fs = require('fs'), path = require('path'), cp = require('child_process'), crypto = require('crypto');
+const [cmd, a1, ...rest] = process.argv.slice(2);
+const opt = (n, d) => { const i = rest.indexOf(n); return i < 0 ? d : rest[i + 1]; };
+const vmd5 = f => cp.execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', f, '-map', '0:v:0', '-c', 'copy', '-f', 'md5', '-'], {encoding: 'utf8'}).trim();
+const usage = () => { console.error(fs.readFileSync(__filename, 'utf8').split('*/')[0].slice(22)); process.exit(2); };
+
+function probeBody() { // runs in the page
+  const st = document.createElement('style'); st.textContent = '*{pointer-events:auto !important}'; document.head.appendChild(st);
+  const alpha = c => { const m = /rgba?\(([^)]+)\)/.exec(c || ''); if (!m) return 0; const p = m[1].split(/[ ,\/]+/).map(Number); return p.length > 3 ? p[3] : 1; };
+  const measure = () => {
+    const W = innerWidth, H = innerHeight, op = new Map(), bgm = new Map(), ids = new Map();
+    const opac = e => { if (!e || e === document.documentElement) return 1; if (op.has(e)) return op.get(e); const c = getComputedStyle(e); let o = +c.opacity * opac(e.parentElement); if (c.visibility === 'hidden' || c.display === 'none') o = 0; op.set(e, o); return o; };
+    const isBg = e => !!(e.closest && e.closest('[data-bg]'));
+    const blend = e => { for (let x = e; x; x = x.parentElement) if (getComputedStyle(x).mixBlendMode !== 'normal') return true; return false; };
+    const solid = e => { const t = e.tagName.toLowerCase(), c = getComputedStyle(e);
+      if (opac(e) < 0.5 || blend(e) || /blur/.test(c.filter)) return false;
+      if (['path', 'circle', 'rect', 'ellipse', 'polygon'].includes(t)) return c.fill !== 'none' && alpha(c.fill) * +c.fillOpacity > 0.5 && !/url/.test(c.fill);
+      if (t === 'img') return true; if (t === 'video' || t === 'canvas' || t === 'svg') return false;
+      return alpha(c.backgroundColor) > 0.5 || (/gradient/.test(c.backgroundImage) && !/radial/.test(c.backgroundImage) && !/rgba\([^)]*, 0\)|transparent/.test(c.backgroundImage)); };
+    const R = r => [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+    const texts = [], boxes = [], content = [];
+    const rgb = c => (/rgba?\(([^)]+)\)/.exec(c) || [0, ''])[1].split(/[ ,\/]+/).map(Number).slice(0, 3);
+    const lum = c => { const [x, y, z] = c.map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }); return .2126 * x + .7152 * y + .0722 * z; };
+    // contrast of the text with what is really behind it; null when the colour is not a flat one
+    const contrastAt = (e, x, y) => { if (x < 0 || y < 0 || x >= W || y >= H) return null; const l = document.elementsFromPoint(x, y), i = l.indexOf(e); if (i < 0) return null; const tc = getComputedStyle(e);
+      if (alpha(tc.webkitTextFillColor) < .5) return null;
+      for (const q of l.slice(i)) { if (q !== e && opac(q) < .6) continue; const c = getComputedStyle(q); if (blend(q)) return null; if (c.backgroundImage !== 'none') return null;
+        if (alpha(c.backgroundColor) > .6) { const a = lum(rgb(tc.color)), b = lum(rgb(c.backgroundColor)); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); } if (q.ownerSVGElement) return null; } return null; };
+    const behindAt = (e, x, y, tr) => { if (x < 0 || y < 0 || x >= W || y >= H) return null; const l = document.elementsFromPoint(x, y), i = l.indexOf(e); if (i < 0) return null;
+      for (const q of l.slice(i + 1)) { if (q.contains(e) || e.contains(q) || isBg(q) || !solid(q)) continue; const b = q.getBoundingClientRect();
+        const holds = b.left <= tr.left + 4 && b.right >= tr.right - 4 && b.top <= tr.top + 4 && b.bottom >= tr.bottom - 4; if (holds) return null;
+        if (b.width * b.height > .5 * W * H) return null; return q.tagName + ':' + Math.round(b.width) + 'x' + Math.round(b.height); } return null; };
+    const visibleAt = (e, x, y) => { if (x < 0 || y < 0 || x >= W || y >= H) return null; const l = document.elementsFromPoint(x, y); const k = l.findIndex(q => q === e || e.contains(q) || q.contains(e)); return {clipped: !l.includes(e) && !l.some(q => e.contains(q)), over: l.slice(0, l.findIndex(q => q === e || e.contains(q)) < 0 ? 0 : l.findIndex(q => q === e || e.contains(q))).filter(q => !q.contains(e) && !e.contains(q) && solid(q) && !isBg(q))}; };
+    for (const e of document.querySelectorAll('body *')) {
+      const tag = e.tagName.toLowerCase(); if (['script', 'style'].includes(tag)) continue;
+      const o = opac(e); if (o < 0.05) continue;
+      const own = [...e.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim()).map(n => n.textContent.trim()).join(' ');
+      const r = e.getBoundingClientRect(); if (!r.width || !r.height) continue;
+      if (own && /[ء-يa-zA-Z0-9]/.test(own)) {
+        const rg = document.createRange(); rg.selectNodeContents(e); const q = rg.getBoundingClientRect(); const c = getComputedStyle(e);
+        const sc = e.offsetWidth ? r.width / e.offsetWidth : 1, size = parseFloat(c.fontSize) * sc;
+        const g = Math.min(q.height, size * 1.1), cy = (q.top + q.bottom) / 2; let seen = 0, clip = 0, n = 0, low = 0, under = null; const over = {};
+        for (const fx of [.1, .3, .5, .7, .9]) for (const fy of [-.3, 0, .3]) { const v = visibleAt(e, q.left + q.width * fx, cy + g * fy); n++; if (size >= 36 && o > .6) { const tr = {left: q.left, right: q.right, top: cy - g / 2, bottom: cy + g / 2}; for (const dy of [fy, .45]) under = under || behindAt(e, q.left + q.width * fx, cy + g * dy, tr); const k = contrastAt(e, q.left + q.width * fx, cy + g * fy); if (k !== null && k < 1.8) low++; } if (!v) { clip++; continue; } if (v.clipped) { clip++; continue; } if (v.over.length) { const b = v.over[v.over.length - 1].getBoundingClientRect(); const k = v.over[0].tagName + ':' + Math.round(b.width) + 'x' + Math.round(b.height); const big = v.over.some(z => { const bb = z.getBoundingClientRect(); return bb.width * bb.height > .5 * W * H; }); over[big ? 'SCENE' : k] = (over[big ? 'SCENE' : k] || 0) + 1; } else seen++; }
+        texts.push({t: own, r: [Math.round(q.left), Math.round(cy - g / 2), Math.round(q.right), Math.round(cy + g / 2)], s: Math.round(size), o: +o.toFixed(2), seen: seen / n, low: low / n, under, clip: clip / n, over, bg: isBg(e)});
+        if (o > .4 && clip / n < .5 && !over.SCENE && size >= 18) content.push(R(q));
+      } else if (['svg', 'img'].includes(tag) && o > .4 && !isBg(e) && r.width * r.height < .5 * W * H && !blend(e) && visibleAt(e, (r.left + r.right) / 2, (r.top + r.bottom) / 2)) content.push(R(r));
+      if (tag !== 'svg' && !isBg(e) && o > .4 && solid(e) && !e.ownerSVGElement) {
+        const c = getComputedStyle(e), area = r.width * r.height / (W * H);
+        const v = visibleAt(e, (r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        const hid = !v || v.over.some(z => { const bb = z.getBoundingClientRect(); return bb.width * bb.height > .5 * W * H; });
+        if (area < .5 && area > .002 && !hid) { content.push(R(r)); if (parseFloat(c.borderRadius) >= 6 && area > .004) boxes.push({e, r: R(r), o, t: ''}); }
+      }
+    }
+    const top = boxes.filter(b => !boxes.some(x => x !== b && x.e.contains(b.e)));
+    for (const b of top) { let m = 0; for (const t of b.e.querySelectorAll('*')) { } b.t = (b.e.innerText || '').replace(/\s+/g, ' ').slice(0, 40); b.big = 0; b.n = 0; }
+    // a highlight box is often drawn behind its words, not around them
+    for (const b of top) for (const t of texts) { const x = (t.r[0] + t.r[2]) / 2, y = (t.r[1] + t.r[3]) / 2; if (x > b.r[0] && x < b.r[2] && y > b.r[1] && y < b.r[3]) { b.big = Math.max(b.big, t.s); b.n++; if (!b.t) b.t = t.t; } }
+    return {W, H, texts, boxes: top.map(({r, o, t, big, n, e}) => ({r, o, t, big, n})), content};
+  };
+  return measure;
+}
+const probe = `import {delayRender, continueRender} from 'remotion';
+const make = ${probeBody.toString()};
+let m: any = null, inner: any = null;
+const wrap = (fn: any) => (frame: number, ...a: any[]) => { const h = delayRender('screengate'); const out = fn(frame, ...a);
+  const go = async () => { try { await (document as any).fonts.ready; await new Promise(r => setTimeout(r, 30)); await new Promise(r => setTimeout(r, 0)); m = m || make(); const d = m(); console.log('SCREENGATE' + JSON.stringify({f: frame, ...d})); } catch (e: any) { console.log('SCREENGATEERR' + e.stack); } continueRender(h); }; go(); return out; };
+Object.defineProperty(window, 'remotion_setFrame', {configurable: true, get: () => inner, set: v => { inner = wrap(v); }});
+`.replace('const make = function probeBody()', 'const make: any = function ()').replace("const make = function", "const make: any = function");
+
+async function check(dir, comp, words, out, entry, render) {
+  dir = fs.realpathSync(dir); const req = require('module').createRequire(path.join(dir, 'package.json'));
+  const {bundle} = req('@remotion/bundler'), {selectComposition, renderFrames, ensureBrowser} = req('@remotion/renderer');
+  const src = path.dirname(path.resolve(dir, entry)), tag = '_sg' + process.pid;
+  const pf = path.join(src, tag + 'p.ts'), ef = path.join(src, tag + 'e.ts');
+  fs.writeFileSync(pf, '// @ts-nocheck\n' + probe); fs.writeFileSync(ef, `// @ts-nocheck\nimport './${tag}p';\nimport './${path.basename(entry).replace(/\.tsx?$/, '')}';\n`);
+  const tmp = fs.mkdtempSync('/tmp/sg-'); const F = {}, errs = []; let c;
+  try {
+    const serveUrl = await bundle({entryPoint: ef, outDir: path.join(tmp, 'b'), publicDir: path.join(dir, 'public'), onProgress: () => {}, ignoreRegisterRootWarning: true});
+    c = await selectComposition({serveUrl, id: comp, inputProps: {}});
+    await renderFrames({serveUrl, composition: c, inputProps: {}, outputDir: path.join(tmp, 'f'), imageFormat: 'jpeg', jpegQuality: 30, scale: 0.25, concurrency: 6, muted: true, onStart: () => {}, onFrameUpdate: () => {},
+      onBrowserLog: l => { if (l.text.startsWith('SCREENGATEERR')) errs.push(l.text); else if (l.text.startsWith('SCREENGATE')) { const d = JSON.parse(l.text.slice(10)); F[d.f] = d; } }});
+  } finally { for (const f of [pf, ef]) fs.rmSync(f, {force: true}); fs.rmSync(tmp, {recursive: true, force: true}); }
+  const N = c.durationInFrames, fps = c.fps, W = c.width, H = c.height, T = f => +(f / fps).toFixed(2);
+  const have = Object.keys(F).length; if (have < N || errs.length) { console.error(`Only ${have} of ${N} frames were measured`, errs[0] || ''); process.exit(4); }
+  const portrait = H > W, M = {x: .05 * W, top: (portrait ? .10 : .05) * H, bot: (portrait ? .82 : .95) * H};
+  const still = (a, b) => a && b && a.every((v, i) => Math.abs(v - b[i]) <= 3);
+  const ev = {}; const add = (k, f, msg) => { (ev[k] = ev[k] || {frames: [], msg}).frames.push(f); };
+  for (let f = 0; f < N; f++) { const d = F[f], p = F[Math.max(0, f - 2)];
+    for (const t of d.texts) if (!t.bg && t.o > .85 && t.under) add('behind|' + t.t, f, `a shape (${t.under} px) sits behind part of «${t.t}» and makes it hard to read`);
+    for (const t of d.texts) if (!t.bg && t.o > .6 && t.low >= .2) add('contrast|' + t.t, f, `«${t.t}» has almost the same colour as what is behind it`);
+    for (const t of d.texts) { if (t.bg || t.o < .85 || t.clip > .4 || t.over.SCENE) continue;
+      if (t.s >= 40) { const q = p.texts.find(x => x.t === t.t && still(x.r, t.r)); if (q && f >= 2) { const [a, b, e, g] = t.r;
+        if (a < M.x - 2 || e > W - M.x + 2) add('margin|' + t.t, f, `«${t.t}» is ${Math.round(Math.max(M.x - a, e - (W - M.x)))} px outside the side margin`);
+        if (b < M.top - 2 || g > M.bot + 2) add('zone|' + t.t, f, `«${t.t}» is outside the safe height (${Math.round(b / H * 100)}% to ${Math.round(g / H * 100)}%)`); } }
+      if (t.s >= 22 && t.clip < .1) { const n = Object.values(t.over).reduce((x, y) => x + y, 0); if (n >= 1) add('cover|' + t.t, f, `«${t.t}» is covered by a drawing (${Object.keys(t.over)[0]} px)`); } }
+    const B = d.boxes.filter(b => b.o > .85);
+    for (const b of B) { const q = p.boxes.find(x => still(x.r, b.r)); if (!q || f < 2) continue;
+      if (b.big >= 40 && (b.r[0] < .03 * W || b.r[2] > W - .03 * W)) add('boxmargin|' + b.t, f, `the box «${b.t}» touches the screen edge (${b.r[0]} to ${b.r[2]} of ${W})`); }
+    for (let i = 0; i < B.length; i++) for (let j = i + 1; j < B.length; j++) { const [x, y] = [B[i], B[j]]; if (Math.max(x.big, y.big) < 40) continue;
+      const gx = Math.max(x.r[0], y.r[0]) - Math.min(x.r[2], y.r[2]), gy = Math.max(x.r[1], y.r[1]) - Math.min(x.r[3], y.r[3]); if (Math.max(gx, gy) < 15 && [x, y].every(b => b.n || b.r[0] < W && b.r[2] > 0)) add('gap|' + [x.t, y.t].sort().join('|'), f, `«${x.t}» and «${y.t}» are ${Math.max(gx, gy)} px apart (need 16)`); }
+    // empty band
+    const L = Math.round(M.top), Z = Math.round(M.bot), row = new Uint8Array(Z - L);
+    for (const r of d.content) { if (r[2] - r[0] < 40 || r[2] < 0 || r[0] > W) continue; for (let y = Math.max(L, r[1]); y < Math.min(Z, r[3]); y++) row[y - L] = 1; }
+    let best = 0, cur = 0, at = 0; for (let i = 0; i < row.length; i++) { cur = row[i] ? 0 : cur + 1; if (cur > best) { best = cur; at = i; } }
+    if (best > .26 * H) add('empty', f, `an empty band of ${Math.round(best / H * 100)}% of the screen`);
+  }
+  const fails = [], min = {margin: 4, zone: 4, cover: 2, contrast: 2, behind: 3, boxmargin: 4, gap: 4, empty: Math.round(.5 * fps)};
+  for (const [k, v] of Object.entries(ev)) { const kind = k.split('|')[0]; let s = v.frames[0], l = s; const flush = () => { if (l - s + 1 >= min[kind]) fails.push({kind, from: T(s), to: T(l), problem: v.msg}); };
+    for (const f of v.frames.slice(1)) { if (f > l + 2) { flush(); s = f; } l = f; } flush(); }
+  // words
+  const norm = t => t.replace(/[ً-ْٰـ]/g, '').replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[^ء-يa-zA-Z0-9. ]/g, '').trim();
+  const ws = JSON.parse(fs.readFileSync(words, 'utf8')), warns = [];
+  for (const [wi, [s, e, w, li]] of ws.entries()) { const first = wi === 0 || ws[wi - 1][3] !== li; // Whisper starts a sentence's first word early
+    const n = norm(w); const vis = []; for (let f = 0; f < N; f++) vis.push(F[f].texts.some(t => t.s >= 36 && t.o >= .8 && t.seen >= .75 && norm(t.t).split(/\s+/).some(x => x === n || (n === 'com' && x.endsWith('.com')))));
+    const a = Math.round((s - .6) * fps), b = Math.round((e + .6) * fps); let best = null;
+    for (let f = 0; f < N; f++) if (vis[f] && (f === 0 || !vis[f - 1])) { let l = f; while (l + 1 < N && vis[l + 1]) l++; if (l >= a && f <= b && (!best || Math.abs(f - s * fps) < Math.abs(best[0] - s * fps))) best = [f, l]; }
+    if (!best) { warns.push({kind: 'word', at: s, problem: `«${w}» is not shown as text`}); continue; }
+    const late = best[0] / fps - s, dur = (best[1] - best[0] + 1) / fps, left = (best[1] + 1) / fps - e;
+    if (late > (first ? .35 : .2)) fails.push({kind: 'late', from: s, to: T(best[0]), problem: `«${w}» appears ${late.toFixed(2)} s after it is said`});
+    if (dur < .5) fails.push({kind: 'short', from: T(best[0]), to: T(best[1]), problem: `«${w}» is readable for only ${dur.toFixed(2)} s (need 0.5)`});
+    if (left < 0) fails.push({kind: 'early-exit', from: T(best[1]), to: e, problem: `«${w}» leaves before it is fully said`}); }
+  fails.sort((x, y) => x.from - y.from);
+  // the end must not be cut: hold the last picture after the last word
+  if (ws.length) { const hold = N / fps - Math.max(...ws.map(w => w[1])); if (hold < 1.2) fails.push({kind: 'ending', from: T(N), to: T(N), problem: `the video ends ${hold.toFixed(2)} s after the last word (need 1.2)`}); }
+  const shown = ws.length - warns.length; if (ws.length && shown < ws.length * .6) fails.push({kind: 'words', from: 0, to: T(N), problem: `only ${shown} of ${ws.length} spoken words are shown as readable text`});
+  const res = {passed: !fails.length, frames: N, words: ws.length, fails, warnings: warns, words_sha256: crypto.createHash('sha256').update(fs.readFileSync(words)).digest('hex')};
+  if (res.passed && render) { cp.execFileSync('npx', ['remotion', 'render', entry, comp, path.resolve(out), '--muted', '--codec', 'h264', '--crf', '16', '--log', 'error'], {cwd: dir, stdio: ['ignore', 'inherit', 'inherit']}); res.video_md5 = vmd5(out); }
+  fs.writeFileSync(path.join(path.dirname(path.resolve(out)), 'screen-gate.json'), JSON.stringify(res, null, 1));
+  console.log(JSON.stringify(res, null, 1)); console.log(res.passed ? 'PASS' : `FAIL (${fails.length}): fix the picture first, do not add sound`); process.exit(res.passed ? 0 : 1);
+}
+if (cmd === 'verify' && a1) { let ok = false; try { const g = JSON.parse(fs.readFileSync(path.join(path.dirname(path.resolve(a1)), 'screen-gate.json'))); ok = !!(g.passed && g.video_md5 && g.video_md5 === vmd5(a1)); const vg = path.join(path.dirname(path.resolve(a1)), 'voice-gate.json'); if (ok && fs.existsSync(vg) && JSON.parse(fs.readFileSync(vg)).words_sha256 !== g.words_sha256) { ok = false; console.log('the picture was timed to a different voice'); } } catch (e) {} console.log(ok ? 'picture passed' : 'PICTURE NOT PASSED: run studio-screengate check, then add sound with -c:v copy'); process.exit(ok ? 0 : 1); }
+else if (cmd === 'check' && rest.length >= 2 && opt('--out')) check(a1, rest[0], rest[1], opt('--out'), opt('--entry', 'src/index.ts'), !rest.includes('--no-render')).catch(e => { console.error(e); process.exit(4); });
+else usage();

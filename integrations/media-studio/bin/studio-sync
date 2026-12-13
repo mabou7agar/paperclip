@@ -1,0 +1,39 @@
+#!/bin/bash
+# studio-sync pull [folder]     bucket -> /studio  (Raw Footage, References, Music by default)
+# studio-sync push [folder]     /studio -> bucket  (Export, References by default)
+# studio-sync link <file> [h]   private expiring download link for a file under /studio (default 72 h)
+# studio-sync share <title> <file>...   short private links (72 h), one line per file ("9:16: <link>"), sized for chat cards
+# studio-sync ls [folder]       list a bucket folder
+set -euo pipefail
+# Fixed paths: agent runs get their own HOME, so never look under ~.
+export RCLONE_CONFIG=/home/studio/.config/rclone/rclone.conf
+ROOT=$(cat /home/studio/.config/rclone/bucket-root 2>/dev/null) || { echo "bucket not configured" >&2; exit 2; }
+cmd=${1:-}; shift || true
+case "$cmd" in
+  pull) folders=("$@"); [ ${#folders[@]} -eq 0 ] && folders=("Raw Footage" "References" "Music")
+        for f in "${folders[@]}"; do rclone copy --update --transfers 4 "$ROOT/$f" "/studio/$f"; echo "pulled $f"; done ;;
+  push) folders=("$@"); [ ${#folders[@]} -eq 0 ] && folders=("Export" "References")
+        for f in "${folders[@]}"; do rclone copy --update --transfers 4 "/studio/$f" "$ROOT/$f"; echo "pushed $f"; done ;;
+  link) file=$(realpath "$1"); hours=${2:-72}
+        case "$file" in /studio/*) ;; *) echo "only files under /studio" >&2; exit 2;; esac
+        rel=${file#/studio/}; rclone copyto --update "$file" "$ROOT/$rel"
+        rclone link --expire "${hours}h" "$ROOT/$rel" ;;
+  share) shift_title=${1:?title}; shift; [ $# -gt 0 ] || { echo "give the files to share" >&2; exit 2; }
+        # The bucket refuses web pages, so share short-named copies: each link is about 330 characters,
+        # so two videos plus a summary fit in a 1000-character chat card.
+        for f in "$@"; do
+          file=$(realpath "$f"); case "$file" in /studio/*) ;; *) echo "only files under /studio" >&2; exit 2;; esac
+          if [[ "$file" == /studio/Export/*.mp4 ]]; then  # no video leaves before its voice has passed
+            dir=$(dirname "$file")
+            [ -f "$dir/no-screen.txt" ] || studio-screengate verify "$file" >/dev/null 2>&1 || { echo "REFUSED: the picture has not passed. Run studio-screengate check, fix every line, add sound with -c:v copy, and put screen-gate.json next to the video. Only an edit of filmed footage may use no-screen.txt with the reason." >&2; exit 3; }
+            [ -f "$dir/no-voice.txt" ] || studio-voicegate verify "$dir/voice.wav" >/dev/null 2>&1 || { echo "REFUSED: the voice has not passed. Run studio-voicegate check, fix every line, then put voice.wav and voice-gate.json next to the video. No generated voice-over in it? Write the reason in no-voice.txt." >&2; exit 3; }
+          fi
+          name=$(basename "$file"); ext=${name##*.}
+          case "$name" in *9x16*) label="9:16";; *1x1*) label="1:1";; *16x9*) label="16:9";; *.srt) label="SRT";; *) label="$name";; esac
+          short="Export/s/$(head -c 64 /dev/urandom | tr -dc a-z0-9 | head -c 8).$ext"
+          rclone copyto "$file" "$ROOT/$short"
+          echo "$label: $(rclone link --expire 72h "$ROOT/$short")"
+        done ;;
+  ls)   rclone lsf --max-depth 2 "$ROOT/${1:-}" ;;
+  *) sed -n 2,7p "$0"; exit 2 ;;
+esac

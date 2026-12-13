@@ -55,6 +55,14 @@ export const queryKeys = {
     principals: (endpointId: string) => ["chat-endpoints", endpointId, "principals"] as const,
     conversations: (endpointId: string) => ["chat-endpoints", endpointId, "conversations"] as const,
     activity: (endpointId: string) => ["chat-endpoints", endpointId, "activity"] as const,
+    clientGroups: (endpointId: string) => ["chat-endpoints", endpointId, "client-groups"] as const,
+    chats: (companyId: string) => ["chat-endpoints", "chats", companyId] as const,
+    chatDetail: (companyId: string, chatKey: string) => ["chat-endpoints", "chats", companyId, chatKey] as const,
+  },
+  databaseConnections: {
+    list: (companyId: string) => ["database-connections", companyId] as const,
+    servers: (companyId: string) => ["database-servers", companyId] as const,
+    platformApi: (companyId: string) => ["platform-api-connection", companyId] as const,
   },
   tools: {
     aggregatorApps: (connectionId: string, userId: string | null) => ["tools", "aggregator-apps", connectionId, userId] as const,

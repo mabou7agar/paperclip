@@ -69,6 +69,8 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { formatDateTime } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
+import { WhatsAppSenderSettings } from "./WhatsAppSenderSettings";
+import { ChatClientGroupsSettings } from "./ChatClientGroupsSettings";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/router";
 import { describeError } from "@/api/errors";
@@ -88,6 +90,7 @@ const providerNames: Record<ChatProvider, string> = {
   "microsoft-teams": "Microsoft Teams",
   telegram: "Telegram",
   "imessage-photon": "iMessage Photon",
+  whatsapp: "WhatsApp",
 };
 
 const providerLifecycleGuidance: Record<
@@ -126,6 +129,10 @@ const providerLifecycleGuidance: Record<
   "imessage-photon": {
     reconnect: "Reconnect verifies the same Photon project and line allocation, then recovers eligible missed messages.",
     remove: "Disconnect archives this channel and removes its saved secret. Your Photon project, number, subscription, and Messages history remain in Photon.",
+  },
+  whatsapp: {
+    reconnect: "Reconnect links the same WhatsApp number again by QR code or pairing code. To use a different number, unlink this one first, or add another channel for it.",
+    remove: "Disconnect archives this channel and logs the number out of WhatsApp. Messages already on the phone stay in WhatsApp.",
   },
   telegram: {
     reconnect:
@@ -630,15 +637,25 @@ function Settings({
               }
             />
           )}
-          {endpoint.provider === "microsoft-teams" && (
+          {(endpoint.provider === "microsoft-teams" || endpoint.provider === "whatsapp") && (
             <SettingToggle
               label="Allow group chats"
-              detail="The bot may participate in group chats where it is installed."
+              detail={endpoint.provider === "whatsapp"
+                ? "Team members can mention this number in any group it is in. Groups with a client are answered either way."
+                : "The bot may participate in group chats where it is installed."}
               checked={endpoint.allowGroupChats ?? false}
               pending={updateEndpoint.isPending}
               onChange={(allowGroupChats) =>
                 updateEndpoint.mutate({ allowGroupChats })
               }
+            />
+          )}
+          {endpoint.provider !== "imessage-photon" && endpoint.provider !== "agentmail" && (
+            <QuietChatSetting
+              key={`${endpoint.id}:${endpoint.setup?.quietChatCloseMinutes ?? 30}`}
+              minutes={endpoint.setup?.quietChatCloseMinutes ?? 30}
+              pending={updateEndpoint.isPending}
+              onSave={(quietChatCloseMinutes) => updateEndpoint.mutate({ quietChatCloseMinutes })}
             />
           )}
         </div>
@@ -653,6 +670,60 @@ function Settings({
       />}
       {endpoint.provider === "slack" && <SlackSetupAdvanced label="Slack tools"><SlackToolsSettings companyId={endpoint.companyId} endpointId={endpointId} /></SlackSetupAdvanced>}
     </section>
+  );
+}
+
+/**
+ * "Close quiet chats after": a chat whose agent had the last word closes
+ * silently after this many minutes without activity; the next message starts
+ * a new conversation. Nothing is sent to the chat. 0 (Off) keeps chats open.
+ */
+function QuietChatSetting({
+  minutes,
+  pending,
+  onSave,
+}: {
+  minutes: number;
+  pending: boolean;
+  onSave: (minutes: number | null) => void;
+}) {
+  const enabled = minutes > 0;
+  const [draft, setDraft] = useState(String(enabled ? minutes : 30));
+  const parsed = Number(draft);
+  const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= 10080;
+  return (
+    <div className="flex flex-wrap items-center gap-3 py-3">
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-medium">Close quiet chats after</p>
+        <p className="text-xs text-muted-foreground">
+          When the agent had the last word and nothing happens for this long, the chat closes quietly. Nothing is sent to the chat; the next message starts a new conversation.
+        </p>
+      </div>
+      {enabled && (
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="number"
+            min={1}
+            max={10080}
+            inputMode="numeric"
+            aria-label="Minutes before a quiet chat closes"
+            className="h-8 w-20 rounded-md border border-input bg-background px-2 text-sm"
+            value={draft}
+            disabled={pending}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={() => { if (valid && parsed !== minutes) onSave(parsed); }}
+            onKeyDown={(event) => { if (event.key === "Enter" && valid && parsed !== minutes) onSave(parsed); }}
+          />
+          minutes
+        </label>
+      )}
+      <ToggleSwitch
+        aria-label="Close quiet chats"
+        checked={enabled}
+        disabled={pending}
+        onCheckedChange={(checked) => onSave(checked ? (valid ? parsed : 30) : null)}
+      />
+    </div>
   );
 }
 
@@ -855,11 +926,12 @@ function Access({
           </div>
         )}
       </div>
-      <SlackSetupAdvanced label="Guest access">
+      {endpoint.provider === "whatsapp" ? <WhatsAppSenderSettings endpoint={endpoint} /> : <SlackSetupAdvanced label="Guest access">
         <SettingToggle label="Allow unlinked people"
           detail="People without linked accounts can start isolated tasks. They cannot approve actions, spend, or manage access. Requests are refused when isolation is unavailable."
           checked={allowUnlinked} pending={updatePolicy.isPending} onChange={value => updatePolicy.mutate(value)} />
-      </SlackSetupAdvanced>
+      </SlackSetupAdvanced>}
+      {(endpoint.provider === "whatsapp" || endpoint.provider === "telegram") && <ChatClientGroupsSettings endpoint={endpoint} />}
       {endpoint.provider === "slack" && <SlackSetupAdvanced label="Personal Slack search"><SlackSearchAccess companyId={endpoint.companyId} endpointId={endpointId} /></SlackSetupAdvanced>}
     </section>
   );

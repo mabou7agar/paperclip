@@ -6,7 +6,7 @@ import { useDesignSandbox } from "../context/DesignSandboxContext";
 import { DesignSandboxTasks } from "./DesignSandboxTasks";
 import { useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
@@ -23,7 +23,7 @@ import { IssuesList } from "../components/IssuesList";
 import { readIssueSortParams, type IssueSort } from "../lib/issue-sort";
 import { TaskViewsMenu } from "../components/TaskViewsMenu";
 import { Button } from "@/components/ui/button";
-import { CircleDot, Plus } from "lucide-react";
+import { CircleDot, MessagesSquare, Plus } from "lucide-react";
 import type { Issue } from "@paperclipai/shared";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCombinedInboxTasksEnabled } from "../hooks/useCombinedInboxTasksEnabled";
@@ -41,6 +41,7 @@ import {
   type TaskViewKey,
 } from "../lib/task-views";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
+import { issueChatRequestFilters } from "../lib/issue-filters";
 
 const WORKSPACE_FILTER_ISSUE_LIMIT = 1000;
 const ISSUES_PAGE_SIZE = 100;
@@ -216,6 +217,20 @@ function OrganizationIssues({
       return next;
     }, { replace: true });
   }, [setSearchParams, syncedSearch]);
+  // Chat conversations are tasks too, but they stay off the default board
+  // and list; "Show chats" (URL ?chats=show) brings them back.
+  const showChats = searchParams.get("chats") === "show";
+  const chatFilters = issueChatRequestFilters({ showChats });
+  const handleShowChatsChange = useCallback((checked: boolean) => {
+    setSearchParams(current => {
+      const next = new URLSearchParams(current);
+      if (syncedSearch) next.set("q", syncedSearch);
+      else next.delete("q");
+      if (checked) next.set("chats", "show");
+      else next.delete("chats");
+      return next;
+    }, { replace: true });
+  }, [setSearchParams, syncedSearch]);
   const participantAgentId = searchParams.get("participantAgentId") ?? undefined;
   const initialWorkspaces = searchParams.getAll("workspace").filter((workspaceId) => workspaceId.length > 0);
   const workspaceIdFilter = initialWorkspaces.length === 1 ? initialWorkspaces[0] : undefined;
@@ -286,6 +301,7 @@ function OrganizationIssues({
       "with-routine-executions",
       includeAgentCreatedTasks,
       originKind,
+      showChats ? "with-chats" : "without-chats",
       "infinite",
       issuePageSize,
       serverSortField,
@@ -299,6 +315,7 @@ function OrganizationIssues({
       includeRoutineExecutions: true,
       includeAgentCreatedTasks,
       originKind,
+      ...chatFilters,
       limit: issuePageSize,
       offset: pageParam,
       sortField: serverSortField,
@@ -357,18 +374,30 @@ function OrganizationIssues({
       initialAssignees={searchParams.get("assignee") ? [searchParams.get("assignee")!] : undefined}
       initialWorkspaces={initialWorkspaces.length > 0 ? initialWorkspaces : undefined}
       initialStatuses={initialStatuses}
-      toolbarContext={toolbarContext}
+      toolbarContext={(
+        <div className="flex min-w-0 items-center gap-2">
+          {toolbarContext}
+          <Button size="sm" variant="outline" asChild>
+            <Link to="/chats" aria-label="Chats">
+              <MessagesSquare className="h-4 w-4 sm:mr-1" />
+              <span className="hidden sm:inline">Chats</span>
+            </Link>
+          </Button>
+        </div>
+      )}
       initialSearch={syncedSearch}
       onSearchChange={handleSearchChange}
       enableAgentCreatedVisibilityFilter
       routineTasksOnly={routineTasksOnly}
       onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
+      showChats={showChats}
+      onShowChatsChange={handleShowChatsChange}
       sort={sort}
       onSortChange={handleSortChange}
       hasMoreIssues={hasMoreServerIssues}
       onLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy ? { participantAgentId, workspaceId: workspaceIdFilter, originKind, ...(includeBlockedBy ? { includeBlockedBy: true } : {}) } : undefined}
+      searchFilters={{ participantAgentId, workspaceId: workspaceIdFilter, originKind, ...chatFilters, ...(includeBlockedBy ? { includeBlockedBy: true } : {}) }}
     />
   );
 }

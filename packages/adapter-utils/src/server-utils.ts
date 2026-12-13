@@ -794,7 +794,7 @@ type PaperclipWakeRecovery = {
 };
 
 export type PaperclipExternalChatProvider =
-  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "speko";
+  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "whatsapp" | "speko";
 
 type PaperclipWakePayload = {
   githubReviewConfigurations: Array<{ key: string; instructions: string }>;
@@ -835,6 +835,7 @@ type PaperclipWakePayload = {
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
+  blockerParked: PaperclipWakeBlockerParked | null;
   commentIds: string[];
   latestCommentId: string | null;
   comments: PaperclipWakeComment[];
@@ -1340,6 +1341,15 @@ function normalizePaperclipWakeChildIssueSummary(
   return { id, identifier, title, status, priority, summary };
 }
 
+type PaperclipWakeBlockerParked = { blockerIssueId: string | null; blockerIssueIdentifier: string | null };
+
+function normalizePaperclipWakeBlockerParked(value: unknown): PaperclipWakeBlockerParked | null {
+  const parked = parseObject(value);
+  const blockerIssueId = asString(parked.blockerIssueId, "").trim() || null;
+  const blockerIssueIdentifier = asString(parked.blockerIssueIdentifier, "").trim() || null;
+  return blockerIssueId || blockerIssueIdentifier ? { blockerIssueId, blockerIssueIdentifier } : null;
+}
+
 function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlockerStall | null {
   const stall = parseObject(value);
   const text = (field: unknown) => asString(field, "").trim() || null;
@@ -1690,6 +1700,7 @@ const PAPERCLIP_EXTERNAL_CHAT_PROVIDERS =
     "telegram",
     "speko",
     "imessage-photon",
+    "whatsapp",
   ]);
 
 function normalizePaperclipExternalChatProvider(
@@ -1937,6 +1948,7 @@ export function normalizePaperclipWakePayload(
       false,
     ),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
+    blockerParked: normalizePaperclipWakeBlockerParked(payload.blockerParked),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
     comments,
@@ -2519,6 +2531,18 @@ function renderPaperclipWakePromptBody(
           "",
         ]
       : [];
+  // Every comment from another agent wakes a task's assignee. Information-only
+  // notes sent that way start runs that only answer "nothing to do", which wake
+  // the next agent in turn; notifyAssignee: false saves them without a wake.
+  const quietCommentGuidanceLines = externalChatContract
+    ? []
+    : [
+        "When a comment you post only acknowledges, cross-links, or notes something that asks nothing of that task's assignee (for example a changed card ID), send it with `notifyAssignee: false` so it is saved without waking them, or skip it. Leave the default when the comment gives, changes, or delivers something the assignee must act on.",
+        "Evidence you attach to a task (logs, screenshots, recordings) returns a `shareUrl` that opens without a Paperclip login. When you report results on a GitHub pull request or a Jira issue, list the evidence there with those `shareUrl` links (images as `![name](shareUrl)` on GitHub), not only on the Paperclip task. Never post a `shareUrl` outside the task's own pull request or Jira issue.",
+        "Background watches and \"I'll be notified\" do not survive the end of your run: nothing wakes you when other work finishes. Before ending a run while work is still pending elsewhere, wait for it in the foreground, set the task `blocked` by the task it depends on (its completion wakes you), or schedule an issue monitor (`executionPolicy.monitor.nextCheckAt`) and confirm `monitorNextCheckAt` is set.",
+        "A task is linked to a Jira issue automatically when its title contains the Jira key (for example `OS-1906`), and Paperclip moves that Jira issue's status itself whenever the task status changes. Put a Jira key in a task title only when the task is that Jira issue's work, never for QA, follow-up or reference tasks (mention the key in the description instead). Do not transition linked Jira issues by hand; change the Paperclip task status instead.",
+        "Owner question cards (questions and confirmations for the board) are pushed to the owner's phone. When you can, ask one question per card with at most 12 options and no free-text \"Other\" option, and avoid confirmations that require a rejection reason, so the owner can answer with one tap; put long context in the task, not in the card.",
+      ];
   const lines = resumedSession
     ? [
         "## Paperclip Resume Delta",
@@ -2531,6 +2555,7 @@ function renderPaperclipWakePromptBody(
           : [
               "Fetch the API thread only when `fallbackFetchNeeded` is true or you need broader history than this batch.",
             ]),
+        ...quietCommentGuidanceLines,
         "",
         ...externalInteractionContinuationLines,
         ...wakeContractLines,
@@ -2561,6 +2586,7 @@ function renderPaperclipWakePromptBody(
               "Only fetch the API thread when `fallbackFetchNeeded` is true or you need broader history than this batch.",
             ]
           : []),
+        ...quietCommentGuidanceLines,
         "",
         ...externalInteractionContinuationLines,
         ...wakeContractLines,
@@ -2710,6 +2736,9 @@ function renderPaperclipWakePromptBody(
     lines.push(
       "- execution scope: respond or triage the human comment; do not treat blocker-dependent deliverable work as unblocked",
     );
+    if (normalized.reason === "interaction_pending" && normalized.interactionKind === "request_confirmation" && normalized.sourceRunId) {
+      lines.push(`- addressed confirmation: record the decision first. If it accepts a technical handoff and already authorizes a next action on the original blocker, deliver that action in this run with an ordinary comment on the source task and resume: true. Use the original source run (${normalized.sourceRunId}) to identify the task. Preserve every approval and dependency hold. If the handoff cannot be delivered, leave the existing continuation in place.`);
+    }
     if (normalized.interactionKind === "request_confirmation" &&
         (normalized.interactionStatus === "accepted" || normalized.interactionStatus === "rejected")) {
       lines.push("- resolved decision follow-up: consolidate the saved decision and route its required next step to the responsible task or worker; all existing approval, access and dependency holds remain; do not rerun completed work or start blocked implementation");
@@ -3130,6 +3159,21 @@ function renderPaperclipWakePromptBody(
       `- Escalate: comment on this issue with what is stuck and what the board must do on ${label} (its Retry or reassignment), so the board sees it here.`,
       `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until the board acts.`,
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
+    );
+  }
+
+  if (normalized.blockerParked) {
+    const label = normalized.blockerParked.blockerIssueIdentifier ?? normalized.blockerParked.blockerIssueId ?? "unknown";
+    lines.push(
+      "",
+      "## Blocker handed back",
+      "",
+      `Your blocker ${label} was just set to blocked. Whoever set it may be waiting for you.`,
+      `Read ${label}'s latest comments first. Then choose one, and stop:`,
+      `- Act on the hand-off: do what it asks of you, or answer it with a comment on ${label}.`,
+      `- Re-plan: if this task no longer needs ${label}, remove the dependency and continue.`,
+      "- Escalate: comment on this issue with what is stuck and who must decide.",
+      `This task still depends on ${label}: do not mark it done and do not redo ${label}'s work.`,
     );
   }
 

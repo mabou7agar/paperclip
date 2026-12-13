@@ -69,6 +69,7 @@ const chatProviderName = (provider) =>
     slack: "Slack",
     telegram: "Telegram",
     "imessage-photon": "iMessage Photon",
+    whatsapp: "WhatsApp",
   })[provider];
 const channelMethod = (
   provider,
@@ -434,6 +435,14 @@ const apps = [
       { register: "https://photon.codes/", docs: "https://photon.codes/docs/spectrum-ts/providers/imessage/connection-and-routing" }),
   ],
   [
+    "whatsapp", "WhatsApp",
+    "Let people start and continue Paperclip work with an agent from WhatsApp, using a phone number you link by QR code.",
+    "communication", "whatsapp.com", ["https://wa.me/*", "https://web.whatsapp.com/*"],
+    channelMethod("whatsapp", [], ["direct_message"],
+      "Use a dedicated WhatsApp number for this agent. Paperclip shows a QR code: open WhatsApp on that phone, go to Linked devices, and scan it (or link with a pairing code instead). Direct messages only; each person links their WhatsApp number to their Paperclip account before the agent acts for them. This uses WhatsApp's linked-device protocol rather than the WhatsApp Business API, so use a number you are prepared to have restricted by WhatsApp.",
+      { docs: "https://faq.whatsapp.com/1317564962315842" }),
+  ],
+  [
     "telegram",
     "Telegram",
     "Let people start and continue Paperclip work with an agent from Telegram.",
@@ -598,6 +607,35 @@ const apps = [
       { serverUrl: "https://mcp.context7.com/mcp" },
       "S1",
       "Connect Context7 to give agents current library documentation.",
+    ),
+  ],
+  [
+    "fish-audio",
+    "Fish Audio",
+    "Make voice-overs, clone voices with permission, and turn speech into text.",
+    "content",
+    "fish.audio",
+    ["https://api.fish.audio/mcp*"],
+    method(
+      "mcp-oauth",
+      "mcp_remote",
+      "oauth",
+      {
+        serverUrl: "https://api.fish.audio/mcp",
+        authorizationEndpoint: "https://fish.audio/oauth/authorize",
+        tokenEndpoint: "https://api.fish.audio/oauth/token",
+        scopesHint: ["mcp"],
+      },
+      "S2",
+      "Connect Fish Audio for voice-overs, sound effects and transcripts. Paperclip registers its own OAuth client with Fish Audio; no developer-console setup is needed. Recordings use the credits of the Fish Audio team you pick when you sign in.",
+      {
+        label: "Sign in with Fish Audio",
+        consoleLinks: { docs: "https://docs.fish.audio" },
+        warnings: [
+          "Recording speech spends Fish Audio credits.",
+          "Clone a voice only with the speaker's permission.",
+        ],
+      },
     ),
   ],
   [

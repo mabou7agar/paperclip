@@ -1,3 +1,4 @@
+import { ordinaryChatConversation } from "../services/owner-card-push.js";
 import { assertCanCreateProgressReview } from "../services/issue-review-progress.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
@@ -67,8 +68,13 @@ import {
   acceptSteeredIdentity,
   rejectSteeredIdentity,
 } from "../services/run-identity.js";
-import { createHash, randomUUID } from "node:crypto";
-import { Router, type Request, type Response } from "express";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import nodePath from "node:path";
+import type { Readable } from "node:stream";
+import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -321,6 +327,11 @@ import {
   findExistingIssueBlockersResolvedWakeForReadyState,
   shouldWakeOnRestoredBlockedDependency,
 } from "../services/issue-dependency-wakeups.js";
+import { listBlockerParkedWakeups } from "../services/blocker-parked-wakeups.js";
+import { isFamilyTaskAssignee } from "../services/unblock-owner-wake.js";
+import {
+  applyIssueExecutionPolicyTransitionWithReviewerFallback, assertReviewEscalationAgent, resolveReviewEscalationAgentId,
+} from "../services/review-escalation-agent.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import {
   executionWorkspaceService as executionWorkspaceServiceDirect,
@@ -1449,6 +1460,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_assigned",
   "issue_blockers_resolved",
   "issue_blocker_stalled",
+  "issue_blocker_parked",
   "issue_commented",
   "issue_comment_mentioned",
   "issue_dependencies_blocked",
@@ -4136,6 +4148,7 @@ export function issueRoutes(
     requestedPolicy: unknown,
   ) {
     const policy = normalizeIssueExecutionPolicy(requestedPolicy);
+    if (policy?.reviewEscalationAgentId) await assertReviewEscalationAgent(db, companyId, policy);
     if (req.actor.type !== "agent") return policy;
     const trust = await resolveAgentTrustForIssue(
       { agentId: req.actor.agentId, runId: req.actor.runId },
@@ -4577,13 +4590,157 @@ export function issueRoutes(
     }
   }
 
+  // Evidence share links: a permanent, unguessable URL for one attachment that
+  // opens without a Paperclip login, so evidence can be linked from GitHub
+  // pull requests and Jira issues. The token is an HMAC of the attachment id,
+  // so no table is needed; rotating PAPERCLIP_EVIDENCE_LINK_SECRET (or, when it
+  // is unset, BETTER_AUTH_SECRET) revokes every link at once.
+  function evidenceLinkKey(): Buffer | null {
+    const explicit = process.env.PAPERCLIP_EVIDENCE_LINK_SECRET?.trim();
+    if (explicit) return Buffer.from(explicit, "utf8");
+    const authSecret = process.env.BETTER_AUTH_SECRET?.trim();
+    if (!authSecret) return null;
+    return createHmac("sha256", authSecret).update("paperclip-evidence-link:v1").digest();
+  }
+
+  function evidenceLinkToken(attachmentId: string): string | null {
+    const key = evidenceLinkKey();
+    if (!key) return null;
+    return createHmac("sha256", key).update(`attachment:${attachmentId}`).digest("base64url");
+  }
+
+  function evidenceTokenMatches(attachmentId: string, token: string): boolean {
+    const expected = evidenceLinkToken(attachmentId);
+    if (!expected || typeof token !== "string") return false;
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(token, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  function evidenceShareUrl(attachmentId: string): string | null {
+    const token = evidenceLinkToken(attachmentId);
+    const base = process.env.PAPERCLIP_PUBLIC_URL?.trim().replace(/\/+$/, "");
+    if (!token || !base) return null;
+    return `${base}/api/evidence/${encodeURIComponent(attachmentId)}/${token}`;
+  }
+
+  // Evidence bucket mirror: when <instance>/secrets/evidence-bucket.json (or
+  // PAPERCLIP_EVIDENCE_BUCKET_CONFIG) names an S3-compatible bucket such as
+  // DigitalOcean Spaces, every new issue attachment is also copied there, and
+  // evidence links serve from the bucket first. Paperclip's own storage is
+  // unchanged. The file holds the credentials, so it lives with the other
+  // server secrets and is re-read when it changes.
+  type EvidenceBucket = { client: S3Client; bucket: string; prefix: string };
+  let evidenceBucketCache: { file: string; mtimeMs: number; bucket: EvidenceBucket | null } | null = null;
+
+  function evidenceBucketConfigPath(): string {
+    return process.env.PAPERCLIP_EVIDENCE_BUCKET_CONFIG?.trim()
+      || nodePath.join(nodePath.dirname(resolveDefaultSecretsKeyFilePath()), "evidence-bucket.json");
+  }
+
+  function evidenceBucket(): EvidenceBucket | null {
+    const file = evidenceBucketConfigPath();
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(file).mtimeMs;
+    } catch {
+      evidenceBucketCache = null;
+      return null;
+    }
+    if (evidenceBucketCache && evidenceBucketCache.file === file && evidenceBucketCache.mtimeMs === mtimeMs) {
+      return evidenceBucketCache.bucket;
+    }
+    let bucket: EvidenceBucket | null = null;
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      const text = (key: string) => (typeof raw[key] === "string" ? (raw[key] as string).trim() : "");
+      const endpoint = text("endpoint");
+      const name = text("bucket");
+      const accessKeyId = text("accessKeyId");
+      const secretAccessKey = text("secretAccessKey");
+      if (endpoint && name && accessKeyId && secretAccessKey) {
+        const prefix = text("prefix").replace(/^\/+/, "");
+        bucket = {
+          bucket: name,
+          prefix: prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix,
+          client: new S3Client({
+            endpoint,
+            region: text("region") || "us-east-1",
+            forcePathStyle: raw.forcePathStyle === true,
+            credentials: { accessKeyId, secretAccessKey },
+            requestChecksumCalculation: "WHEN_REQUIRED",
+          }),
+        };
+      } else {
+        logger.warn({ file }, "evidence bucket config is incomplete; evidence is not mirrored");
+      }
+    } catch (err) {
+      logger.warn(
+        { file, reason: err instanceof Error ? err.message : String(err) },
+        "evidence bucket config is unreadable; evidence is not mirrored",
+      );
+    }
+    evidenceBucketCache = { file, mtimeMs, bucket };
+    return bucket;
+  }
+
+  async function mirrorEvidence(objectKey: string, body: Buffer, contentType: string) {
+    const target = evidenceBucket();
+    if (!target) return;
+    try {
+      await target.client.send(new PutObjectCommand({
+        Bucket: target.bucket,
+        Key: `${target.prefix}${objectKey}`,
+        Body: body,
+        ContentType: contentType,
+      }));
+    } catch (err) {
+      logger.warn(
+        { objectKey, reason: err instanceof Error ? err.message : String(err) },
+        "failed to mirror evidence to the bucket",
+      );
+    }
+  }
+
+  async function openEvidenceFromBucket(
+    objectKey: string,
+    range: { start: number; end: number } | undefined,
+  ): Promise<{ stream: Readable; contentType?: string; contentLength?: number } | null> {
+    const source = evidenceBucket();
+    if (!source) return null;
+    try {
+      const result = await source.client.send(new GetObjectCommand({
+        Bucket: source.bucket,
+        Key: `${source.prefix}${objectKey}`,
+        ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}),
+      }));
+      if (!result.Body) return null;
+      return {
+        stream: result.Body as Readable,
+        contentType: result.ContentType,
+        contentLength: result.ContentLength,
+      };
+    } catch (err) {
+      const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (status !== 404) {
+        logger.warn(
+          { objectKey, reason: err instanceof Error ? err.message : String(err) },
+          "evidence bucket read failed; serving from Paperclip storage",
+        );
+      }
+      return null;
+    }
+  }
+
   function withContentPath<T extends { id: string }>(attachment: T) {
     const contentPath = `/api/attachments/${attachment.id}/content`;
+    const shareUrl = evidenceShareUrl(attachment.id);
     return {
       ...attachment,
       contentPath,
       openPath: contentPath,
       downloadPath: `${contentPath}?download=1`,
+      ...(shareUrl ? { shareUrl } : {}),
     };
   }
 
@@ -9008,6 +9165,12 @@ export function issueRoutes(
       excludeRoutineExecutions:
         req.query.excludeRoutineExecutions === "true" ||
         req.query.excludeRoutineExecutions === "1",
+      excludeChats:
+        req.query.excludeChats === "true" ||
+        req.query.excludeChats === "1",
+      includeChats:
+        req.query.includeChats === "true" ||
+        req.query.includeChats === "1",
       includePluginOperations:
         req.query.includePluginOperations === "true" ||
         req.query.includePluginOperations === "1",
@@ -9184,6 +9347,12 @@ export function issueRoutes(
       excludeRoutineExecutions:
         req.query.excludeRoutineExecutions === "true" ||
         req.query.excludeRoutineExecutions === "1",
+      excludeChats:
+        req.query.excludeChats === "true" ||
+        req.query.excludeChats === "1",
+      includeChats:
+        req.query.includeChats === "true" ||
+        req.query.includeChats === "1",
       includePluginOperations:
         req.query.includePluginOperations === "true" ||
         req.query.includePluginOperations === "1",
@@ -10515,6 +10684,7 @@ export function issueRoutes(
                 eq(chatEndpoints.externalExecutionPolicy, "restricted"),
                 eq(chatConversations.companyId, lockedIssue.companyId),
                 eq(chatConversations.issueId, lockedIssue.id),
+                ordinaryChatConversation(),
               ),
             )
             .limit(1);
@@ -10645,6 +10815,10 @@ export function issueRoutes(
               issue: lockedIssue,
               policy: executionPolicy,
               previousPolicy: executionPolicy,
+              reviewEscalationAgentId: lockedIssue.status === "in_review" && executionPolicy?.stages.length
+                ? await resolveReviewEscalationAgentId(db, lockedIssue.companyId, executionPolicy)
+                  .catch((err) => { logger.warn({ err, issueId: lockedIssue.id }, "failed to resolve the review escalation agent"); return null; })
+                : null,
               requestedStatus: sourceIssueStatus,
               requestedAssigneePatch: {},
               actor: {
@@ -14490,6 +14664,7 @@ export function issueRoutes(
         reopen: reopenRequested,
         resume: resumeRequested,
         interrupt: interruptRequested,
+        notifyAssignee: commentNotifyAssignee,
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
@@ -14892,6 +15067,11 @@ export function issueRoutes(
       const previousExecutionPolicy = normalizeIssueExecutionPolicy(
         existing.executionPolicy ?? null,
       );
+      // A newly named review escalation agent must be a usable agent of this company.
+      const requestedEscalationAgentId = (updateFields.executionPolicy as NormalizedExecutionPolicy | null | undefined)?.reviewEscalationAgentId ?? null;
+      if (requestedEscalationAgentId && requestedEscalationAgentId !== (previousExecutionPolicy?.reviewEscalationAgentId ?? null)) {
+        await assertReviewEscalationAgent(db, existing.companyId, { reviewEscalationAgentId: requestedEscalationAgentId });
+      }
       const nextExecutionPolicy =
         updateFields.executionPolicy !== undefined
           ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
@@ -14912,7 +15092,7 @@ export function issueRoutes(
 
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
-        : applyIssueExecutionPolicyTransition({
+        : await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, existing, {
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
@@ -14935,6 +15115,12 @@ export function issueRoutes(
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         reviewAssessment,
+        // Resolved now, not only when saved: a paused or removed agent must not receive a capped review.
+        reviewEscalationAgentId: existing.status === "in_review" && nextExecutionPolicy?.stages.length
+          ? await resolveReviewEscalationAgentId(db, existing.companyId, nextExecutionPolicy)
+            // A failed lookup must not block the reviewer's decision; the human receives it.
+            .catch((err) => { logger.warn({ err, issueId: existing.id }, "failed to resolve the review escalation agent"); return null; })
+          : null,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
       });
@@ -14972,7 +15158,7 @@ export function issueRoutes(
           (owner === "board" || "userId" in owner)
         ) {
           throw forbidden(
-            "Agents may only name themselves as an unblock owner",
+            "Agents may only name themselves, or the assignee of the parent or a sibling task, as an unblock owner",
           );
         }
         if (owner !== "board" && "agentId" in owner) {
@@ -14991,12 +15177,17 @@ export function issueRoutes(
             throw unprocessable(
               "Unblock owner agent must belong to the issue company",
             );
+          // An agent may name itself, or the agent assigned the parent or a
+          // sibling task: a hand-off inside one piece of work must be able to
+          // reach the agent it is for.
           if (
             req.actor.type === "agent" &&
-            req.actor.agentId !== owner.agentId
+            req.actor.agentId !== owner.agentId &&
+            !(await isFamilyTaskAssignee(db, { companyId: existing.companyId,
+              issue: { id: existing.id, parentId: existing.parentId ?? null }, agentId: owner.agentId }))
           ) {
             throw forbidden(
-              "Agents may only name themselves as an unblock owner",
+              "Agents may only name themselves, or the assignee of the parent or a sibling task, as an unblock owner",
             );
           }
         } else if (owner !== "board" && "userId" in owner) {
@@ -15857,6 +16048,23 @@ export function issueRoutes(
             ),
           },
         });
+      if (transition.reviewerFallback) {
+        // Recorded after the update committed, so it never describes a review that did not start.
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: "system",
+          actorId: "review_participant_fallback",
+          action: "issue.review_participant_fallback",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            stageId: transition.reviewerFallback.stageId,
+            reviewerAgentId: transition.reviewerFallback.agentId,
+            reason: "No configured participant of the review stage was eligible (each is the author under review or the acting reviewer); the company default review escalation agent reviews instead.",
+          },
+        }).catch((err) => logger.warn({ err, issueId: issue.id }, "failed to record the review participant fallback"));
+      }
 
       if (
         existing.status === "in_progress" &&
@@ -16232,6 +16440,9 @@ export function issueRoutes(
             identifier: issue.identifier,
             issueTitle: issue.title,
             authorizationReason: issueMutationAuthorizationReason,
+            ...(actor.actorType === "agent" && commentNotifyAssignee === false
+              ? { notifyAssignee: false }
+              : {}),
             ...(resumeRequested === true
               ? { resumeIntent: true, followUpRequested: true }
               : {}),
@@ -16517,6 +16728,7 @@ export function issueRoutes(
               issueAtCommentStart: existing,
               reopened,
               currentStatus: issue.status,
+              quietAgentComment: actorIsAgent && commentNotifyAssignee === false,
             });
 
           if (
@@ -16573,6 +16785,16 @@ export function issueRoutes(
                   : {}),
               },
             });
+          }
+        }
+
+        // A task parked as blocked, by anyone, tells the assignees waiting on it, once per transition.
+        if (existing.status !== "blocked" && issue.status === "blocked") {
+          // The status change already committed; a failed lookup must not fail it.
+          const parkedWakeups = await listBlockerParkedWakeups(db, { companyId: issue.companyId, blockerIssueId: issue.id })
+            .catch((err) => { logger.warn({ err, issueId: issue.id }, "failed to list waiters of a parked blocker"); return []; });
+          for (const parked of parkedWakeups) {
+            addWakeup(parked.agentId, { ...parked.wakeup, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId });
           }
         }
 
@@ -19873,6 +20095,9 @@ export function issueRoutes(
           identifier: currentIssue.identifier,
           issueTitle: currentIssue.title,
           authorizationReason: commentAuthorizationReason,
+          ...(actor.actorType === "agent" && req.body.notifyAssignee === false
+            ? { notifyAssignee: false }
+            : {}),
           ...(isDirectParentReportDecision(commentAccessDecision)
             ? { directParentReportGrant: true }
             : {}),
@@ -20148,6 +20373,8 @@ export function issueRoutes(
           issueAtCommentStart: issue,
           reopened,
           currentStatus: wakeIssueSnapshot.status,
+          // An agent's information-only note (notifyAssignee: false) wakes nobody.
+          quietAgentComment: actorIsAgent && req.body.notifyAssignee === false,
         });
         if (assigneeId && !goalCommentSteered && shouldWakeAssigneeForComment) {
           if (reopened) {
@@ -20224,6 +20451,14 @@ export function issueRoutes(
                   : {}),
               },
             });
+          }
+        }
+
+        if (issueBeforeCommentDecision.status !== "blocked" && currentIssue.status === "blocked") {
+          const parkedWakeups = await listBlockerParkedWakeups(db, { companyId: currentIssue.companyId, blockerIssueId: currentIssue.id })
+            .catch((err) => { logger.warn({ err, issueId: currentIssue.id }, "failed to list waiters of a parked blocker"); return []; });
+          for (const parked of parkedWakeups) {
+            addWakeup(parked.agentId, { ...parked.wakeup, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId });
           }
         }
 
@@ -20616,6 +20851,10 @@ export function issueRoutes(
         });
       }
 
+      // Best effort and not awaited: a bucket outage never fails an upload, and
+      // evidence links fall back to Paperclip storage for anything not mirrored.
+      void mirrorEvidence(stored.objectKey, file.buffer, stored.contentType);
+
       const {
         artifactWorkProductId: _artifactWorkProductId,
         ...attachmentResponse
@@ -20624,22 +20863,15 @@ export function issueRoutes(
     },
   );
 
-  router.get("/attachments/:attachmentId/content", async (req, res, next) => {
-    const attachmentId = req.params.attachmentId as string;
-    const attachment = await getAccessibleResource(
-      req,
-      res,
-      svc.getAttachmentById(attachmentId),
-      "Attachment not found",
-    );
-    if (!attachment) return;
-    const issue = await svc.getById(attachment.issueId);
-    if (!issue) {
-      res.status(404).json({ error: "Issue not found" });
-      return;
-    }
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+  type ServedAttachment = NonNullable<Awaited<ReturnType<typeof svc.getAttachmentById>>>;
 
+  async function sendAttachmentContent(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    attachment: ServedAttachment,
+    preferEvidenceBucket = false,
+  ) {
     const contentLength = attachment.byteSize;
     const range = parseAttachmentRangeHeader(
       typeof req.headers.range === "string" ? req.headers.range : undefined,
@@ -20652,13 +20884,15 @@ export function issueRoutes(
       return;
     }
 
-    const object = await storage.getObject(
-      attachment.companyId,
-      attachment.objectKey,
-      range.kind === "range"
-        ? { range: { start: range.start, end: range.end } }
-        : undefined,
-    );
+    const requestedRange =
+      range.kind === "range" ? { start: range.start, end: range.end } : undefined;
+    const object =
+      (preferEvidenceBucket ? await openEvidenceFromBucket(attachment.objectKey, requestedRange) : null)
+      ?? await storage.getObject(
+        attachment.companyId,
+        attachment.objectKey,
+        requestedRange ? { range: requestedRange } : undefined,
+      );
     const responseContentType = resolveAttachmentResponseContentType({
       storedContentType: attachment.contentType,
       objectContentType: object.contentType,
@@ -20716,6 +20950,43 @@ export function issueRoutes(
       String(contentLength || object.contentLength || 0),
     );
     object.stream.pipe(res);
+  }
+
+  router.get("/attachments/:attachmentId/content", async (req, res, next) => {
+    const attachmentId = req.params.attachmentId as string;
+    const attachment = await getAccessibleResource(
+      req,
+      res,
+      svc.getAttachmentById(attachmentId),
+      "Attachment not found",
+    );
+    if (!attachment) return;
+    const issue = await svc.getById(attachment.issueId);
+    if (!issue) {
+      res.status(404).json({ error: "Issue not found" });
+      return;
+    }
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    await sendAttachmentContent(req, res, next, attachment);
+  });
+
+  // Public evidence link (see evidenceShareUrl). No login: the token is the
+  // capability. Any mismatch answers 404 so ids cannot be probed.
+  router.get("/evidence/:attachmentId/:token", async (req, res, next) => {
+    const attachmentId = req.params.attachmentId as string;
+    const token = req.params.token as string;
+    if (!evidenceTokenMatches(attachmentId, token)) {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
+    const attachment = await svc.getAttachmentById(attachmentId);
+    if (!attachment) {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    await sendAttachmentContent(req, res, next, attachment, true);
   });
 
   router.delete("/attachments/:attachmentId", async (req, res) => {

@@ -1,6 +1,10 @@
+import { phaseRoutingAppliesTo } from "../restricted-agents.js";
+import { ordinaryChatConversation } from "../owner-card-push.js";
+import { claimRunnerPolicyRecovery } from "../recovery/runner-policy-claim.js";
+import { loadRunnerPolicyTrust } from "../recovery/runner-policy-trust.js";
 import { pendingAddressedInteractionReceiptSql } from "../../repositories/addressed-interactions.js";
 import { completionReceiptSourceReady, taskCompletionReceiptState, TASK_COMPLETION_RECEIPT_REASON } from "../task-completion-receipts.js";
-import { addressedInteractionWakeState, addressedInteractionWakeAlreadyConsumed, blockingDispositionContinuationAllowed } from "../addressed-interaction-wake.js";
+import { addressedInteractionWakeState, addressedInteractionWakeAlreadyConsumed, blockingDispositionContinuationAllowed, readSettledBlockingDispositionContinuation } from "../addressed-interaction-wake.js";
 import { assertPluginWakeupReceipt, isPluginWakeupReceiptCollision } from "../plugin-wakeup-receipts.js";
 import { monitoringService } from "../monitoring.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -182,6 +186,8 @@ import {
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { allowsDependencyBlockedWake, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import { isAnsweredQuestionForBlockedTask } from "../blocked-task-question-answer.js";
+import { verifyBlockerParkedWake } from "../blocker-parked-wakeups.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
   evaluateAgentInvokability,
@@ -1092,14 +1098,39 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       );
       const readiness = dependencyReadiness.get(issueId);
       const unresolvedBlockerCount = readiness?.unresolvedBlockerCount ?? 0;
-      // The run's wake request records who asked for it.
-      const blockerStallVerified = unresolvedBlockerCount > 0 && await verifyBlockerStallWake(db, {
+      const disposition = unresolvedBlockerCount > 0
+        ? await readSettledBlockingDispositionContinuation(db, {
+          companyId: run.companyId, issueId, agentId: run.agentId, contextSnapshot: context,
+        })
+        : null;
+      if (disposition?.handoff) {
+        const now = new Date();
+        const reason = "The deciding run already delivered the handoff to the source task";
+        const cancelled = await setRunStatus(run.id, "cancelled", {
+          finishedAt: now, error: reason, errorCode: "blocking_disposition_already_forwarded",
+          resultJson: { ...parseObject(run.resultJson), blockingDispositionHandoff: disposition.handoff },
+        });
+        if (cancelled) {
+          // Keep the interaction idempotency fence. The handoff consumed this receipt.
+          await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: now });
+          await releaseIssueExecutionAndPromote(cancelled, {
+            suppressImmediateRecovery: true, deferredPostCommitEffects,
+          });
+        }
+        return null;
+      }
+      // The run's wake request records who asked for it, and under which key.
+      const wakeRequest = unresolvedBlockerCount > 0 && run.wakeupRequestId
+        ? await db.select({ actor: agentWakeupRequests.requestedByActorType, idempotencyKey: agentWakeupRequests.idempotencyKey })
+          .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0] ?? null)
+        : null;
+      const blockerStallVerified = unresolvedBlockerCount > 0 && (await verifyBlockerStallWake(db, {
         companyId: run.companyId, issueId, contextSnapshot: context,
-        requestedByActorType: run.wakeupRequestId
-          ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
-            .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
-          : null,
-      });
+        requestedByActorType: wakeRequest?.actor ?? null,
+      }) || await verifyBlockerParkedWake(db, {
+        // A blocker its own worker parked wakes each waiter once per transition.
+        companyId: run.companyId, issueId, contextSnapshot: context, idempotencyKey: wakeRequest?.idempotencyKey,
+      }));
       if (
         unresolvedBlockerCount > 0 &&
         !allowsDependencyBlockedWake(
@@ -1111,9 +1142,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           companyId: run.companyId, issueId, agentId: run.agentId, contextSnapshot: context,
           excludeTaskOwnerAndCreator: true,
           allowTaskOwnerFromBlockingSource: true,
-        }) !== "pending" && !await blockingDispositionContinuationAllowed(db, {
-          companyId: run.companyId, issueId, agentId: run.agentId, contextSnapshot: context, requireSettledDecision: true,
-        })
+        }) !== "pending" && !disposition &&
+        // An answer to the assignee's own question still reaches it, once; its scheduled retries do not.
+        !(!run.scheduledRetryReason && await isAnsweredQuestionForBlockedTask(db, {
+          companyId: run.companyId, issueId, agentId: run.agentId, contextSnapshot: context,
+          idempotencyKey: wakeRequest?.idempotencyKey,
+        }))
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -1182,7 +1216,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         )).limit(1)
       : [];
     const sourceRoute = phaseRouteDispatchSchema.safeParse(parseObject(parseObject(retrySource?.profile).adapterDispatch).phaseRoute).data;
-    const phaseRoute = run.runtimeMode === "legacy" && !run.startedAt
+    // A restricted agent keeps its own adapter, model and tool limits (phase routing would drop them).
+    const phaseRoute = run.runtimeMode === "legacy" && !run.startedAt && phaseRoutingAppliesTo({ adapterConfig: agent.adapterConfig as Record<string, unknown> | null })
       ? await phaseRoutingService(db).resolve({
           companyId: run.companyId, agentId: agent.id, userId: responsibleUserId,
           adapterType: agent.adapterType, runtimeConfig: agent.runtimeConfig, agentRole: agent.role,
@@ -1337,6 +1372,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ) {
                 return { kind: "stale" as const, run: null };
               }
+
+              // Retained recovery contexts must pass the same final recheck on
+              // the comment branch as on an ordinary claim.
+              if (!await claimRunnerPolicyRecovery(tx, lockedRun, loadRunnerPolicyTrust))
+                return { kind: "stale" as const, run: null };
 
               if (lockedRun.invocationSource === "automation") {
                 const admission = readChatControlRecoveryAdmission(lockedRun);
@@ -1626,6 +1666,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             startedAt: run.startedAt ?? claimedAt,
             updatedAt: claimedAt,
           };
+          if (nativeReviewContext && context.wakeReason === "runner_policy_recovery") return null;
           if (nativeReviewContext) {
             if (run.scheduledRetryReason === "native_provider_overloaded") {
               const predecessor = await lockIssueExecutionClaim(tx);
@@ -1646,6 +1687,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
+            if (!await claimRunnerPolicyRecovery(claimTx, lockedRun, loadRunnerPolicyTrust)) return null;
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, () => assertNoExternalOverlap(claimTx, run.companyId, run.agentId));
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
@@ -3388,6 +3430,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     eq(chatEndpoints.externalExecutionPolicy, "restricted"),
                     eq(chatConversations.companyId, agent.companyId),
                     eq(chatConversations.issueId, issueId),
+                    ordinaryChatConversation(),
                   ),
                 )
                 .limit(1);
@@ -4121,7 +4164,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               enrichedContextSnapshot,
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
-                contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
+                contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType })
+              || await verifyBlockerParkedWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+                contextSnapshot: enrichedContextSnapshot, idempotencyKey: opts.idempotencyKey }),
             ) || await addressedInteractionWakeState(tx as unknown as Db, {
               companyId: issue.companyId, issueId: issue.id, agentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -4129,6 +4174,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               allowTaskOwnerFromBlockingSource: true,
             }) === "pending" || await blockingDispositionContinuationAllowed(tx as unknown as Db, {
               companyId: issue.companyId, issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot,
+            }) || await isAnsweredQuestionForBlockedTask(tx as unknown as Db, {
+              // An answer to the assignee's own question is the input it waits for.
+              companyId: issue.companyId, issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot,
+              idempotencyKey: opts.idempotencyKey,
             }));
 
           if (blockedInteractionWake) {

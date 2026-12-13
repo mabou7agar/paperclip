@@ -275,6 +275,19 @@ export { companyUsageHealth } from "./company_usage_health.js";
 export { companyMonitoringPolicies } from "./company_monitoring_policies.js";
 
 export { providerQuotaProbes } from "./provider_quota_probes.js";
+export { externalDatabaseConnections, type ExternalDatabaseConnectionConfig } from "./external_database_connections.js";
+export { externalServers } from "./external_servers.js";
+export { companyAcademyDataSources } from "./company_academy_data_sources.js";
+export {
+  companyPlatformApiConnections,
+  type PlatformApiProfile,
+  type PlatformStaffApproval,
+  type PlatformPlanChanges,
+  type PlatformActionDefinition,
+  type PlatformInfoTopic,
+  type PlatformInfoTopicQuery,
+  type PlatformLocalizedText,
+} from "./company_platform_api_connections.js";
 export { companyObservability } from "./company_observability.js";
 
 export * from "./prompt_injection_prevention.js";
@@ -287,3 +300,8 @@ export { issueThreadInteractionIdempotencyKeys } from "./issue_thread_interactio
 export { projectTaskExecutionPolicies, executionAdmissions, executionAdmissionProjectCharges } from "./execution_admissions.js";
 export { budgetEvaluationWork } from "./budget_evaluation_work.js";
 export { nativeProviderArtifacts, nativeProviderArtifactReferences } from "./native_provider_artifacts.js";
+
+export { runnerRecoveryPolicies } from "./runner_recovery_policies.js";
+
+export { runnerRecoveryResults } from "./runner_recovery_results.js";
+export { runnerRecoveryCompanySettings } from "./runner_recovery_policies.js";

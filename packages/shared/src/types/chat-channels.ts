@@ -15,6 +15,7 @@ export const CHAT_PROVIDERS = [
   "speko",
   "agentmail",
   "imessage-photon",
+  "whatsapp",
 ] as const;
 export type ChatProvider = (typeof CHAT_PROVIDERS)[number];
 
@@ -243,6 +244,86 @@ export interface ChatEndpointSetupState {
   callbackSurfaces?: ChatEndpointCallbackSurfaces;
   /** True when at least one previously observed callback still targets an old public URL. */
   callbacksNeedUpdate?: boolean;
+  /**
+   * Telegram and WhatsApp. Pending owner question cards on ordinary tasks are
+   * pushed to the linked owner's DM unless this is explicitly false.
+   */
+  ownerCardPush?: boolean;
+  /**
+   * WhatsApp only. What happens to messages from people who are not linked to
+   * a Paperclip user: "ignore" (no reply) or "client" (answered as a customer,
+   * restricted to customer questions). Mirrors allowUnlinkedPeople.
+   */
+  whatsAppUnknownSenders?: WhatsAppUnknownSenderPolicy;
+  /** WhatsApp only: per-customer message limit before messages are ignored. */
+  whatsAppCustomerRateLimit?: WhatsAppCustomerRateLimit;
+  /**
+   * WhatsApp and Telegram. In a group where staff introduced a client
+   * (academy), people who are not linked are answered as that client's
+   * customers, even when unknown senders are otherwise ignored. Default on;
+   * only an explicit false turns it off.
+   */
+  answerClientGroups?: boolean;
+  /**
+   * WhatsApp and Telegram: the restricted agent that answers customers (client
+   * groups and unlinked customers' direct chats). Staff keep the channel's
+   * assigned agent. Unset: customers are answered by the assigned agent.
+   */
+  customerAgentId?: string | null;
+  /** Who receives filed customer requests; unset means the channel's assigned agent. */
+  customerRequestAssigneeAgentId?: string | null;
+  /**
+   * WhatsApp and Telegram: route linked team members by their chat role. A
+   * member's direct chat goes to their role's route agent in staff mode; the
+   * support team group goes to supportGroupAgentId (default: the customer
+   * agent). Decided from stored data only, never from message text.
+   */
+  roleRouting?: ChatRoleRouting | null;
+  /**
+   * Close a quiet chat after this many minutes without activity once the
+   * agent had the last word. Unset means the default (30); 0 means off.
+   */
+  quietChatCloseMinutes?: number;
+}
+
+/** Role routing stored in a WhatsApp or Telegram channel's setup. */
+export interface ChatRoleRouting {
+  /** Paperclip user id to chat role (lower case letters, digits, _ or -). */
+  memberRoles: Record<string, string>;
+  /** Chat role to the agent its members' direct chats go to (the channel's assigned or customer agent). */
+  routes: Record<string, { agentId: string; mode: "staff" }>;
+  /** The support team group's agent; unset means the channel's customer agent. */
+  supportGroupAgentId?: string | null;
+  /** Receives ask_database_admin tasks from staff-mode chats. */
+  databaseAdminAgentId?: string | null;
+}
+
+/** The client (academy) staff introduced for a WhatsApp or Telegram group. */
+export interface ChatClientGroupClient {
+  academyName: string;
+  academyId: string;
+  /** Paperclip user who introduced the client (in the group or in Paperclip). */
+  introducedByUserId: string | null;
+  introducedAt: string;
+  /** Where it was introduced: a /client command in the group, or Paperclip. */
+  source: "group_command" | "paperclip";
+}
+
+export interface ChatClientGroup {
+  resourceId: string;
+  /** Provider group id (WhatsApp group JID or Telegram chat id). */
+  providerResourceId: string;
+  label: string;
+  availability: ChatResourceAvailability;
+  client: ChatClientGroupClient | null;
+}
+
+export type WhatsAppUnknownSenderPolicy = "ignore" | "client";
+
+export interface WhatsAppCustomerRateLimit {
+  /** Messages one unlinked sender may send within the window. */
+  messages: number;
+  windowMinutes: number;
 }
 
 export interface ChatEndpointSetupSecret {
@@ -370,6 +451,58 @@ export interface ChatConversation {
   lastActivityAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** One chat (a group, a thread, or a direct contact) made of short sessions. */
+export interface ChatSummaryRow {
+  /** Opaque key: endpoint, external conversation and external thread. */
+  key: string;
+  endpointId: string;
+  endpointName: string;
+  provider: ChatProvider;
+  externalConversationId: string;
+  externalThreadId: string;
+  label: string;
+  isDirectMessage: boolean;
+  /** The client (academy) of a client group, if any. */
+  academyName: string | null;
+  agentId: string | null;
+  agentName: string | null;
+  lastActivityAt: string | null;
+  /** The latest session's conversation state. */
+  state: ChatConversationState;
+  sessionCount: number;
+  openRequestCount: number;
+  latestIssueId: string;
+  latestIssueIdentifier: string | null;
+  latestIssueStatus: string | null;
+}
+
+export interface ChatSessionRow {
+  conversationId: string;
+  sessionGeneration: number;
+  state: ChatConversationState;
+  issueId: string;
+  issueIdentifier: string | null;
+  issueTitle: string | null;
+  issueStatus: string | null;
+  createdAt: string;
+  lastActivityAt: string | null;
+  closedAt: string | null;
+}
+
+export interface ChatLinkedRequestRow {
+  issueId: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface ChatDetail {
+  chat: ChatSummaryRow;
+  sessions: ChatSessionRow[];
+  requests: ChatLinkedRequestRow[];
 }
 
 export interface ChatDelivery {
@@ -542,6 +675,22 @@ export interface UpdateChatEndpointInput {
   requireAtMention?: boolean;
   allowGroupChats?: boolean;
   allowUnlinkedPeople?: boolean;
+  /** Telegram and WhatsApp: push owner question cards to the linked owner's DM (default on). */
+  ownerCardPush?: boolean;
+  /** WhatsApp only: ignore unlinked senders, or answer them as customers. */
+  whatsAppUnknownSenders?: WhatsAppUnknownSenderPolicy;
+  /** WhatsApp only: per-customer message limit. */
+  whatsAppCustomerRateLimit?: WhatsAppCustomerRateLimit;
+  /** WhatsApp and Telegram: answer unlinked people in client groups as that client's customers (default on). */
+  answerClientGroups?: boolean;
+  /** WhatsApp and Telegram: the restricted agent that answers customers (null clears it). */
+  customerAgentId?: string | null;
+  /** WhatsApp and Telegram: who receives filed customer requests (null: the assigned agent). */
+  customerRequestAssigneeAgentId?: string | null;
+  /** WhatsApp and Telegram: role routing (owner or admin only; null clears it). */
+  roleRouting?: ChatRoleRouting | null;
+  /** Close quiet chats after this many minutes (null turns it off). */
+  quietChatCloseMinutes?: number | null;
 }
 
 export interface ConfigureChatEndpointInput {

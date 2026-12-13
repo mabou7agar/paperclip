@@ -1,3 +1,4 @@
+import { endpointServesAgent } from "../customer-agent.js";
 import { chatWakeAuthorityDenied } from "./wakeup-authorization-error.js";
 import { nonDirectDestinationAllowed } from "./surfaces.js";
 import { lifecycleRuntimeFence } from "./delivery-ledger.js";
@@ -119,7 +120,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       ? await githubTaskRetryRuntimeFence(tx, endpoint, action, delivery, notice.taskRetry) : fence;
     if (
       !endpoint ||
-      endpoint.assignedAgentId !== payload.agentId ||
+      !endpointServesAgent(endpoint, payload.agentId) ||
       !delivery ||
       telegramDeliveryHasZeroMessageId(delivery, endpoint.provider) ||
       delivery.endpointId !== endpoint.id ||
@@ -168,6 +169,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       tx,
       endpoint,
       action.principalId,
+      { resource, isDirectMessage: conversation.isDirectMessage },
     );
     if (notice?.taskRetry && !githubTaskRetryDestinationMatches(delivery, conversation, resource)) throw deny("destination_binding");
     if (endpoint.provider === "github") {
