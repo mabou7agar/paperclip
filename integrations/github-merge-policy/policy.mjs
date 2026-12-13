@@ -119,7 +119,7 @@ function githubCheckBlockers(pr) {
   });
 }
 
-export function evaluateMergePolicy(policy, pr, evidence) {
+export function evaluateMergePolicy(policy, pr, evidence, { requireConfiguredTarget = true } = {}) {
   const result = (decision, reasons, details = {}) => ({
     mode: policy.mode,
     repository: pr.repository,
@@ -134,14 +134,15 @@ export function evaluateMergePolicy(policy, pr, evidence) {
   if (policy.mode !== "dry_run") return result("disabled", ["policy_disabled"]);
   const target = policy.targets.find((entry) => entry.repository.toLowerCase() === pr.repository
     && entry.baseRef === pr.baseRef);
-  if (!target) return result("out_of_scope", ["repository_or_branch_not_configured"]);
+  if (!target && requireConfiguredTarget) return result("out_of_scope", ["repository_or_branch_not_configured"]);
   if (!Array.isArray(pr.files) || pr.files.length === 0
       || pr.files.some((file) => !isPath(file?.path)
         || (file.previousPath !== undefined && !isPath(file.previousPath)))) {
     return result("owner_approval_required", ["incomplete_change_evidence"], { ownerApprovalRequired: true });
   }
-  const risk = classify(pr.files, target);
+  const risk = classify(pr.files, target ?? { lowRiskPaths: [] });
   const reasons = risk.categories.map((category) => `sensitive_change:${category}`);
+  if (!target) reasons.push("repository_or_branch_not_configured");
   if (risk.outsideAllowlist.length) reasons.push("outside_low_risk_allowlist");
   if (risk.unverifiedDocuments.length) reasons.push("document_patch_missing_or_contains_active_content");
   if (!SHA.test(pr.headSha) || !SHA.test(pr.baseSha) || pr.filesComplete !== true) {

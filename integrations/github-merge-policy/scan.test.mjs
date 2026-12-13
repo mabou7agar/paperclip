@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { authorizeReadOnlyApp } from "./github-app.mjs";
+import { authorizeOrganizationApp, authorizeReadOnlyApp } from "./github-app.mjs";
 import { validatePolicy } from "./policy.mjs";
+import { scanOrganization } from "./scan-organization.mjs";
 import { loadEvidence, runScan, scanPullRequests } from "./scan.mjs";
 
 const repository = "example/project";
@@ -18,7 +19,7 @@ const { privateKey: key, publicKey } = generateKeyPairSync("rsa", { modulusLengt
 const identity = { appId: "1", installationId: "2", repositoryId: "3", repository, key };
 const registration = { id: 1, installations_count: 1, events: [], owner: { login: "example" }, permissions };
 const installation = {
-  id: 2, app_id: 1, repository_selection: "selected", suspended_at: null, account: { login: "example" }, permissions,
+  id: 2, app_id: 1, target_type: "Organization", repository_selection: "selected", suspended_at: null, account: { login: "example" }, permissions,
 };
 const repo = { id: 3, full_name: repository };
 
@@ -234,4 +235,102 @@ test("CLI validates scope before authorization and reports a partial scan", asyn
   assert.equal(result.stdout, "");
   assert.equal(result.stderr.trim(),
     "Dry-run scan stopped. Check deployment configuration and read-only GitHub App access.");
+});
+
+test("discovers all installed repositories with metadata and scopes each scan token", async () => {
+  const installed = Array.from({ length: 101 }, (_, offset) => ({
+    id: offset + 3, name: `repo-${offset}`, full_name: `example/repo-${offset}`, owner: { login: "Example" },
+  }));
+  const revoked = [];
+  const issues = [];
+  let inventory = installed;
+  const api = async (path, token, body, method) => {
+    if (path === "/app") return registration;
+    if (path === "/app/installations/2") return { ...installation, repository_selection: "all" };
+    if (path.endsWith("/access_tokens")) {
+      issues.push(body);
+      return { token: body.repository_ids ? `token-${body.repository_ids[0]}` : "inventory", permissions: body.permissions };
+    }
+    if (path.endsWith("/token")) {
+      assert.equal(method, "DELETE");
+      revoked.push(token);
+      return;
+    }
+    if (path.includes("per_page=100")) {
+      assert.equal(token, "inventory");
+      const page = Number(new URL(path, "https://example.com").searchParams.get("page"));
+      return { total_count: inventory.length, repositories: inventory.slice((page - 1) * 100, page * 100) };
+    }
+    assert.equal(path, "/installation/repositories?per_page=2");
+    return { total_count: 1, repositories: inventory.filter((item) => token === `token-${item.id}`) };
+  };
+  const config = { ...identity, organization: "Example" };
+  const first = await authorizeOrganizationApp(config, api);
+  assert.equal(first.repositories.length, 101);
+  assert.throws(() => first.authorize("other/project"), /outside the discovered installation/);
+  const token = await first.authorize("example/repo-100");
+  await first.revoke(token);
+  assert.deepEqual(issues, [{ permissions: { metadata: "read" } }, { repository_ids: [103], permissions }]);
+  assert.deepEqual(revoked, ["inventory", "token-103"]);
+
+  const future = { id: 104, name: "new", full_name: "example/new", owner: { login: "example" } };
+  inventory = [...installed, future];
+  const second = await authorizeOrganizationApp(config, api);
+  assert.ok(second.repositories.includes("example/new"));
+  assert.equal(second.repositories.length, 102);
+  inventory = [...installed, { ...future, owner: { login: "other" } }];
+  await assert.rejects(authorizeOrganizationApp(config, api), /invalid or out-of-scope/);
+  assert.equal(revoked.at(-1), "inventory");
+});
+
+test("scans all branches with isolated tokens and never qualifies an unconfigured target", async () => {
+  const names = ["example/new", "example/project", "example/unavailable"];
+  const released = [];
+  const source = {
+    repositories: names,
+    authorize: async (repo) => repo,
+    revoke: async (token) => { released.push(token); },
+  };
+  const policy = validatePolicy({ mode: "dry_run", targets: [] });
+  const base = { protected: false, commit: { sha: "a".repeat(40) } };
+  const paths = ["auth/callback.php", "data/DatabaseClient.php", "schema/migrations/v2.sql", "docs/guide.md"];
+  const read = async (args, token) => {
+    if (args[1] === "view") {
+      assert.ok(args.includes(`github.com/${token}`));
+      return { number: Number(args[2]), state: "OPEN", isDraft: false, baseRefName: "custom",
+        headRefOid: "b".repeat(40), changedFiles: 1, statusCheckRollup: [] };
+    }
+    if (args[1] === "graphql") {
+      assert.ok(args.includes(`repo=${token.split("/")[1]}`));
+      return [{ data: { repository: { pullRequest: {
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
+      } } } }];
+    }
+    const path = args[3];
+    assert.ok(path.startsWith(`repos/${token}/`));
+    if (path.includes("/pulls?")) {
+      assert.ok(!path.includes("base="));
+      if (token === "example/unavailable") throw new Error("Read failed");
+      return token === "example/new" ? [paths.map((_, index) => ({ number: index + 1 }))] : [[]];
+    }
+    if (path.includes("/files?")) {
+      const number = Number(path.match(/pulls\/(\d+)\//)[1]);
+      return [[{ filename: paths[number - 1], status: "modified" }]];
+    }
+    if (path.includes("/rules/")) return [[]];
+    return base;
+  };
+  const report = await scanOrganization(policy, "example", source, {
+    read, evidence: async () => assert.fail("Unconfigured targets cannot load qualification evidence."),
+  });
+  assert.ok(report.partial);
+  assert.deepEqual(released.sort(), names);
+  const [newRepo, empty, unavailable] = report.repositories;
+  assert.ok(newRepo.results.every((entry) => entry.ownerApprovalRequired));
+  assert.deepEqual(newRepo.results.map((entry) => entry.reasons[0]), [
+    "sensitive_change:auth", "sensitive_change:database", "sensitive_change:migration", "repository_or_branch_not_configured",
+  ]);
+  assert.deepEqual(empty.results, []);
+  assert.equal(empty.partial, false);
+  assert.equal(unavailable.partial, true);
 });

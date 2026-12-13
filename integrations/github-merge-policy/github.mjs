@@ -23,10 +23,13 @@ const THREAD_QUERY = `
   }
 `;
 
-export async function gh(args) {
+export async function gh(args, token) {
   try {
     const command = args[0] === "api" ? [...args, "--hostname", "github.com"] : args;
-    const { stdout } = await run("gh", command, { timeout: 30_000, maxBuffer: 12 * 1024 * 1024 });
+    const { stdout } = await run("gh", command, {
+      timeout: 30_000, maxBuffer: 12 * 1024 * 1024,
+      ...(token === undefined ? {} : { env: { ...process.env, GH_TOKEN: token } }),
+    });
     return JSON.parse(stdout);
   } catch {
     // CLI errors can contain provider or credential details.

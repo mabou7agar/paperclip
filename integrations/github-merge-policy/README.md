@@ -97,7 +97,7 @@ node --test integrations/github-merge-policy/*.test.mjs
 
 Register a private GitHub App under the target repository owner. Grant read
 access to Checks, Contents, Metadata, Pull requests, and Commit statuses.
-Install it for the target repository only. The scanner polls GitHub, so leave
+Choose one repository or all repositories in the owning organization. The scanner polls GitHub, so leave
 webhooks and event subscriptions off. Keep the app private key in an
 owner-restricted credential file outside the repository.
 
@@ -110,9 +110,9 @@ node integrations/github-merge-policy/scan.mjs \
 
 Set app visibility to private in GitHub during registration. The scanner
 verifies the owning account, a single installation, event subscriptions and
-read permissions. It checks that installation's repository list with a
-metadata-only token before requesting the short-lived scanning token. The
-scanner revokes both tokens after use. It checks
+read permissions. In single-repository mode it checks the installation scope
+with a metadata-only token before requesting the short-lived scanning token.
+The scanner requests token revocation after use. It checks
 open PRs for the configured base branch and prints a JSON report. Supply
 one or more `--pr` arguments for a focused check. The optional receipt
 directory contains operator-verified `<number>.json` files in the format
@@ -120,11 +120,29 @@ above. GitHub states alone cannot substitute for those receipts.
 Use `--private-key -` to pass the app key through standard input.
 
 The default `--repository-selection selected` requires an installation
-containing only the target repository. Use `--repository-selection all` (or
-`REPOSITORY_SELECTION=all` in the service environment) only for an explicitly
-authorized organization-wide installation. The app can then mint read-only
-tokens for the organization's repositories, but each scan still mints and
-verifies a token limited to its one configured repository and branch.
+containing only the target repository. Use `--repository-selection all` for
+a focused single-repository check with an approved all-repository installation.
+
+For organization-wide coverage, choose **All repositories** in the app
+installation and run:
+
+```sh
+node integrations/github-merge-policy/scan-organization.mjs \
+  --policy /secure/merge-policy.json --organization example \
+  --app-id APP_ID --installation-id INSTALLATION_ID \
+  --private-key - --evidence-dir /secure/verified-receipts
+```
+
+Each scan rediscovers the installation's repositories with a metadata-only
+credential and scans open PRs on every base branch. Each repository gets a
+fresh read-only credential scoped to that repository. Repositories and
+branches with no policy require owner approval, even for documents. To
+qualify a low-risk change, configure its repository and branch explicitly
+and provide the same tests, review, and acceptance receipts as for a
+single-repository scan. Organization-mode receipts are under
+`<owner>/<repository>/<number>.json` in the evidence directory. Failed
+repository or PR reads mark the report partial and the process exits 2.
+A failed identity or inventory check stops the scan before it reads PRs.
 
 Schedule invocations without overlap. A thrown per-PR read or receipt error
 gets an owner-approval hold and the scan exits 2. Inspect each decision's
@@ -137,7 +155,9 @@ On a Docker-backed Paperclip host, the `systemd/` files provide an hourly
 example. Configure `APP_ID`, `INSTALLATION_ID`, `REPOSITORY_ID`, `REPOSITORY`,
 `BASE_REF`, `RUNTIME_IMAGE` (a local image ID or a pulled image by digest,
 with Node 20 or later and a system CA bundle), and
-`RELEASE_DIR` in the service environment file. Under that directory, put the
+`RELEASE_DIR` in the service environment file. For organization mode, set
+`ORGANIZATION` in place of `REPOSITORY_ID`, `REPOSITORY`, and `BASE_REF`.
+Under the release directory, put the
 full integration in `integrations/github-merge-policy/`, GitHub CLI 2.48 or
 later at `bin/gh`, the company policy in `osarh-policy.json`, and optional
 receipts in `evidence/`. Let container UID/GID 65534 read these files while

@@ -7,36 +7,46 @@ import { authorizeReadOnlyApp, revokeInstallationToken } from "./github-app.mjs"
 import { fetchPullRequest, gh } from "./github.mjs";
 import { evaluateMergePolicy, validatePolicy } from "./policy.mjs";
 
-export async function scanPullRequests(policy, target, { numbers, read = gh, evidence = async () => undefined } = {}) {
-  if (policy.mode !== "dry_run" || !policy.targets.includes(target)) throw new Error("Scan requires a dry-run target.");
-  const repository = target.repository.toLowerCase();
-  if (!numbers) {
-    const base = encodeURIComponent(target.baseRef);
-    const pages = await read(["api", "--method", "GET",
-      `repos/${repository}/pulls?state=open&base=${base}&per_page=100`, "--paginate", "--slurp"]);
-    if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) {
-      throw new Error("The open PR list was unavailable.");
-    }
-    numbers = pages.flat().map((entry) => entry.number);
+export async function listOpenPullRequests(repository, baseRef, read) {
+  const base = baseRef ? `&base=${encodeURIComponent(baseRef)}` : "";
+  const pages = await read(["api", "--method", "GET",
+    `repos/${repository}/pulls?state=open${base}&per_page=100`, "--paginate", "--slurp"]);
+  if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) {
+    throw new Error("The open PR list was unavailable.");
   }
+  return pages.flat().map((entry) => entry.number);
+}
+
+export async function scanRepositoryPullRequests(policy, repository, {
+  baseRef, numbers, read = gh, evidence = async () => undefined, requireConfiguredTarget = true,
+} = {}) {
+  if (policy.mode !== "dry_run") throw new Error("Scan requires a dry-run policy.");
+  numbers ??= await listOpenPullRequests(repository, baseRef, read);
   if (new Set(numbers).size !== numbers.length || !numbers.every((number) =>
     Number.isSafeInteger(number) && number > 0)) {
     throw new Error("The PR list could not be verified.");
   }
   const results = [];
-  const targetPolicy = { ...policy, targets: [target] };
   for (const number of numbers) {
     try {
       const pr = await fetchPullRequest(repository, number, read);
-      results.push(evaluateMergePolicy(targetPolicy, pr,
-        pr.baseRef === target.baseRef ? await evidence(number) : undefined));
+      const target = policy.targets.find((entry) => entry.repository.toLowerCase() === repository
+        && entry.baseRef === pr.baseRef);
+      results.push(evaluateMergePolicy(policy, pr, target ? await evidence(number) : undefined,
+        { requireConfiguredTarget }));
     } catch {
       results.push({ mode: "dry_run", repository, number, decision: "owner_approval_required",
         reasons: ["github_read_or_evidence_unavailable"], ownerApprovalRequired: true });
     }
   }
-  return { mode: "dry_run", repository, baseRef: target.baseRef, checkedAt: new Date().toISOString(),
+  return { mode: "dry_run", repository, ...(baseRef ? { baseRef } : {}), checkedAt: new Date().toISOString(),
     partial: results.some((entry) => entry.reasons.includes("github_read_or_evidence_unavailable")), results };
+}
+
+export async function scanPullRequests(policy, target, options = {}) {
+  if (!policy.targets.includes(target)) throw new Error("Scan requires a dry-run target.");
+  return scanRepositoryPullRequests({ ...policy, targets: [target] }, target.repository.toLowerCase(),
+    { ...options, baseRef: target.baseRef });
 }
 
 export async function loadEvidence(dir, number) {
