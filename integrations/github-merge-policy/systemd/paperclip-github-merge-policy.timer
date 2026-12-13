@@ -1,0 +1,9 @@
+[Unit]
+Description=Scan GitHub pull requests for Paperclip every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

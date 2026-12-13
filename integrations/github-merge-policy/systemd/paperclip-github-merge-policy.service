@@ -1,0 +1,16 @@
+[Unit]
+Description=Paperclip GitHub pull request dry-run scan
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/github-merge-policy.conf
+LoadCredential=github-app.pem:/etc/paperclip/github-merge-policy.pem
+StateDirectory=paperclip-github-merge-policy
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=20min
+ExecStart=/opt/paperclip/operators/github-merge-policy/scanner/systemd/run-scan.sh
+ExecStopPost=/opt/paperclip/operators/github-merge-policy/scanner/systemd/run-scan.sh --cleanup

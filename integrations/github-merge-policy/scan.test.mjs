@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { authorizeReadOnlyApp } from "./github-app.mjs";
+import { validatePolicy } from "./policy.mjs";
+import { loadEvidence, runScan, scanPullRequests } from "./scan.mjs";
+
+const repository = "example/project";
+const permissions = Object.fromEntries(
+  ["checks", "contents", "metadata", "pull_requests", "statuses"].map((name) => [name, "read"]),
+);
+const { privateKey: key, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const identity = { appId: "1", installationId: "2", repositoryId: "3", repository, key };
+const registration = { id: 1, installations_count: 1, events: [], owner: { login: "example" }, permissions };
+const installation = {
+  id: 2, app_id: 1, repository_selection: "selected", suspended_at: null, account: { login: "example" }, permissions,
+};
+const repo = { id: 3, full_name: repository };
+
+test("uses one repository and read-only permissions when minting an app token", async () => {
+  const calls = [];
+  const token = await authorizeReadOnlyApp(identity, async (path, auth, body, method) => {
+    calls.push([path, method]);
+    if (path === "/installation/token") {
+      assert.equal(method, "DELETE");
+      assert.equal(auth, "metadata-token");
+      return;
+    }
+    if (path === "/installation/repositories?per_page=2") {
+      assert.ok(["metadata-token", "fixture-token"].includes(auth));
+      return { total_count: 1, repositories: [repo] };
+    }
+    const [header, payload, signature] = auth.split(".");
+    assert.equal(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`),
+      publicKey, Buffer.from(signature, "base64url")), true);
+    const claims = JSON.parse(Buffer.from(payload, "base64url"));
+    assert.equal(claims.iss, 1);
+    assert.ok(claims.exp - claims.iat <= 600 && claims.iat <= Math.floor(Date.now() / 1000));
+    if (path === "/app") return registration;
+    if (path === "/app/installations/2") return installation;
+    assert.equal(path, "/app/installations/2/access_tokens");
+    if (!body.repository_ids) {
+      assert.deepEqual(body, { permissions: { metadata: "read" } });
+      return { token: "metadata-token", permissions: body.permissions };
+    }
+    assert.deepEqual(body, { repository_ids: [3], permissions });
+    return { token: "fixture-token", permissions };
+  });
+  assert.equal(token, "fixture-token");
+  assert.equal(calls.length, 7);
+});
+
+test("rejects writable, unscoped, or mismatched identities", async () => {
+  const cases = [
+    ["/app", { ...registration, permissions: { ...permissions, pull_requests: "write" } }],
+    ["/app", { ...registration, events: ["pull_request"] }],
+    ["/app", { ...registration, id: 99 }],
+    ["/app", { ...registration, installations_count: 2 }],
+    ["/app", { ...registration, events: undefined }],
+    ["/app", { ...registration, owner: { login: "other" } }],
+    ["/app/installations/2", { ...installation, repository_selection: "all" }],
+    ["/app/installations/2", { ...installation, suspended_at: "2026-12-13T00:00:00Z" }],
+    ["/app/installations/2", { ...installation, account: { login: "other" } }],
+    ["/app/installations/2", { ...installation, id: 99 }],
+    ["/app/installations/2", { ...installation, app_id: 99 }],
+    ["/app/installations/2", { ...installation, permissions: { ...permissions, contents: "write" } }],
+    ["/app/installations/2", { ...installation, permissions: { ...permissions, issues: "read" } }],
+    ["/app/installations/2/access_tokens", { token: "fixture-token", permissions: { ...permissions, issues: "write" } }],
+    ["/app/installations/2/access_tokens", { token: "", permissions }],
+    ["/installation/repositories?per_page=2", { total_count: 2, repositories: [repo, { id: 5 }] }],
+    ["/installation/repositories?per_page=2", { total_count: 1, repositories: [] }],
+    ["/installation/repositories?per_page=2", { total_count: 1, repositories: [{ ...repo, id: 9 }] }],
+    ["/installation/repositories?per_page=2", { total_count: 1, repositories: [{ ...repo, full_name: "example/other" }] }],
+  ];
+  const standard = {
+    "/app": registration,
+    "/app/installations/2": installation,
+    "/app/installations/2/access_tokens": { token: "fixture-token", permissions },
+    "/installation/repositories?per_page=2": { total_count: 1, repositories: [repo] },
+  };
+  const messages = {
+    "/app": /must be repository-owner managed/,
+    "/app/installations/2": /must use selected repositories/,
+    "/app/installations/2/access_tokens": /did not issue a verified read-only/,
+    "/installation/repositories?per_page=2": /must expose exactly the configured repository/,
+  };
+  for (const [path, response] of cases) {
+    await assert.rejects(authorizeReadOnlyApp(identity, async (url, _token, body) => {
+      if (url === "/app/installations/2/access_tokens" && !body.repository_ids) {
+        return { token: "metadata-token", permissions: body.permissions };
+      }
+      return url === path ? response : standard[url];
+    }),
+      messages[path]);
+  }
+});
+
+test("scans each open PR once, keeps sensitive changes held and reports unavailable evidence", async () => {
+  const baseSha = "a".repeat(40);
+  const headSha = "b".repeat(40);
+  const view = (number) => ({
+    number, state: "OPEN", isDraft: false, mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED",
+    changedFiles: 1, baseRefName: "production", headRefOid: headSha, statusCheckRollup: [],
+  });
+  const policy = validatePolicy({ mode: "dry_run", targets: [{
+    repository, baseRef: "production", requiredChecks: ["build"],
+    reviewerIds: ["reviewer"], acceptorIds: ["lead"], lowRiskPaths: ["docs/"],
+  }] });
+  const [target] = policy.targets;
+  const refs = new Map([[11, "config/auth.php"], [12, "database/dump.sql"], [13, "database/migrations/move.sql"]]);
+  const starts = new Map();
+  const read = async (args) => {
+    if (args[1] === "view") {
+      const number = Number(args[2]);
+      starts.set(number, (starts.get(number) ?? 0) + 1);
+      if (number === 14) throw new Error("GitHub read failed");
+      return view(number);
+    }
+    if (args[1] === "graphql") return [{ data: { repository: { pullRequest: {
+      reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
+    } } } }];
+    assert.deepEqual(args.slice(0, 3), ["api", "--method", "GET"]);
+    const path = args[3];
+    if (path.includes("/pulls?")) return [[{ number: 11 }, { number: 12 }], [{ number: 13 }, { number: 14 }]];
+    if (path.includes("/files?")) {
+      const number = Number(path.match(/pulls\/(\d+)\//)[1]);
+      return [[{ filename: refs.get(number), status: "modified" }]];
+    }
+    if (path.includes("/rules/")) return [[]];
+    return { protected: false, commit: { sha: baseSha } };
+  };
+  const report = await scanPullRequests(policy, target, { read });
+  assert.equal(report.mode, "dry_run");
+  assert.equal(report.partial, true);
+  assert.ok(report.results.every((result) => result.ownerApprovalRequired === true));
+  assert.deepEqual(report.results.map((result) => result.reasons[0]), [
+    "sensitive_change:auth", "sensitive_change:database", "sensitive_change:migration",
+    "github_read_or_evidence_unavailable",
+  ]);
+  assert.deepEqual([...starts], [[11, 2], [12, 2], [13, 2], [14, 1]]);
+  await assert.rejects(scanPullRequests({ ...policy, mode: "disabled" }, target, { read }));
+  await assert.rejects(scanPullRequests(policy, target, { numbers: [11, 11], read }));
+  await assert.rejects(scanPullRequests(policy, target, { numbers: [-1], read }));
+  assert.deepEqual((await scanPullRequests(policy, target, { read: async () => [[]] })).results, []);
+  const invalidReceipt = await scanPullRequests(policy, target, {
+    numbers: [11], read, evidence: async () => JSON.parse("invalid JSON"),
+  });
+  assert.equal(invalidReceipt.partial, true);
+  assert.deepEqual(invalidReceipt.results[0].reasons, ["github_read_or_evidence_unavailable"]);
+  const twoTargets = validatePolicy({ ...policy, targets: [target, { ...target, baseRef: "stage" }] });
+  const outOfScope = await scanPullRequests(twoTargets, target, {
+    numbers: [11],
+    read: async (args) => args[1] === "view" ? { ...view(11), baseRefName: "stage" } : read(args),
+    evidence: async () => assert.fail("A different branch must never load evidence for this scan."),
+  });
+  assert.equal(outOfScope.baseRef, "production");
+  assert.equal(outOfScope.results[0].decision, "out_of_scope");
+});
+
+test("CLI validates scope before authorization and reports a partial scan", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "merge-policy-test-"));
+  context.after(() => rm(dir, { force: true, recursive: true }));
+  const policyFile = join(dir, "policy.json");
+  const keyFile = join(dir, "key");
+  const fixture = { mode: "dry_run", targets: [{
+    repository, baseRef: "production", requiredChecks: ["build"],
+    reviewerIds: ["reviewer"], acceptorIds: ["lead"], lowRiskPaths: ["docs/"],
+  }] };
+  await writeFile(policyFile, JSON.stringify(fixture));
+  await writeFile(keyFile, "test-key");
+  const args = (repo = repository, base = "production") => [
+    "--policy", policyFile, "--repo", repo, "--base-ref", base, "--private-key", keyFile,
+  ];
+  const neverAuthorize = { authorize: () => assert.fail("validation must stop before authorization") };
+  await assert.rejects(runScan(args("example/other"), neverAuthorize), /requires a dry-run target/);
+  await assert.rejects(runScan(args(repository, "staging"), neverAuthorize), /requires a dry-run target/);
+  for (const invalid of ["0", "1.5", "9007199254740993"]) {
+    await assert.rejects(runScan([...args(), "--pr", invalid], neverAuthorize), /Expected positive/);
+  }
+  assert.deepEqual(await runScan([...args(), "--pr", "11"], {
+    authorize: async () => "test-token",
+    revoke: async (token) => assert.equal(token, "test-token"),
+    scan: async (_policy, _target, { numbers }) => {
+      assert.deepEqual(numbers, [11]);
+      return { partial: true };
+    },
+  }), { report: { partial: true }, exitCode: 2 });
+
+  assert.equal(await loadEvidence(dir, 11), undefined);
+  await writeFile(join(dir, "11.json"), '{"secret-fixture-marker":');
+  await assert.rejects(loadEvidence(dir, 11), SyntaxError);
+  const scannerSource = new URL("./scan.mjs", import.meta.url).href;
+  const stdinProbe = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { runScan } from ${JSON.stringify(scannerSource)};
+    await runScan(process.argv.slice(1), {
+      authorize: ({ key }) => {
+        if (key.toString("utf8") !== "fixture-stdin-key") process.exit(1);
+        return "fixture-token";
+      },
+      revoke: async () => {},
+      scan: () => ({ partial: false }),
+    });
+  `, "--", ...args().slice(0, -2), "--private-key", "-"],
+  { input: "fixture-stdin-key", encoding: "utf8" });
+  assert.equal(stdinProbe.status, 0, stdinProbe.stderr);
+  await writeFile(policyFile, JSON.stringify({ ...fixture, mode: "disabled" }));
+  await assert.rejects(runScan(args(), neverAuthorize), /requires a dry-run target/);
+  const entry = fileURLToPath(new URL("./scan.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [entry, ...args()], { encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trim(),
+    "Dry-run scan stopped. Check deployment configuration and read-only GitHub App access.");
+});

@@ -90,5 +90,54 @@ hold. Both base and head must match current GitHub refs.
 Qualification tests use Node's built-in runner:
 
 ```sh
-node --test integrations/github-merge-policy/policy.test.mjs
+node --test integrations/github-merge-policy/*.test.mjs
 ```
+
+## Scheduled dry runs with a GitHub App
+
+Register a private GitHub App under the target repository owner. Grant read
+access to Checks, Contents, Metadata, Pull requests, and Commit statuses.
+Install it for the target repository only. The scanner polls GitHub, so leave
+webhooks and event subscriptions off. Keep the app private key in an
+owner-restricted credential file outside the repository.
+
+```sh
+node integrations/github-merge-policy/scan.mjs \
+  --policy /secure/merge-policy.json --repo example/project --base-ref main \
+  --app-id APP_ID --installation-id INSTALLATION_ID --repository-id REPOSITORY_ID \
+  --private-key /secure/github-app.pem --evidence-dir /secure/verified-receipts
+```
+
+Set app visibility to private in GitHub during registration. The scanner
+verifies the owning account, a single installation, event subscriptions and
+read permissions. It checks that installation's repository list with a
+metadata-only token before requesting the short-lived scanning token. The
+scanner revokes both tokens after use. It checks
+open PRs for the configured base branch and prints a JSON report. Supply
+one or more `--pr` arguments for a focused check. The optional receipt
+directory contains operator-verified `<number>.json` files in the format
+above. GitHub states alone cannot substitute for those receipts.
+Use `--private-key -` to pass the app key through standard input.
+
+Schedule invocations without overlap. A thrown per-PR read or receipt error
+gets an owner-approval hold and the scan exits 2. Inspect each decision's
+reasons for other incomplete input. A partial scan reports a failed service
+with its individual PR outcomes preserved. An app authorization or PR list
+failure exits 1. No scan
+triggers tests, provider runs, GitHub comments, approvals, or merges.
+
+On a Docker-backed Paperclip host, the `systemd/` files provide an hourly
+example. Configure `APP_ID`, `INSTALLATION_ID`, `REPOSITORY_ID`, `REPOSITORY`,
+`BASE_REF`, `RUNTIME_IMAGE` (a local image ID or a pulled image by digest,
+with Node 20 or later and a system CA bundle), and
+`RELEASE_DIR` in the service environment file. Under that directory, put the
+full integration in `integrations/github-merge-policy/`, GitHub CLI 2.48 or
+later at `bin/gh`, the company policy in `osarh-policy.json`, and optional
+receipts in `evidence/`. Let container UID/GID 65534 read these files while
+keeping the parent directory private on the host. Point the service's
+`scanner` symlink at the integration folder inside `RELEASE_DIR`. Use root
+ownership for the symlink, all release and ancestor directories, and the
+executable wrapper. Keep those directories and files writable only by root.
+Systemd supplies the credential on standard input. The private state
+directory has `status.json` for the most recent attempt and `latest.json`
+for the most recent report, which may predate a failed attempt.

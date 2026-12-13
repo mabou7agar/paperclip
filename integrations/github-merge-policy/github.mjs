@@ -23,7 +23,7 @@ const THREAD_QUERY = `
   }
 `;
 
-async function gh(args) {
+export async function gh(args) {
   try {
     const command = args[0] === "api" ? [...args, "--hostname", "github.com"] : args;
     const { stdout } = await run("gh", command, { timeout: 30_000, maxBuffer: 12 * 1024 * 1024 });
