@@ -1,3 +1,5 @@
+import { chatEndpointServesAgentSql } from "../chat-channels/customer-agent.js";
+import { ordinaryChatConversation } from "../owner-card-push.js";
 import { addressedInteractionWakeContext } from "../addressed-interaction-wake.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -180,6 +182,7 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "issue_blockers_resolved",
   "issue_children_completed",
   "issue_blocker_stalled",
+  "issue_blocker_parked",
   "issue_status_changed",
   "issue_tree_restored",
   "issue_recovery_action_restored",
@@ -2013,7 +2016,7 @@ export async function resolveExternalChatWakeProvider(input: {
         eq(chatConversations.issueId, input.issueId),
         inArray(chatConversations.state, ["active", "waiting"]),
         eq(chatEndpoints.provider, provider),
-        eq(chatEndpoints.assignedAgentId, input.agentId),
+        chatEndpointServesAgentSql(input.agentId),
         inArray(chatEndpoints.status, ["active", "verifying"]),
       ),
     );
@@ -2757,6 +2760,7 @@ export async function buildPaperclipWakePayload(input: {
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: input.contextSnapshot.blockerStall ?? null,
+    blockerParked: input.contextSnapshot.blockerParked ?? null,
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {
@@ -2921,6 +2925,14 @@ export function createHeartbeatRunPreparation(db: Db) {
       .select({
         chatCommunicationGuidance: chatConversations.communicationGuidance,
         chatAssignedAgentId: chatEndpoints.assignedAgentId,
+        // Only the agent id, never the rest of setup state.
+        chatCustomerAgentId: sql<string | null>`case when ${chatEndpoints.provider} in ('whatsapp', 'telegram') then ${chatEndpoints.setup}->>'customerAgentId' end`,
+        // Role routing and the group's markers decide staff mode (stored data only; see role-routing.ts).
+        chatRoleRouting: sql<unknown>`case when ${chatEndpoints.provider} in ('whatsapp', 'telegram') then ${chatEndpoints.setup}->'roleRouting' end`,
+        chatIsDirectMessage: chatConversations.isDirectMessage,
+        chatClientGroup: sql<boolean | null>`(select jsonb_typeof(r.metadata -> 'clientGroup') = 'object' from chat_endpoint_resources r where r.id = ${chatConversations.resourceId} and r.endpoint_id = ${chatConversations.endpointId})`,
+        chatSupportGroup: sql<boolean | null>`(select jsonb_typeof(r.metadata -> 'supportGroup') = 'object' from chat_endpoint_resources r where r.id = ${chatConversations.resourceId} and r.endpoint_id = ${chatConversations.endpointId})`,
+        sourceTrust: issues.sourceTrust,
         chatProvider: chatEndpoints.provider,
         // Select only the public command, never the rest of setup state.
         chatSlackCommand: sql<string | null>`case when ${chatEndpoints.provider} = 'slack' and ${chatEndpoints.status} in ('active', 'verifying') then ${chatEndpoints.setup}->>'command' end`,
@@ -2963,6 +2975,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       .leftJoin(chatConversations, and(
         eq(chatConversations.companyId, issues.companyId),
         eq(chatConversations.issueId, issues.id),
+        ordinaryChatConversation(),
       ))
       .leftJoin(chatEndpoints, and(
         eq(chatEndpoints.companyId, chatConversations.companyId),

@@ -9,7 +9,7 @@ import { measureRunPhase } from "../execution-preparation-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
-import { phaseRouteDispatchSchema, phaseRoutingService, PHASE_QUOTA_FALLBACK_RETRY_REASON, PHASE_QUOTA_RESET_WAKE_REASON } from "../phase-routing.js";
+import { isRoutedModelRejection, phaseRouteDispatchSchema, phaseRoutingService, PHASE_QUOTA_FALLBACK_RETRY_REASON, PHASE_QUOTA_RESET_WAKE_REASON } from "../phase-routing.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError } from "../remote-workspace-transport.js";
@@ -971,6 +971,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: PHASE_QUOTA_RESET_WAKE_REASON,
           maxAttempts: 1, delayMs: Math.max(1_000, Date.parse(available.retryAt) - now.getTime()),
         } : {
+          retryReason: PHASE_QUOTA_FALLBACK_RETRY_REASON, wakeReason: "phase_quota_fallback",
+          maxAttempts: phaseRoute.maxFallbackAttempts, delayMs: 1_000,
+        });
+      } else if (outcome === "failed" && phaseRoute && isRoutedModelRejection(livenessRun, phaseRoute)) {
+        await scheduleBoundedRetryForRun(livenessRun, agent, {
           retryReason: PHASE_QUOTA_FALLBACK_RETRY_REASON, wakeReason: "phase_quota_fallback",
           maxAttempts: phaseRoute.maxFallbackAttempts, delayMs: 1_000,
         });

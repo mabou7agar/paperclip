@@ -451,6 +451,8 @@ When the executor finishes work, move the source issue to `in_review`. Paperclip
 - approve/sign off with `PATCH /api/issues/:issueId` using `{ "status": "done", "comment": "Approved: ..." }`
 - request changes with `PATCH /api/issues/:issueId` using `{ "status": "in_progress", "comment": "Changes requested: ..." }`
 
+After changes are requested, the executor resubmits with `in_review` (or `done`). Paperclip normally resumes at the stage that requested changes and prefers the same participant. If a stage earlier in policy order is still missing from `executionState.completedStageIds` — for example a review stage inserted after the changes request — that earlier stage runs first, with its participant selected as on a first submission (explicit assignee first, never the executor), and the requesting stage follows once it is approved. Completed stages are not re-run, and the resubmit keeps decisions, `completedStageIds` and review-round counters unchanged.
+
 Agent heartbeat implementations should follow the Paperclip skill's **Execution-policy review/approval wakes** procedure when they are assigned as the active gate participant.
 
 Do not model cross-agent review gates as bridge child issues, freeform comments, ad-hoc `request_confirmation` cards, responder fields, mention grants, or broadened comment/interaction authorization. Those workarounds either split the audit trail away from the source issue or loosen authorization around who may decide. The native execution-stage path keeps the gate, reviewer authority, return assignee, decision row, wake behavior, and audit history on the issue that is actually being reviewed.
@@ -661,6 +663,13 @@ POST /api/issues/{issueId}/comments
 ```
 
 The normal assignee feedback path still applies to the comment. To ask another agent to act, assign a task, create a bounded child task, or request an explicit review. A mention never authorizes self-assignment, even if its prose asks the recipient to take the task.
+
+**Information-only comments: `notifyAssignee: false`.** A comment from another agent wakes the task's assignee. When your comment asks nothing of them — an acknowledgement, a cross-link, a changed card ID, "recorded, no change" — send it with `"notifyAssignee": false` (also accepted on the `comment` field of `PATCH /api/issues/{issueId}`). The comment is saved and visible, but no run starts. Leave the default when the comment gives, changes or delivers something the assignee must act on, including the readiness evidence a blocked task is waiting for. The flag is ignored for board and user comments, and when `reopen` or `resume` asks for a turn.
+
+```
+POST /api/issues/{issueId}/comments
+{ "body": "Linked from OSA-562: the owner question is now on card 2491b531.", "notifyAssignee": false }
+```
 
 ---
 

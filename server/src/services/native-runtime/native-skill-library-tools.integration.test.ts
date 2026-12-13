@@ -13,6 +13,16 @@ import { skillPackagePaths, skillPackageStore } from "../skill-package-store.js"
 import { withSkillVersionCacheLock } from "../skill-version-cache.js";
 import { getStorageService } from "../../storage/index.js";
 
+// This suite exercises skill package storage, which server/vitest.config.ts
+// turns off by default for speed. Switch it on for this file and restore it.
+const previousSkillPackageStorage = process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+beforeAll(() => { process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = "true"; });
+afterAll(() => {
+  if (previousSkillPackageStorage === undefined) delete process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+  else process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = previousSkillPackageStorage;
+});
+
+
 describe("native company skill discovery", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
@@ -205,7 +215,11 @@ describe("native company skill discovery", () => {
     expect(await f.call("load_skill", { skill: s.id, versionId: s.versionId })).toMatchObject({ path: "SKILL.md" });
   });
 
-  it.each([false, true])("loads long supporting paths from the returned inventory (repository wrapper: %s)", async repository => {
+  // The package store writes every file at its full path under the storage
+  // root. A listed path over 1000 characters plus that root exceeds macOS's
+  // 1024-byte PATH_MAX (mkdir fails with ENAMETOOLONG however short the temp
+  // directory is); Linux, where Paperclip runs, allows 4096. Run it there only.
+  it.skipIf(process.platform === "darwin").each([false, true])("loads long supporting paths from the returned inventory (repository wrapper: %s)", async repository => {
     const f = await fixture(), s = await skill(f.companyId);
     const root = repository ? "skills/review/" : "";
     const path = `${root}${("nested-" + "x".repeat(90) + "/").repeat(12)}checks.md`;

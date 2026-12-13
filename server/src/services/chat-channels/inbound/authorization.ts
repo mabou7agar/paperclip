@@ -23,6 +23,7 @@ import {
   chatEndpointResources,
   chatExternalPrincipals,
   chatIdentityLinks,
+  authUsers,
   companyMemberships,
 } from "@paperclipai/db";
 
@@ -35,6 +36,7 @@ import type {
   Author,
   Thread,
 } from "chat";
+import { answersClientGroups, clientGroupForResource } from "../client-groups/core.js";
 import { canonicalProviderResourceId, chatSurfaceKind, providerResourceLabelFromThread, providerResourceType, nonDirectDestinationAllowed } from "./surfaces.js";
 type ResourceRow = typeof chatEndpointResources.$inferSelect;
 type InboundAuthorityOptions = {
@@ -176,6 +178,12 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
     tx: DbOrTransaction,
     endpoint: EndpointRow,
     principalId: string,
+    /**
+     * The group the action belongs to, when the caller knows it. An unlinked
+     * person in a WhatsApp or Telegram client group is a customer of that
+     * client even when the channel otherwise ignores unlinked people.
+     */
+    scope?: { resource?: ResourceRow | null; isDirectMessage?: boolean },
   ): Promise<{
     allowed: boolean;
     linkedDenied: boolean;
@@ -244,7 +252,10 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
         userId: allowed ? link.userId : null,
       };
     }
-    if (!endpoint.allowUnlinkedPeople) {
+    const clientGroupGuest =
+      answersClientGroups(endpoint) &&
+      clientGroupForResource(endpoint, scope?.resource ?? null, scope?.isDirectMessage ?? true) !== null;
+    if (!endpoint.allowUnlinkedPeople && !clientGroupGuest) {
       return { allowed: false, linkedDenied: false, userId: null };
     }
     if (!endpoint.sponsorUserId) {
@@ -427,4 +438,37 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
     return resource;
   }
   return { findAuthorizedIdentityLink, ensurePrincipal, sponsorAllowsGuest, lockCurrentPrincipalAuthorization, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, ensureResource };
+}
+
+type KeyValueRow = { type: "key_value"; label: string; value: string };
+
+/**
+ * Who a linked chat sender is inside the company: their Paperclip member name
+ * and company role, shown to the agent beside the provider name so it can treat
+ * the person by role (a team role is carried in the member name, for example
+ * "Sara (Support)"). Nothing is shown for guests or when the member is missing.
+ */
+export async function chatSenderMemberRows(
+  db: DbOrTransaction,
+  companyId: string,
+  userId: string | null,
+): Promise<KeyValueRow[]> {
+  if (!userId) return [];
+  const [row] = await db
+    .select({ name: authUsers.name, role: companyMemberships.membershipRole })
+    .from(authUsers)
+    .leftJoin(
+      companyMemberships,
+      and(
+        eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, authUsers.id),
+      ),
+    )
+    .where(eq(authUsers.id, userId))
+    .limit(1);
+  if (!row) return [];
+  const rows: KeyValueRow[] = [{ type: "key_value", label: "Paperclip member", value: row.name }];
+  if (row.role) rows.push({ type: "key_value", label: "Company role", value: row.role });
+  return rows;
 }

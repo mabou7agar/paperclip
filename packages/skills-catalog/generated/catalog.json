@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/skills-catalog",
   "packageVersion": "0.3.1",
-  "generatedAt": "2026-10-06T01:21:47.421Z",
+  "generatedAt": "2026-12-05T01:10:47.179Z",
   "skills": [
     {
       "id": "paperclipai:bundled:docs:doc-maintenance",
@@ -107,6 +107,82 @@
         }
       ],
       "contentHash": "sha256:f2592d81f616628a3eba92636616424f2eed82ec22bb504240a58f6be115e407"
+    },
+    {
+      "id": "paperclipai:bundled:paperclip-operations:request-intake",
+      "key": "paperclipai/bundled/paperclip-operations/request-intake",
+      "kind": "bundled",
+      "category": "paperclip-operations",
+      "slug": "request-intake",
+      "name": "request-intake",
+      "description": "Take in a bug report or feature request from any source (chat, email, Jira, a customer, an agent), turn it into one well-formed task, deduplicate it, set priority, route it to the right owner, and track it until the requester is told the outcome.",
+      "path": "catalog/bundled/paperclip-operations/request-intake",
+      "entrypoint": "SKILL.md",
+      "trustLevel": "markdown_only",
+      "compatibility": "compatible",
+      "defaultInstall": false,
+      "recommendedForRoles": [
+        "manager",
+        "ceo",
+        "support",
+        "product",
+        "engineer"
+      ],
+      "requires": [],
+      "tags": [
+        "paperclip",
+        "intake",
+        "bugs",
+        "feature-requests",
+        "triage",
+        "workflow"
+      ],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 8099,
+          "sha256": "739cb8163ad4284b2ae77fc7c27f3aa101be2071665d79134d1aa1747dd4d8fe"
+        }
+      ],
+      "contentHash": "sha256:36bd11d180b1dd4ce40e9cd7c1210fd4525c9cf54a387f2afc3d57222b2f1947"
+    },
+    {
+      "id": "paperclipai:bundled:paperclip-operations:skill-finder",
+      "key": "paperclipai/bundled/paperclip-operations/skill-finder",
+      "kind": "bundled",
+      "category": "paperclip-operations",
+      "slug": "skill-finder",
+      "name": "skill-finder",
+      "description": "Find the skills a task, agent or team is missing, install the best match from the Paperclip catalog, the company library or an external registry, attach it to the right agents, and improve installed skills when they fall short, with audit and test runs before anything goes live.",
+      "path": "catalog/bundled/paperclip-operations/skill-finder",
+      "entrypoint": "SKILL.md",
+      "trustLevel": "markdown_only",
+      "compatibility": "compatible",
+      "defaultInstall": false,
+      "recommendedForRoles": [
+        "ceo",
+        "manager",
+        "cto",
+        "engineer"
+      ],
+      "requires": [],
+      "tags": [
+        "paperclip",
+        "skills",
+        "discovery",
+        "automation",
+        "workflow"
+      ],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 7619,
+          "sha256": "00fc17f68f1553888c246c1d0f728bfc5b811da9cc328e1d37cf2fdb4d73c7ee"
+        }
+      ],
+      "contentHash": "sha256:46d6fd9687b89f64a8f8017e310909f03db120f092b61a0c55e68eb9d8a53dd1"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:status-card-query",
@@ -557,6 +633,84 @@
         }
       ],
       "contentHash": "sha256:276d85e98a4732f278204e26438aa95fde158dd2d15c1e427c4c7c7d492e769d"
+    },
+    {
+      "id": "paperclipai:optional:marketing:marketing-campaign",
+      "key": "paperclipai/optional/marketing/marketing-campaign",
+      "kind": "optional",
+      "category": "marketing",
+      "slug": "marketing-campaign",
+      "name": "marketing-campaign",
+      "description": "Plan, produce, launch and measure a marketing campaign for any company, from goal and audience through channel plan, content calendar, creative briefs, approvals, launch tasks and a results report, using Paperclip tasks so every asset has an owner and a deadline.",
+      "path": "catalog/optional/marketing/marketing-campaign",
+      "entrypoint": "SKILL.md",
+      "trustLevel": "markdown_only",
+      "compatibility": "compatible",
+      "defaultInstall": false,
+      "recommendedForRoles": [
+        "cmo",
+        "marketing",
+        "growth",
+        "content",
+        "creative-director"
+      ],
+      "requires": [],
+      "tags": [
+        "marketing",
+        "campaign",
+        "content-calendar",
+        "growth",
+        "social",
+        "ads"
+      ],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 4931,
+          "sha256": "aa34bed0b3407211747736516e8f88d8d2d3509cb68d9b8d997a223bb213b7b6"
+        }
+      ],
+      "contentHash": "sha256:8805afe486072c8842fe6ab4ffbedbcf245e59f1a0efaf1f99c5f998e3e54d39"
+    },
+    {
+      "id": "paperclipai:optional:marketing:marketing-video-production",
+      "key": "paperclipai/optional/marketing/marketing-video-production",
+      "kind": "optional",
+      "category": "marketing",
+      "slug": "marketing-video-production",
+      "name": "marketing-video-production",
+      "description": "Produce short marketing videos end to end, from brief and script approval through voice-over, captions, music, motion graphics, quality gates and delivery, in any language and brand, using the Paperclip media studio or any box with FFmpeg and Remotion.",
+      "path": "catalog/optional/marketing/marketing-video-production",
+      "entrypoint": "SKILL.md",
+      "trustLevel": "markdown_only",
+      "compatibility": "compatible",
+      "defaultInstall": false,
+      "recommendedForRoles": [
+        "cmo",
+        "marketing",
+        "creative-director",
+        "video-editor",
+        "designer"
+      ],
+      "requires": [],
+      "tags": [
+        "marketing",
+        "video",
+        "voice-over",
+        "captions",
+        "remotion",
+        "content"
+      ],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 5960,
+          "sha256": "2ae45088e88ed5e92acef3744ac4e1a50f6fd62c377c4902aa61992f2c97f6f0"
+        }
+      ],
+      "contentHash": "sha256:c2455124f3f83deee23e755f670ad7d23f526d31bb99c059f6533d4c7e19ebce"
     },
     {
       "id": "paperclipai:optional:product:design-critique",

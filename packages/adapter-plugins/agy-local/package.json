@@ -1,0 +1,16 @@
+{
+  "name": "paperclip-adapter-agy-local",
+  "version": "0.1.1",
+  "description": "Paperclip adapter that runs Google's Antigravity CLI (agy) with the host's Google sign-in",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "paperclip": {
+    "adapterUiParser": "1.0.0"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./server": "./src/server.js",
+    "./ui-parser": "./src/ui-parser.js"
+  }
+}

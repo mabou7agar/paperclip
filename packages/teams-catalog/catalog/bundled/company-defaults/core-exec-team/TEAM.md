@@ -23,6 +23,8 @@ tags:
 requiredSkills:
   - paperclipai/bundled/paperclip-operations/task-planning
   - paperclipai/bundled/paperclip-operations/issue-triage
+  - paperclipai/bundled/paperclip-operations/request-intake
+  - paperclipai/bundled/paperclip-operations/skill-finder
   - paperclipai/bundled/software-development/github-pr-workflow
   - paperclipai/bundled/quality/qa-acceptance
 ---
@@ -33,8 +35,8 @@ The Core Exec Team is the bundled default install for a new Paperclip company. I
 
 ## Contents
 
-- `CEO` — strategy, prioritization, delegation. Uses `task-planning` and `issue-triage` to keep the inbox moving.
-- `CTO` — technical execution and engineering oversight. Reports to CEO. Uses `github-pr-workflow` for code review and merge hygiene.
+- `CEO` — strategy, prioritization, delegation. Uses `task-planning` and `issue-triage` to keep the inbox moving, `request-intake` to turn every bug report and feature request into one owned task, and `skill-finder` to give agents the skills new work needs.
+- `CTO` — technical execution and engineering oversight. Reports to CEO. Uses `github-pr-workflow` for code review and merge hygiene and `request-intake` for engineering bug reports.
 - `QA` — verifies fixes and captures evidence. Reports to CTO. Uses `qa-acceptance` for structured acceptance reports.
 - `first-project` — starter project under the CTO for converting the company goal into the first implementation task.
 - `first-heartbeat` — recurring CEO heartbeat to review priorities and confirm the next useful task.

@@ -6,6 +6,8 @@ import {
   applyIssueFilters,
   countActiveIssueFilters,
   defaultIssueFilterState,
+  issueChatRequestFilters,
+  isChatTask,
   normalizeIssueFilterState,
   resolveIssueFilterWorkspaceId,
   searchIssueFilterOptions,
@@ -288,5 +290,24 @@ describe("issue filters", () => {
     );
 
     expect(filtered).toEqual([]);
+  });
+});
+
+describe("chat tasks on the board", () => {
+  it("hides chats by default and brings them back with Show chats", () => {
+    expect(defaultIssueFilterState.showChats).toBe(false);
+    expect(issueChatRequestFilters(defaultIssueFilterState)).toEqual({ excludeChats: true });
+    expect(issueChatRequestFilters({ showChats: true })).toEqual({ includeChats: true });
+    expect(normalizeIssueFilterState({ showChats: true }).showChats).toBe(true);
+    expect(normalizeIssueFilterState({ showChats: "yes" }).showChats).toBe(false);
+    expect(countActiveIssueFilters({ ...defaultIssueFilterState, showChats: true })).toBe(1);
+  });
+
+  it("keeps chat tasks visible with Show chats even when agent-created tasks are hidden", () => {
+    const chat = makeIssue({ id: "chat", originKind: "chat_channel", createdByUserId: "user-1" });
+    const work = makeIssue({ id: "work", originKind: "manual", createdByUserId: "user-1" });
+    expect(isChatTask(chat)).toBe(true);
+    expect(applyIssueFilters([chat, work], { ...defaultIssueFilterState }, null, true).map((issue) => issue.id)).toEqual(["work"]);
+    expect(applyIssueFilters([chat, work], { ...defaultIssueFilterState, showChats: true }, null, true).map((issue) => issue.id)).toEqual(["chat", "work"]);
   });
 });

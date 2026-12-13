@@ -2964,6 +2964,19 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toContain("PAP-1723 Finish blocker (todo)");
   });
 
+  it("guides an addressed deciding run to deliver its authorized blocker handoff directly", () => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "interaction_pending", dependencyBlockedInteraction: true,
+      interactionKind: "request_confirmation", sourceRunId: "source-run",
+      issue: { id: "parent", title: "Decision requested", status: "blocked" },
+    });
+    expect(prompt).toContain("record the decision first");
+    expect(prompt).toContain("original blocker");
+    expect(prompt).toContain("original source run (source-run)");
+    expect(prompt).toContain("resume: true");
+    expect(prompt).toContain("leave the existing continuation in place");
+  });
+
   it("keeps a resolved blocked disposition limited to decision and handoff", () => {
     const prompt = renderPaperclipWakePrompt({ reason: "issue_commented", dependencyBlockedInteraction: true,
       interactionKind: "request_confirmation", interactionStatus: "accepted",
@@ -3015,6 +3028,23 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toContain(payload.dispositionRepair.instruction);
     expect(prompt).not.toContain("liveness state:");
     expect(JSON.parse(stringifyPaperclipWakePayload(payload)!)).toMatchObject({ dispositionRepair: payload.dispositionRepair });
+  });
+
+  it("tells the agent to read the hand-off when its blocker was parked by its own assignee", () => {
+    const payload = {
+      reason: "issue_blocker_parked",
+      issue: { id: "waiter-1", identifier: "CHA-9", title: "Verify the package", status: "blocked", priority: "medium" },
+      blockerParked: { blockerIssueId: "blocker-1", blockerIssueIdentifier: "CHA-8", blockerIssueStatus: "blocked",
+        blockedTransitionAt: "2026-11-22T10:00:00.000Z" },
+    };
+    expect(JSON.parse(stringifyPaperclipWakePayload(payload) ?? "{}")).toMatchObject({
+      blockerParked: { blockerIssueId: "blocker-1", blockerIssueIdentifier: "CHA-8" },
+    });
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## Blocker handed back");
+    expect(prompt).toContain("Read CHA-8's latest comments first.");
+    expect(prompt).toContain("do not mark it done");
+    expect(renderPaperclipWakePrompt({ ...payload, blockerParked: null })).not.toContain("## Blocker handed back");
   });
 
   it("tells the agent what it can do when a child or blocker stalls on the board", () => {

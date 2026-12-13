@@ -1,0 +1,12 @@
+{
+ "_about": "Studio locale for natural Saudi Arabic (Riyadh, white dialect). Copied to /studio/References/studio-locale.json on first start when STUDIO_LOCALE=ar-SA-riyadh. Edit it there, not here.",
+ "language": "ar",
+ "ttsLanguage": "ar-SA",
+ "dialect": "Saudi Arabic (Riyadh, \"white\" dialect)",
+ "standardForm": "Modern Standard Arabic",
+ "requireMarks": true,
+ "lexicon": "/studio/References/saudi-lexicon.json",
+ "defaultVoice": "saudi-energetic-male",
+ "brandName": "",
+ "sampleText": ""
+}

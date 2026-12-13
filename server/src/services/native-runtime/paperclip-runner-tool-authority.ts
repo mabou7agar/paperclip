@@ -1,3 +1,4 @@
+import { ordinaryChatConversation } from "../owner-card-push.js";
 import { completionReceiptForRun } from "../task-completion-receipts.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
@@ -306,7 +307,7 @@ export function taskBridgeApiRequest(tool: string, input: Record<string, any>): 
   const [method, path] = TASK_API_PATHS[tool]!;
   const operation = runnerApiCatalog().find(operation => operation.method === method && operation.path === path);
   if (!operation) throw new Error("runner_task_api_operation_unavailable");
-  const body = tool === "comment_on_task" ? { body: input.body, ...(input.resume === true ? { resume: true } : {}) } : tool === "write_task_document"
+  const body = tool === "comment_on_task" ? { body: input.body, ...(input.resume === true ? { resume: true } : {}), ...(input.notifyAssignee === false ? { notifyAssignee: false } : {}) } : tool === "write_task_document"
     ? { title: input.title, format: "markdown", body: input.body, baseRevisionId: input.baseRevisionId } : undefined;
   return { operationId: operation.operationId, pathParams: { id: input.taskId, ...(input.key ? { key: input.key } : {}) }, ...(body ? { body } : {}) };
 }
@@ -2238,6 +2239,7 @@ export class PaperclipRunnerToolAuthority {
       if (assigneeUserId) await this.#assertCompanyPerson(tx, assigneeUserId);
       const [externalChat] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
         eq(chatConversations.companyId, this.binding.companyId), eq(chatConversations.issueId, taskId),
+        ordinaryChatConversation(),
       )).limit(1);
       if (externalChat) throw new Error("paperclip_runner_reassignment_conversation_locked");
       return target;

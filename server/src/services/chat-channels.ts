@@ -1,3 +1,4 @@
+import { conversationAgentId, endpointServesAgent } from "./chat-channels/customer-agent.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
 import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
@@ -14,6 +15,8 @@ import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js
 import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messages.js";
 import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
+import { chatConversationNeedsAgentRollover, supersedeChatConversation } from "./chat-channels/inbound/agent-rollover.js";
+import { buildChatSessionMemory, withChatSessionMemory } from "./chat-channels/session-memory.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
 import { prepareDiscordRuntimeCommand } from "./chat-channels/discord/runtime-commands.js";
@@ -48,7 +51,7 @@ import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
 import { createInboundAdmission } from "./chat-channels/inbound/admission.js";
 import { createInboundEnvelope } from "./chat-channels/inbound/envelope.js";
 import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
-import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
+import { chatSenderMemberRows, createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
 import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
@@ -68,6 +71,33 @@ import { createChatCredentials } from "./chat-channels/credentials.js";
 import { createChatEndpoints } from "./chat-channels/endpoints.js";
 import { createChatConfiguration } from "./chat-channels/configuration.js";
 import { createPhotonSetupInspection } from "./chat-channels/imessage-photon/setup.js";
+import { createWhatsAppSetup } from "./chat-channels/whatsapp/setup.js";
+import { whatsAppSenderMetadata } from "./chat-channels/whatsapp/messages.js";
+import { createWhatsAppKnownPeople, linkWhatsAppKnownPerson } from "./chat-channels/whatsapp/known-people.js";
+import { createTelegramKnownPeople, linkTelegramKnownPerson, telegramSenderMetadata } from "./chat-channels/telegram/known-people.js";
+import {
+  CLIENT_GROUP_CUSTOMER_AUTHORITY,
+  answersClientGroups,
+  clientGroupForResource,
+  clientGroupSenderRows,
+  clientGroupTaskDescription,
+  clientGroupTaskTitle,
+  isClientGroupProvider,
+  parseClientGroupCommand,
+} from "./chat-channels/client-groups/core.js";
+import { applyClientGroupCommand, createChatClientGroups, rememberWhatsAppGroupSubject } from "./chat-channels/client-groups/service.js";
+import { parseSupportGroupCommand, quotedProviderMessageId, supportGroupMarker, supportGroupStaffOnlyReason } from "./chat-channels/support-groups/core.js";
+import { applySupportAlertAction, applySupportGroupCommand, findSupportAlertRequest } from "./chat-channels/support-groups/service.js";
+import {
+  WHATSAPP_CUSTOMER_AUTHORITY,
+  customerRateLimitReached,
+  whatsAppCustomerMessagesInWindow,
+  whatsAppCustomerRateLimit,
+  whatsAppCustomerSenderRows,
+} from "./chat-channels/whatsapp/customers.js";
+import { createWhatsAppCredentialChecks, whatsAppHttpError } from "./chat-channels/whatsapp/credentials.js";
+import { WhatsAppSidecarClient } from "./whatsapp/sidecar-client.js";
+import { whatsAppSidecarConfig } from "./whatsapp/config.js";
 import { createChatSdkStatePersistence } from "./chat-channels/sdk-state.js";
 export { createChatSdkStatePersistence } from "./chat-channels/sdk-state.js";
 import { createChatInteractionCallbacks } from "./chat-channels/interactions/callbacks.js";
@@ -256,6 +286,8 @@ const REQUIRED_CREDENTIALS: Record<
 > = {
   speko: ["apiKey", "signingSecret", "agentId"],
   "imessage-photon": ["projectSecret"],
+  // Filled from the endpoint itself; the sidecar secret is instance-level.
+  whatsapp: ["accountId"],
   agentmail: [],
   slack: ["botToken", "signingSecret"],
   discord: ["botToken", "applicationId", "guildId"],
@@ -275,6 +307,9 @@ const SUPPORTED_GITHUB_WEBHOOK_EVENTS = new Set<string>([
 const SUPPLIED_CREDENTIAL_KEYS: Record<ChatProvider, readonly string[]> = {
   speko: ["apiKey", "signingSecret", "agentId"],
   "imessage-photon": ["projectSecret"],
+  // Supplied by the link-status step once the sidecar reports the number linked;
+  // configure accepts only the channel's own account id (its public id).
+  whatsapp: ["accountId"],
   agentmail: [],
   slack: ["botToken", "signingSecret"],
   github: ["appId", "privateKey"],
@@ -530,6 +565,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const persistence = createChatSdkStatePersistence(db);
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const { inspectPhotonCredentials, verifyPhotonCredentials } = createPhotonCredentialChecks(fetchImpl);
+  const whatsAppClient = new WhatsAppSidecarClient(() => whatsAppSidecarConfig(), fetchImpl);
+  const { verifyWhatsAppCredentials } = createWhatsAppCredentialChecks(whatsAppClient);
   const { hydrateSlackResourceLabel } = createSlackInventory(db, { endpointRecord, resolveCredentials: (...args) => resolveCredentials(...args), fetchImpl });
   const configuredPublicBaseUrl = absoluteBaseUrl(options.publicBaseUrl);
   const configuredWebhookPublicBaseUrl = parseChatWebhookPublicBaseUrl(options.webhookPublicBaseUrl);
@@ -559,7 +596,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const secrets = secretService(db);
   const { normalizedCredentials, verifyCredentials, nativeBotIdentityMatches, legacyGitHubLabelsMatchVerifiedCredentials, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, persistCredentials, clearCredentials, resolveCredentialRefs, resolveCredentials, prepareProviderInventory } = createChatCredentials(db, {
     secrets, PROVIDER_LABELS, REQUIRED_CREDENTIALS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS,
-    fetchImpl, redactError, credentialFingerprint, verifyPhotonCredentials,
+    fetchImpl, redactError, credentialFingerprint, verifyPhotonCredentials, verifyWhatsAppCredentials,
     preservesWebhookVerification: (endpoint, setup, credentials) => endpoint.provider === "slack" && preservesProvisionedSlackVerification(
       setup, credentials.signingSecret ?? "", `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${endpoint.publicId}/slack`,
     ),
@@ -1048,6 +1085,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ...createPhotonRuntimeCallbacks(db, { endpointId: endpoint.id, connectionId: endpoint.connectionId, companyId: record.endpoint.companyId, assignedAgentId: record.endpoint.assignedAgentId, context, lineId: credentials.lineId, runtimeCallbackRecord, runtimeCallbackEndpoint, renewDiscordGatewayOwnershipForMessageAdmission }),
               onPhotonEvent: (event) => handlePhotonEvent(endpoint.id, event, context),
               onPhotonFailure: (error) => handlePhotonFailure(endpoint.id, error, context),
+              onWhatsAppPromptPending:
+                record.endpoint.provider === "whatsapp"
+                  ? async (interactionId) => {
+                      const [interaction] = await db
+                        .select({ status: issueThreadInteractions.status })
+                        .from(issueThreadInteractions)
+                        .where(and(eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, record.endpoint.companyId)));
+                      return interaction?.status === "pending";
+                    }
+                  : undefined,
               onDiscordRootMentionAdmission:
                 record.endpoint.provider === "discord"
                   ? (event) =>
@@ -1737,13 +1784,46 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
 
-      const principalResolution = await ensurePrincipal(
+      let principalResolution = await ensurePrincipal(
         endpoint,
         message.author,
         message.raw,
       );
+      // Pre-approved people (WhatsApp number or username, Telegram username or
+      // user id): a listed sender is linked to its user in this inbound pass (a
+      // normal identity link), then handled as that user.
+      if (
+        (endpoint.provider === "whatsapp" || endpoint.provider === "telegram") &&
+        principalResolution.userId === null &&
+        !principalResolution.linkedDenied &&
+        (endpoint.provider === "whatsapp"
+          ? await linkWhatsAppKnownPerson(db, endpoint, principalResolution.principal, message.raw)
+          : await linkTelegramKnownPerson(db, endpoint, principalResolution.principal, message.raw))
+      ) {
+        principalResolution = await ensurePrincipal(endpoint, message.author, message.raw);
+      }
       const resourceAdmission = await admitMessageResource({ endpoint, thread, addressed, suppressSetupDestinationActivation, surfaceKind });
-      const { enabledResourceCount, resource } = resourceAdmission;
+      const { enabledResourceCount } = resourceAdmission;
+      let { resource } = resourceAdmission;
+      if (endpoint.provider === "whatsapp" && !thread.isDM)
+        resource = await rememberWhatsAppGroupSubject(db, resource, message.raw);
+      // Client groups (WhatsApp and Telegram): the client staff introduced for
+      // this group, and a /client command if this message is one.
+      const clientGroup = clientGroupForResource(endpoint, resource, thread.isDM);
+      const clientCommand = isClientGroupProvider(endpoint.provider) && !thread.isDM
+        ? parseClientGroupCommand(message.text)
+        : null;
+      // Support team group (WhatsApp and Telegram): a /support command, or a
+      // reply that quotes one of this group's customer-request alerts. Both
+      // are answered deterministically below; neither creates a task or wakes
+      // an agent.
+      const supportCommand = isClientGroupProvider(endpoint.provider) && !thread.isDM && clientCommand === null
+        ? parseSupportGroupCommand(message.text)
+        : null;
+      const supportAlert = isClientGroupProvider(endpoint.provider) && !thread.isDM && clientCommand === null && supportCommand === null
+        ? await findSupportAlertRequest(db, { endpoint, resource, quotedProviderMessageId: quotedProviderMessageId(endpoint.provider, message.raw) })
+        : null;
+      const supportStaffOnly = supportGroupStaffOnlyReason({ command: supportCommand, alert: supportAlert });
       await db
         .update(chatDeliveries)
         .set({
@@ -1777,13 +1857,29 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? controlCommand === "status";
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
+      // A linked team member's /client command may introduce a client in a
+      // group Paperclip has not enabled yet; introducing it enables the group.
+      const staffClientCommand = (clientCommand !== null || supportCommand !== null) && principalResolution.userId !== null;
       const destinationAllowed = thread.isDM
         ? endpoint.allowDirectMessages
-        : nonDirectDestinationAllowed(endpoint, resource);
+        : nonDirectDestinationAllowed(endpoint, resource) || staffClientCommand;
+      // Unlinked people in a client group are that client's customers (when
+      // the channel answers client groups), even if the channel otherwise
+      // ignores unlinked people. In a WhatsApp group without a client they are
+      // ignored. Telegram groups keep the channel's unlinked-people switch.
+      const clientGroupCustomer =
+        clientGroup !== null &&
+        answersClientGroups(endpoint) &&
+        principalResolution.userId === null &&
+        !principalResolution.linkedDenied;
+      const guestEligible = clientGroupCustomer ||
+        (endpoint.provider === "whatsapp" && !thread.isDM ? false : endpoint.allowUnlinkedPeople);
       const guestSponsorAllowed =
         principalResolution.userId === null &&
         !principalResolution.linkedDenied &&
-        endpoint.allowUnlinkedPeople
+        guestEligible &&
+        clientCommand === null &&
+        supportStaffOnly === null
           ? await sponsorAllowsGuest(endpoint)
           : false;
       // This is a second authoritative check, not a provider-name exemption.
@@ -1796,11 +1892,28 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const principalAllowed =
         !principalResolution.linkedDenied &&
         (principalResolution.userId !== null || guestSponsorAllowed || publicVoiceTaskAllowed);
-      const activationAllowed = addressed || existingConversation !== null;
+      // WhatsApp customers (unlinked senders on a "client" channel) and client
+      // group customers get a per-sender message limit so a stranger cannot
+      // spend agent runs freely.
+      const whatsAppCustomer = (endpoint.provider === "whatsapp" || clientGroupCustomer) && principalResolution.userId === null && guestSponsorAllowed;
+      const customerRateLimited = whatsAppCustomer && endpointAllowed && destinationAllowed &&
+        customerRateLimitReached(
+          await whatsAppCustomerMessagesInWindow(db, {
+            endpointId: endpoint.id,
+            principalId: principalResolution.principal.id,
+            currentDeliveryId: activeDelivery.id,
+            limit: whatsAppCustomerRateLimit(endpoint.setup),
+          }),
+          whatsAppCustomerRateLimit(endpoint.setup),
+        );
+      // A client group's customers need not mention the bot: every request in
+      // that group is handled as the client's customer request.
+      const activationAllowed = addressed || existingConversation !== null || (clientGroupCustomer && guestSponsorAllowed);
       const allowed =
         endpointAllowed &&
         destinationAllowed &&
         principalAllowed &&
+        !customerRateLimited &&
         activationAllowed;
       const isPlausibleOrphanFollowUp =
         endpoint.provider === "github" || endpoint.provider === "discord" ||
@@ -1858,10 +1971,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             : principalResolution.linkedDenied
               ? "Linked Paperclip account is not currently permitted"
               : !principalAllowed
-                ? endpoint.allowUnlinkedPeople
-                  ? "Endpoint sponsor can no longer authorize external guests"
-                  : "External identity must be linked to a Paperclip account"
-                : "Message did not address the agent or an active task thread";
+                ? clientCommand !== null
+                  ? "Only linked team members can manage a client group"
+                  : supportStaffOnly !== null
+                    ? supportStaffOnly
+                    : guestEligible
+                    ? "Endpoint sponsor can no longer authorize external guests"
+                    : "External identity must be linked to a Paperclip account"
+                : customerRateLimited
+                  ? "Customer message limit reached for this WhatsApp sender"
+                  : "Message did not address the agent or an active task thread";
         await db.transaction(async (tx) => {
           await notifyChatDeliveryWork(tx);
           return tx
@@ -1936,7 +2055,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
       }
 
-      if (guidanceCommand) {
+      // A /client or /support command, or a reply to a support alert (only a
+      // linked team member reaches here), is answered like a guidance command:
+      // one reply in the group, no task or run.
+      if (guidanceCommand || ((clientCommand || supportCommand || supportAlert) && principalResolution.userId)) {
         const assignedAgentName =
           guidanceCommand === "start"
             ? await db
@@ -1950,7 +2072,28 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 )
                 .then((rows) => rows[0]?.name ?? "this agent")
             : null;
-        const responseText = telegramGuidanceResponse(guidanceCommand, endpoint.botUsername, assignedAgentName);
+        const responseText = supportCommand && principalResolution.userId
+          ? await applySupportGroupCommand(db, endpoint, resource, supportCommand, principalResolution.userId)
+          : supportAlert && principalResolution.userId
+          ? await applySupportAlertAction(db, {
+              companyId: endpoint.companyId,
+              requestIssueId: supportAlert.requestIssueId,
+              actorUserId: principalResolution.userId,
+              text: message.text,
+              sender: {
+                principalId: principalResolution.principal.id,
+                provider: endpoint.provider,
+                externalId: principalResolution.principal.externalId,
+              },
+              endpointSetup: (endpoint.setup ?? null) as unknown as Record<string, unknown> | null,
+            })
+          : clientCommand && principalResolution.userId
+          ? await applyClientGroupCommand(db, endpoint, resource, clientCommand, principalResolution.userId, {
+              senderIsGroupAdmin: endpoint.provider === "whatsapp" && message.raw && typeof message.raw === "object" && typeof (message.raw as { senderIsGroupAdmin?: unknown }).senderIsGroupAdmin === "boolean"
+                ? (message.raw as { senderIsGroupAdmin: boolean }).senderIsGroupAdmin
+                : undefined,
+            })
+          : telegramGuidanceResponse(guidanceCommand!, endpoint.botUsername, assignedAgentName);
         const publicationBinding =
           existingConversation && existingIssue
             ? { conversation: existingConversation, issue: existingIssue }
@@ -2147,6 +2290,43 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         taskUserId: string | null,
       ) => {
         let conversation = existingConversation;
+        // Customers (client groups, unlinked customers' direct chats) go to the
+        // channel's customer agent when one is set; staff keep the assigned agent.
+        // Role routing (stored data only): a linked member's direct chat goes
+        // to their role's route agent, the support team group to its agent.
+        const taskAgentId = conversationAgentId(taskEndpoint, {
+          clientGroup: clientGroup !== null,
+          customerSender: !taskUserId,
+          isDirectMessage: thread.isDM,
+          supportGroup: !thread.isDM && clientGroup === null && supportGroupMarker(resource) !== null,
+          senderUserId: taskUserId,
+        });
+        // A bound task keeps its agent. When routing now picks another agent
+        // (customer agent set, changed or removed, or the channel's agent
+        // changed), close this conversation and its task silently and start
+        // the next session for the routed agent. Native threads too: the next
+        // generation of the same thread is found first on later messages.
+        let rolledOver = false;
+        if (conversation) {
+          const boundIssue = existingIssue?.id === conversation.issueId
+            ? existingIssue
+            : await taskTx.select().from(issues).where(and(eq(issues.id, conversation.issueId), eq(issues.companyId, taskEndpoint.companyId))).then((rows) => rows[0] ?? null);
+          if (boundIssue && chatConversationNeedsAgentRollover(boundIssue, taskAgentId, taskEndpoint.provider)) {
+            await supersedeChatConversation(taskTx, issuesSvc, {
+              companyId: taskEndpoint.companyId,
+              endpointId: endpoint.id,
+              conversationId: conversation.id,
+              issueId: boundIssue.id,
+              issueStatus: boundIssue.status,
+              previousAgentId: boundIssue.assigneeAgentId,
+              routedAgentId: taskAgentId,
+              actorUserId: taskUserId ?? taskEndpoint.sponsorUserId,
+              activityPublications: inboundActivityPublications,
+            });
+            conversation = null;
+            rolledOver = true;
+          }
+        }
         if (conversation) {
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: conversation.issueId });
         }
@@ -2157,30 +2337,41 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           const responsibleUserId = taskUserId ?? taskEndpoint.sponsorUserId;
           await assertChatTaskCreationAccess(db, {
             companyId: taskEndpoint.companyId,
-            assigneeAgentId: taskEndpoint.assignedAgentId,
+            assigneeAgentId: taskAgentId,
             actor: responsibleUserId ? { type: "board", userId: responsibleUserId, source: "session", ignoreInstanceAdmin: true } : { type: "none" },
             defaults: executionDefaults,
           }, taskTx);
           await assertChatTaskCreationAccess(db, {
             companyId: taskEndpoint.companyId,
-            assigneeAgentId: taskEndpoint.assignedAgentId,
+            assigneeAgentId: taskAgentId,
             actor: { type: "agent", agentId: taskEndpoint.assignedAgentId, companyId: taskEndpoint.companyId, onBehalfOfUserId: responsibleUserId, source: "agent_key" },
             defaults: executionDefaults,
           }, taskTx);
-          const sessionGeneration = isLinear
+          const sessionGeneration = isLinear || rolledOver
             ? (latestConversation?.sessionGeneration ?? 0) + 1
             : 1;
+          // A later session of the same chat gets a short summary of the
+          // chat's recent sessions (this chat only; published replies only).
+          const sessionMemory = latestConversation && latestConversation.sessionGeneration > 0
+            ? await buildChatSessionMemory(taskTx, {
+                companyId: endpoint.companyId,
+                endpointId: endpoint.id,
+                externalConversationId: thread.channelId,
+                externalThreadId: thread.id,
+              })
+            : null;
           const issue = await issuesSvc.create(
             taskEndpoint.companyId,
             {
-              title: safeTitle(
+              // A client group's task names the academy so requests can be filtered per client.
+              title: clientGroupTaskTitle(safeTitle(
                 githubInboundTaskTitle(message.text, githubAutomatic, githubIssue),
                 `${PROVIDER_LABELS[taskEndpoint.provider]} conversation`,
-              ),
-              description: `Started from ${PROVIDER_LABELS[taskEndpoint.provider]}: ${resource.label}`,
+              ), clientGroup),
+              description: clientGroupTaskDescription(`Started from ${PROVIDER_LABELS[taskEndpoint.provider]}: ${resource.label}`, clientGroup),
               status: "todo",
               priority: "medium",
-              assigneeAgentId: taskEndpoint.assignedAgentId,
+              assigneeAgentId: taskAgentId,
               createdByUserId: taskUserId ?? taskEndpoint.sponsorUserId,
               responsibleUserId: taskUserId ?? taskEndpoint.sponsorUserId,
               originKind: "chat_channel",
@@ -2205,11 +2396,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               externalLabel: resource.label,
               providerUrl,
               isDirectMessage: thread.isDM,
-              communicationGuidance: buildChatCommunicationGuidance({
+              communicationGuidance: withChatSessionMemory(buildChatCommunicationGuidance({
                 provider: taskEndpoint.provider,
                 isDirectMessage: thread.isDM,
                 communicationInstructions: taskEndpoint.communicationInstructions,
-              }),
+                customer: (taskEndpoint.provider === "whatsapp" || clientGroup !== null) && !taskUserId,
+                clientGroup,
+              }), sessionMemory),
               state: "active",
               lastActivityAt: new Date(),
             })
@@ -2241,6 +2434,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(eq(issues.id, conversation.issueId))
                 .then((rows) => rows[0] ?? null);
         if (!issue) throw notFound("Bound task not found");
+        // Agent changes roll over above; a bound task is never reassigned.
         const githubAgentRequiresLowTrust = taskEndpoint.provider === "github" && await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint);
         if (!taskUserId || ((githubAutomatic || githubIssue) && !principalResolution.userId) || githubAgentRequiresLowTrust) {
           await applyChatTaskReviewContainment(taskTx, endpoint, issue);
@@ -2300,6 +2494,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   title: `${PROVIDER_LABELS[endpoint.provider]} sender`,
                   rows: [
                     ...(endpoint.provider === "imessage-photon" ? photonReplyMetadata(message.raw) : []),
+                    ...(endpoint.provider === "whatsapp" ? whatsAppSenderMetadata(message.raw) : []),
+                    ...(endpoint.provider === "telegram" ? telegramSenderMetadata(message.raw) : []),
+                    ...(clientGroup ? clientGroupSenderRows(clientGroup) : []),
                     {
                       type: "key_value",
                       label: "Name",
@@ -2319,8 +2516,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       label: "Authority",
                       value: taskUserId
                         ? "Linked Paperclip user"
-                        : "Sponsored external guest (restricted)",
+                        : clientGroup
+                          ? CLIENT_GROUP_CUSTOMER_AUTHORITY
+                          : endpoint.provider === "whatsapp"
+                            ? WHATSAPP_CUSTOMER_AUTHORITY
+                            : "Sponsored external guest (restricted)",
                     },
+                    ...((endpoint.provider === "whatsapp" || clientGroup) && !taskUserId ? whatsAppCustomerSenderRows() : []),
+                    ...(await chatSenderMemberRows(taskTx, taskEndpoint.companyId, taskUserId)),
                   ],
                 },
               ],
@@ -2386,6 +2589,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         await stageInboundWakeup(taskTx, {
           endpoint: taskEndpoint,
+          agentId: issue.assigneeAgentId && endpointServesAgent(taskEndpoint, issue.assigneeAgentId) ? issue.assigneeAgentId : taskEndpoint.assignedAgentId,
           deliveryId: activeDelivery.id,
           conversation,
           commentId: comment.id,
@@ -2439,6 +2643,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             tx,
             currentEndpoint,
             principalResolution.principal.id,
+            { resource: currentResource, isDirectMessage: thread.isDM },
           );
         const automaticContext = githubAutomatic?.context ?? githubIssue?.context;
         const automaticAdmission = automaticContext ? await githubAutomaticAdmission(tx, currentEndpoint, automaticContext) : null;
@@ -3438,7 +3643,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     get githubWizard() { return githubWizard; },
     get nativeBotIdentityClaimBarrier() { return options.nativeBotIdentityClaimBarrier; },
     get allowLocalVoiceBoard() { return options.allowLocalVoiceBoard; },
+    unlinkWhatsApp: async (endpoint) => { await whatsAppClient.unlink(endpoint.publicId); },
+    pauseWhatsApp: async (endpoint) => { await whatsAppClient.pause(endpoint.publicId); },
+    resumeWhatsApp: async (endpoint) => {
+      await whatsAppClient.resume(endpoint.publicId).catch(whatsAppHttpError);
+      await whatsAppSetup.refreshCapabilities(endpoint.id);
+    },
   });
+  const whatsAppSetup = createWhatsAppSetup(db, { client: whatsAppClient, endpointRecord, invalidateRuntime });
+  const whatsAppKnownPeople = createWhatsAppKnownPeople(db, {
+    endpointRecord,
+    syncPhones: (accountId, phones, extra) => whatsAppClient.setKnownPhones(accountId, phones, extra),
+  });
+  const telegramKnownPeople = createTelegramKnownPeople(db, { endpointRecord });
+  const chatClientGroups = createChatClientGroups(db, { endpointRecord });
+  async function whatsAppLinkStatus(endpointId: string, actorUserId?: string | null, managementContext?: ConnectionManagementContext) {
+    return whatsAppSetup.linkStatus(endpointId, async (id, accountId) => {
+      const configured = await configure(id, { action: "configure", credentials: { accountId } }, actorUserId ?? undefined, managementContext);
+      await whatsAppKnownPeople.syncStored(id);
+      return configured;
+    });
+  }
   const { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage } = createSlackSetupServices(db, {
     endpointRecord, ensurePrincipal, withCredentialMutationLease, resolveCredentials,
     resolveCredentialRefs, configureWithCredentialLease, createLinkIntent,
@@ -3562,6 +3787,15 @@ return {
     generateSetupSecret,
     configure,
     inspectPhoton,
+    startWhatsAppLink: whatsAppSetup.startLink,
+    whatsAppLinkStatus,
+    unlinkWhatsApp: whatsAppSetup.unlink,
+    whatsAppKnownPeople: whatsAppKnownPeople.list,
+    replaceWhatsAppKnownPeople: whatsAppKnownPeople.replace,
+    telegramKnownPeople: telegramKnownPeople.list,
+    replaceTelegramKnownPeople: telegramKnownPeople.replace,
+    chatClientGroups: chatClientGroups.list,
+    setChatClientGroup: chatClientGroups.set,
     test,
     finishSlackSetup: (endpointId: string, userId: string, managementContext?: ConnectionManagementContext) => test(endpointId, { optionalSlackTestForUser: userId }, managementContext),
     setupTestStatus,

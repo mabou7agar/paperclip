@@ -1,3 +1,4 @@
+import { phaseRoutingAppliesTo } from "./restricted-agents.js";
 import { NativeCompletionValidationError } from "./native-runtime/completion-validation.js";
 import { taskCompletionReceiptInstruction } from "./task-completion-receipts.js";
 import { isAddressedInteractionWakeContext } from "./addressed-interaction-wake.js";
@@ -8,6 +9,8 @@ import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { isAnsweredQuestionForBlockedTask } from "./blocked-task-question-answer.js";
+import { readRunWakeIdempotencyKey } from "./unblock-owner-wake.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
@@ -570,6 +573,7 @@ import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } fro
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain } from "./task-admission.js";
+import { sweepIssueOwnerDecision } from "./follow-up-monitoring.js";
 
 const execFile = promisify(execFileCallback);
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = [
@@ -2114,7 +2118,9 @@ export function heartbeatService(
       const selectedAdapter = claimedAdapterType(run);
       const adapterDispatch = parseObject(parseObject(run.runnerProfileJson).adapterDispatch);
       const persistedAgentRuntimeConfig = agent.runtimeConfig;
-      const phaseRoute = adapterDispatch.phaseRoute ? phaseRouteDispatchSchema.parse(adapterDispatch.phaseRoute) : null;
+      // A restricted agent never runs under a phase route, even one an older claim recorded.
+      const phaseRoute = adapterDispatch.phaseRoute && phaseRoutingAppliesTo({ adapterConfig: agent.adapterConfig as Record<string, unknown> | null })
+        ? phaseRouteDispatchSchema.parse(adapterDispatch.phaseRoute) : null;
       const claimedAgentAdapter = phaseRoute ? readNonEmptyString(adapterDispatch.agentAdapterType) : selectedAdapter;
       if (claimedAgentAdapter && claimedAgentAdapter !== agent.adapterType) {
         throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
@@ -2295,9 +2301,17 @@ export function heartbeatService(
             .listDependencyReadiness(agent.companyId, [issueId])
             .then((rows) => rows.get(issueId) ?? null)
         : null;
+      // An answer to the assignee's own question on a task still waiting on
+      // blockers runs one restricted turn, like a comment on a blocked task.
+      // It never checks the task out: the dependency is not satisfied.
+      const answersBlockedTask = Boolean(issueId && issueContext &&
+        issueDependencyReadiness?.isDependencyReady === false &&
+        await isAnsweredQuestionForBlockedTask(db, { companyId: agent.companyId, issueId, agentId: agent.id, contextSnapshot: context,
+          idempotencyKey: await readRunWakeIdempotencyKey(db, { companyId: agent.companyId, runId: run.id }) }));
       if (
         issueId &&
         issueContext &&
+        !answersBlockedTask &&
         isResolvedInteractionContinuationWakeContext(context)
       ) {
         try {
@@ -4601,10 +4615,19 @@ export function heartbeatService(
     readIdleWatchdogSchedule: taskWatchdogs.readIdleSchedule,
     registerIssueStateRecoveryWork: (coordinator: Parameters<typeof registerIssueRecoveryWork>[1], canRun: () => boolean) =>
       registerIssueRecoveryWork(db, coordinator, {
-        stranded: scope => reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true }),
+        stranded: async scope => {
+          const result = await reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true });
+          sweepIssueOwnerDecision(db, scope.companyId, scope.issueId);
+          return result;
+        },
         orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
         recoveryActions: recovery.reconcileActiveRecoveryActions,
-        dependencies: reconcileResolvedDependencyWakes,
+        dependencies: async scope => {
+          const result = await reconcileResolvedDependencyWakes(scope);
+          // Blocked tasks are visited here: a task blocked on an unasked owner decision is the common case.
+          sweepIssueOwnerDecision(db, scope.companyId, scope.issueId);
+          return result;
+        },
         locks: sweepStaleIssueLocks,
         watchdogs: reconcileTaskWatchdogs,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,

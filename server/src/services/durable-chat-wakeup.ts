@@ -1,3 +1,4 @@
+import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, type Db } from "@paperclipai/db";
 import { and, eq, exists, inArray, or, sql, type SQLWrapper } from "drizzle-orm";
@@ -244,7 +245,7 @@ export function deferredChatInputPredicate(db: Db) {
       eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.id, chatConversations.endpointId)))
     .where(and(eq(chatActions.companyId, agentWakeupRequests.companyId), eq(chatActions.id, agentWakeupRequests.id),
       eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed"),
-      eq(chatEndpoints.assignedAgentId, agentWakeupRequests.agentId), eq(chatEndpoints.externalExecutionPolicy, "restricted"),
+      chatEndpointServesAgentSql(agentWakeupRequests.agentId), eq(chatEndpoints.externalExecutionPolicy, "restricted"),
       sql`${chatConversations.issueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
       sql`${chatActions.payload}->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'`,
       sql`${chatActions.payload}->>'agentId' = ${agentWakeupRequests.agentId}::text`)));

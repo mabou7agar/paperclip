@@ -55,6 +55,19 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  /**
+   * The agent that receives a capped review before the human, already
+   * resolved by the caller (`resolveReviewEscalationAgentId`): the task's
+   * own setting or the company default, and only when that agent can run
+   * now. Null or unset: a capped review goes to the human.
+   */
+  reviewEscalationAgentId?: string | null;
+  /**
+   * The company's default review escalation agent, already confirmed able to
+   * run by the caller. Used only when a review stage has no eligible
+   * participant, and never for the author under review or the acting agent.
+   */
+  fallbackReviewerAgentId?: string | null;
   reviewAssessment?: IssueReviewAssessment;
 };
 
@@ -63,7 +76,32 @@ type TransitionResult = {
   decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
   expectedReviewSnapshot?: ReviewProgressSnapshot;
+  /** Set when the stage went to the fallback reviewer because none of its participants was eligible. */
+  reviewerFallback?: { stageId: string; agentId: string };
 };
+
+export const NO_ELIGIBLE_STAGE_PARTICIPANT_CODE = "no_eligible_stage_participant";
+
+function noEligibleParticipant(stage: IssueExecutionStage) {
+  return unprocessable(`No eligible ${stage.type} participant is configured for this issue`,
+    { code: NO_ELIGIBLE_STAGE_PARTICIPANT_CODE, stageId: stage.id, stageType: stage.type });
+}
+
+/**
+ * The fallback reviewer for a review stage none of whose participants is
+ * eligible: the given agent, unless it is the author whose work is under
+ * review or the actor (who would then approve its own hand-off).
+ */
+export function selectReviewFallbackParticipant(input: {
+  stage: Pick<IssueExecutionStage, "type">;
+  fallbackAgentId: string | null | undefined;
+  exclude: readonly (IssueExecutionStagePrincipal | null | undefined)[];
+}): IssueExecutionStagePrincipal | null {
+  const agentId = input.fallbackAgentId?.trim();
+  if (!agentId || input.stage.type !== "review") return null;
+  const candidate: IssueExecutionStagePrincipal = { type: "agent", agentId, userId: null };
+  return input.exclude.some(principal => principalsEqual(principal ?? null, candidate)) ? null : candidate;
+}
 
 /**
  * Consecutive agent-initiated changes-requested rounds tolerated on one stage
@@ -414,6 +452,8 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
     ...(authorizationPolicy ? { authorizationPolicy } : {}),
     ...(parsed.data.reviewGuard ? { reviewGuard: parsed.data.reviewGuard } : {}),
     ...(parsed.data.maxReviewRounds != null ? { maxReviewRounds: parsed.data.maxReviewRounds } : {}),
+    // An explicit null is kept: it means "no agent for this task", even when the company has a default.
+    ...(parsed.data.reviewEscalationAgentId !== undefined ? { reviewEscalationAgentId: parsed.data.reviewEscalationAgentId } : {}),
   };
 }
 
@@ -480,6 +520,15 @@ function reviewEscalationUserId(issue: IssueLike): string | null {
   const creator = issue.createdByUserId?.trim();
   if (creator) return creator;
   return null;
+}
+
+/**
+ * The optional agent that receives a capped review before the human does.
+ * Progress-guarded policies keep their owner-only escalation.
+ */
+function reviewEscalationAgent(policy: IssueExecutionPolicy | null, resolvedAgentId: string | null | undefined): IssueExecutionStagePrincipal | null {
+  const agentId = policy?.reviewGuard ? null : resolvedAgentId?.trim();
+  return agentId ? { type: "agent", agentId, userId: null } : null;
 }
 
 function findStageById(policy: IssueExecutionPolicy, stageId: string | null | undefined) {
@@ -599,7 +648,11 @@ function buildPendingState(input: {
   returnAssignee: IssueExecutionStagePrincipal | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
+  fallback?: boolean;
 }): IssueExecutionState {
+  // A fallback reviewer re-pended on the same stage stays marked as one.
+  const fallback = input.fallback || Boolean(input.previous?.reviewFallbackParticipant &&
+    input.previous.currentStageId === input.stage.id && principalsEqual(input.previous.currentParticipant, input.participant));
   return {
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
@@ -616,6 +669,8 @@ function buildPendingState(input: {
     changesRequestedCount: input.changesRequestedCount ?? input.previous?.changesRequestedCount ?? 0,
     ...(input.previous?.reviewProgress?.stageId === input.stage.id ? { reviewProgress: input.previous.reviewProgress } : {}),
     ...(input.previous?.reviewEscalated && input.previous.currentStageId === input.stage.id ? { reviewEscalated: true } : {}),
+    ...(input.previous?.reviewEscalationAgentUsed && input.previous.currentStageId === input.stage.id ? { reviewEscalationAgentUsed: true } : {}),
+    ...(fallback ? { reviewFallbackParticipant: true } : {}),
   };
 }
 
@@ -623,9 +678,16 @@ function buildChangesRequestedState(
   previous: IssueExecutionState,
   currentStage: IssueExecutionStage,
   changesRequestedCount: number,
+  /**
+   * Set when the deciding reviewer was an escalation target, so the next round
+   * returns to a configured reviewer. Null when none is eligible: the next
+   * submission then selects a reviewer the way a first submission does.
+   */
+  replaceParticipant?: { participant: IssueExecutionStagePrincipal | null },
 ): IssueExecutionState {
   return {
     ...previous,
+    ...(replaceParticipant ? { currentParticipant: replaceParticipant.participant } : {}),
     status: CHANGES_REQUESTED_STATUS,
     currentStageId: currentStage.id,
     currentStageType: currentStage.type,
@@ -645,6 +707,7 @@ function buildPendingStagePatch(input: {
   returnAssignee: IssueExecutionStagePrincipal | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
+  fallback?: boolean;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -656,6 +719,7 @@ function buildPendingStagePatch(input: {
     returnAssignee: input.returnAssignee,
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
+    fallback: input.fallback,
   });
 }
 
@@ -749,22 +813,35 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   }
 
   if (activeStage) {
-    const currentParticipant =
+    const configuredParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
         exclude: existingState?.returnAssignee ?? null,
       });
+    const activeFallback = configuredParticipant ? null : selectReviewFallbackParticipant({ stage: activeStage,
+      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [existingState?.returnAssignee, actor] });
+    const currentParticipant = configuredParticipant ?? activeFallback;
     if (!currentParticipant) {
-      throw unprocessable(`No eligible ${activeStage.type} participant is configured for this issue`);
+      throw noEligibleParticipant(activeStage);
     }
+    // The fallback reviewer holds the stage like a configured participant.
+    const fallbackHeld = Boolean(activeFallback) || Boolean(existingState?.reviewFallbackParticipant &&
+      principalsEqual(existingState.currentParticipant, currentParticipant));
 
     // An escalated review is deliberately held by a human who is not in the
     // stage's configured participants. Re-selecting a configured (agent)
     // participant would silently undo the escalation on the next unrelated
     // PATCH, so the hold is sticky until the escalated human decides — their
     // own decisions fall through to the participant decision branch below.
+    const escalationAgentHold =
+      currentParticipant.type === "agent" &&
+      // Read from the saved state, not the current setting: an agent that
+      // was handed the review keeps it if the setting changes or it is paused.
+      existingState?.reviewEscalationAgentUsed === true &&
+      !input.policy.reviewGuard &&
+      !stageHasParticipant(activeStage, currentParticipant);
     const escalatedHold =
-      currentParticipant.type === "user" &&
+      (currentParticipant.type === "user" || escalationAgentHold) &&
       !stageHasParticipant(activeStage, currentParticipant) &&
       reviewLimitReached(input.policy.reviewGuard || input.previousPolicy?.reviewGuard
         ? input.previousPolicy ?? input.policy : input.policy, existingState);
@@ -783,11 +860,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       const holdDrifted =
         input.issue.status !== "in_review" ||
         !principalsEqual(currentAssignee, currentParticipant);
-      if (holdDrifted || ((input.policy.reviewGuard || input.previousPolicy?.reviewGuard) && !existingState?.reviewEscalated)) {
+      if (holdDrifted || (!escalationAgentHold && (input.policy.reviewGuard || input.previousPolicy?.reviewGuard) && !existingState?.reviewEscalated)) {
         patch.status = "in_review";
         Object.assign(patch, patchForPrincipal(currentParticipant));
         patch.executionState = buildPendingState({
-          previous: { ...existingState!, reviewEscalated: true },
+          previous: escalationAgentHold ? existingState! : { ...existingState!, reviewEscalated: true },
           stage: activeStage,
           stageIndex: input.policy.stages.findIndex((candidate) => candidate.id === activeStage.id),
           participant: currentParticipant,
@@ -797,7 +874,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       }
       return { patch };
     }
-    if (!escalatedHold && !stageHasParticipant(activeStage, currentParticipant)) {
+    if (!escalatedHold && !fallbackHeld && !stageHasParticipant(activeStage, currentParticipant)) {
       const participant = selectStageParticipant(activeStage, {
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
         exclude: existingState?.returnAssignee ?? null,
@@ -853,12 +930,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           };
         }
 
-        const participant = selectStageParticipant(nextStage, {
+        const configuredNextParticipant = selectStageParticipant(nextStage, {
           preferred: explicitAssignee,
           exclude: existingState?.returnAssignee ?? null,
         });
+        const nextFallback = configuredNextParticipant ? null : selectReviewFallbackParticipant({ stage: nextStage,
+          fallbackAgentId: input.fallbackReviewerAgentId, exclude: [existingState?.returnAssignee, actor] });
+        const participant = configuredNextParticipant ?? nextFallback;
         if (!participant) {
-          throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue`);
+          throw noEligibleParticipant(nextStage);
         }
 
         buildPendingStagePatch({
@@ -869,6 +949,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant,
           returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
           reviewRequest: input.reviewRequest ?? null,
+          fallback: Boolean(nextFallback),
         });
         return {
           patch,
@@ -879,6 +960,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             body: input.commentBody.trim(),
           },
           workflowControlledAssignment: true,
+          ...(nextFallback ? { reviewerFallback: { stageId: nextStage.id, agentId: nextFallback.agentId! } } : {}),
         };
       }
 
@@ -908,7 +990,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // Human decisions reset the round counter: the cap exists to stop
         // unattended agent↔agent ping-pong, not to limit human review.
         const actorIsHuman = actor?.type === "user";
-        const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
+        // The escalation agent's ruling does the same, once: it was asked to
+        // settle the review, so the reviewer starts a fresh set of rounds. The
+        // agent stays marked as used, so the next cap goes to the human.
+        const escalationAgentDecided = escalationAgentHold;
+        const nextRounds = actorIsHuman || escalationAgentDecided ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
         const progress = input.policy.reviewGuard ? assessReviewProgress({
           state: existingState, stageId: activeStage.id, assessment: input.reviewAssessment, humanDecision: actorIsHuman,
         }) : null;
@@ -921,7 +1007,29 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           ? progress.stalledRounds >= input.policy.reviewGuard!.maxStalledRounds ||
             (input.policy.maxReviewRounds != null && nextRounds >= resolveMaxReviewRounds(input.policy))
           : nextRounds >= resolveMaxReviewRounds(input.policy);
-        if (!actorIsHuman && limitReached) {
+        // The caller confirms the named agent exists and can run; unconfirmed
+        // or unavailable falls through to the human. An agent that already
+        // reviews this stage is not an independent escalation target.
+        const escalationAgent = reviewEscalationAgent(input.policy, input.reviewEscalationAgentId);
+        if (!actorIsHuman && limitReached && !escalationAgentDecided && escalationAgent &&
+            !existingState.reviewEscalationAgentUsed &&
+            !stageHasParticipant(activeStage, escalationAgent) &&
+            !principalsEqual(escalationAgent, actor) &&
+            !principalsEqual(escalationAgent, existingState.returnAssignee)) {
+          // Rounds exhausted: the named agent gets one decision before the human.
+          buildPendingStagePatch({
+            patch,
+            previous: { ...reviewState, reviewEscalationAgentUsed: true },
+            policy: input.policy,
+            stage: activeStage,
+            participant: escalationAgent,
+            returnAssignee: existingState.returnAssignee,
+            reviewRequest: effectiveReviewRequest,
+            changesRequestedCount: nextRounds,
+          });
+          return { patch, decision, workflowControlledAssignment: true };
+        }
+        if (!actorIsHuman && limitReached && !escalationAgentDecided) {
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (!escalationUserId && progress) {
             throw unprocessable("Review progress limit reached without an escalation owner", { code: "review_progress_owner_required" });
@@ -951,7 +1059,13 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         }
         patch.status = "in_progress";
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
-        patch.executionState = buildChangesRequestedState(reviewState, activeStage, nextRounds);
+        // An escalation target is not the stage's reviewer. Once it has decided,
+        // the next round belongs to a configured reviewer again.
+        const nextReviewer = stageHasParticipant(activeStage, currentParticipant) ? undefined
+          : { participant: selectStageParticipant(activeStage, { exclude: existingState.returnAssignee }) };
+        patch.executionState = buildChangesRequestedState(
+          actorIsHuman && reviewState.reviewEscalationAgentUsed ? { ...reviewState, reviewEscalationAgentUsed: false } : reviewState,
+          activeStage, nextRounds, nextReviewer);
         return {
           patch,
           decision,
@@ -1012,10 +1126,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         participant: currentParticipant,
         returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
         reviewRequest: effectiveReviewRequest,
+        fallback: Boolean(activeFallback),
       });
       return {
         patch,
         workflowControlledAssignment: true,
+        ...(activeFallback ? { reviewerFallback: { stageId: activeStage.id, agentId: activeFallback.agentId! } } : {}),
       };
     }
 
@@ -1036,19 +1152,26 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
-  let pendingStage =
-    existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
-      ? currentStage
-      : nextPendingStage(input.policy, existingState);
+  // A resubmit after changes requested resumes at the requesting stage, unless
+  // a stage earlier in policy order is still incomplete (e.g. a review stage
+  // inserted after the changes request). That stage runs first, so approving
+  // the requesting stage cannot close the issue past an unrun review.
+  const resumingStage = existingState?.status === CHANGES_REQUESTED_STATUS ? currentStage : null;
+  const firstIncompleteStage = nextPendingStage(input.policy, existingState);
+  const resumesEarlierStage = Boolean(resumingStage && firstIncompleteStage &&
+    input.policy.stages.indexOf(firstIncompleteStage) < input.policy.stages.indexOf(resumingStage));
+  let pendingStage = resumingStage && !resumesEarlierStage ? resumingStage : firstIncompleteStage;
   if (!pendingStage) return { patch };
 
+  // The requesting stage's participant is preferred only on that same stage.
+  const preferredParticipant = (stage: IssueExecutionStage) =>
+    existingState?.status === CHANGES_REQUESTED_STATUS && (!resumesEarlierStage || stage.id === resumingStage?.id)
+      ? explicitAssignee ?? existingState.currentParticipant ?? null
+      : explicitAssignee;
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
-    preferred:
-      existingState?.status === CHANGES_REQUESTED_STATUS
-        ? explicitAssignee ?? existingState.currentParticipant ?? null
-        : explicitAssignee,
+    preferred: preferredParticipant(pendingStage),
     exclude: returnAssignee,
   });
   while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
@@ -1070,15 +1193,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       return { patch };
     }
     participant = selectStageParticipant(pendingStage, {
-      preferred:
-        existingState?.status === CHANGES_REQUESTED_STATUS
-          ? explicitAssignee ?? existingState.currentParticipant ?? null
-          : explicitAssignee,
+      preferred: preferredParticipant(pendingStage),
       exclude: returnAssignee,
     });
   }
+  const pendingFallback = participant ? null : selectReviewFallbackParticipant({ stage: pendingStage,
+    fallbackAgentId: input.fallbackReviewerAgentId, exclude: [returnAssignee, actor] });
+  participant = participant ?? pendingFallback;
   if (!participant) {
-    throw unprocessable(`No eligible ${pendingStage.type} participant is configured for this issue`);
+    throw noEligibleParticipant(pendingStage);
   }
 
   buildPendingStagePatch({
@@ -1086,20 +1209,27 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     previous:
       skippedStageIds.length === (existingState?.completedStageIds ?? []).length
         ? existingState
-        : buildStateWithCompletedStages({
-            previous: existingState,
-            completedStageIds: skippedStageIds,
-            returnAssignee,
-          }),
+        // A rerouted resubmit that auto-skipped the earlier stage keeps the
+        // saved review state (counters, capture, progress); buildPendingState
+        // still scopes the stage-specific flags to the requesting stage.
+        : resumesEarlierStage && existingState
+          ? { ...existingState, completedStageIds: skippedStageIds }
+          : buildStateWithCompletedStages({
+              previous: existingState,
+              completedStageIds: skippedStageIds,
+              returnAssignee,
+            }),
     policy: input.policy,
     stage: pendingStage,
     participant,
     returnAssignee,
     reviewRequest: input.reviewRequest ?? null,
+    fallback: Boolean(pendingFallback),
   });
   return {
     patch,
     workflowControlledAssignment: true,
+    ...(pendingFallback ? { reviewerFallback: { stageId: pendingStage.id, agentId: pendingFallback.agentId! } } : {}),
   };
 }
 

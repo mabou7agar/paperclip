@@ -1,3 +1,5 @@
+import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
+import { ordinaryChatConversation } from "./owner-card-push.js";
 import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
 import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
 import { assertCanCreateProgressReview, assertReviewProgressOwner, assertCanChangeProgressReview, assertReviewProgressStateWrite, assertReviewProgressStateShape, reconcileReviewProgressSnapshot, type ReviewProgressSnapshot } from "./issue-review-progress.js";
@@ -49,9 +51,10 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
+import { recordCustomerRequestOutcome } from "./customer-platform/customer-request-outcome.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.js";
+import { assertLegacyRunTaskOwnership, isWorkflowReviewReturn } from "../legacy-run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
@@ -330,6 +333,11 @@ export type IssuePostCommitAction = {
   runId: string;
   issueId: string;
   issueStatus: string;
+} | {
+  /** Report open register items a closed task left without follow-up tasks. */
+  type: "check_closed_issue_follow_ups";
+  companyId: string;
+  issueId: string;
 };
 
 /** Execute side effects that must never run before the issue transaction commits. */
@@ -338,10 +346,17 @@ export async function executeIssuePostCommitActions(
   actions: readonly IssuePostCommitAction[],
 ): Promise<void> {
   if (actions.length === 0) return;
+  const followUpChecks = actions.filter(action => action.type === "check_closed_issue_follow_ups");
+  if (followUpChecks.length > 0) {
+    const { scheduleClosedIssueFollowUpCheck } = await import("./follow-up-monitoring.js");
+    for (const action of followUpChecks) scheduleClosedIssueFollowUpCheck(db, action.companyId, action.issueId);
+  }
+  const runCancellations = actions.filter(action => action.type === "cancel_native_question_run");
+  if (runCancellations.length === 0) return;
   const { heartbeatService } = await import("./heartbeat.js");
   const heartbeat = heartbeatService(db);
   const cancelledRunIds = new Set<string>();
-  for (const action of actions) {
+  for (const action of runCancellations) {
     if (cancelledRunIds.has(action.runId)) continue;
     cancelledRunIds.add(action.runId);
     try {
@@ -658,7 +673,7 @@ async function resolvePublishedInteractionPromptBindings(
           eq(chatPublications.issueId, issueId),
           eq(chatPublications.state, "published"),
           eq(chatConversations.issueId, issueId),
-          eq(chatEndpoints.assignedAgentId, agentId),
+          chatEndpointServesAgentSql(agentId),
           eq(
             sql<string>`${chatPublications.payload}->>'interactionId'`,
             interactionId,
@@ -917,7 +932,7 @@ async function freshChatSourceAfterPublishedControl(
       and(
         eq(chatEndpoints.id, chatConversations.endpointId),
         eq(chatEndpoints.companyId, companyId),
-        eq(chatEndpoints.assignedAgentId, run.agentId),
+        chatEndpointServesAgentSql(run.agentId),
       ),
     )
     .innerJoin(
@@ -1612,7 +1627,7 @@ export async function resolveChatOriginPublicationBindings(
           eq(chatMessageLinks.direction, "inbound"),
           inArray(chatMessageLinks.commentId, wakeCommentIds),
           eq(chatConversations.issueId, issueId),
-          eq(chatEndpoints.assignedAgentId, lineageAgentId),
+          chatEndpointServesAgentSql(lineageAgentId),
           ...(originEndpointId
             ? [eq(chatConversations.endpointId, originEndpointId)]
             : []),
@@ -1872,6 +1887,9 @@ export function parseStatusFilter(
     .filter(Boolean);
 }
 
+/** Tasks that back a chat conversation (Telegram, WhatsApp, Slack and other chats). */
+export const CHAT_TASK_ORIGIN_KIND = "chat_channel";
+
 export interface IssueFilters {
   attention?: "blocked";
   status?: string | readonly string[];
@@ -1910,6 +1928,17 @@ export interface IssueFilters {
   creationVisibilityUserId?: string;
   includeRoutineExecutions?: boolean;
   excludeRoutineExecutions?: boolean;
+  /**
+   * Opt-in: leave out tasks that back chat conversations (origin
+   * chat_channel). Human-facing default views set it; the API default and
+   * agent callers keep seeing chat tasks.
+   */
+  excludeChats?: boolean;
+  /**
+   * Opt-in: keep chat tasks even when agent-created tasks are hidden (chat
+   * tasks are not person-created). The UI's "Show chats" sets it.
+   */
+  includeChats?: boolean;
   includePluginOperations?: boolean;
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
@@ -6404,9 +6433,12 @@ function assertValidAssigneeAgentFilter(
 
 function creationVisibilityCondition(companyId: string, filters?: IssueFilters) {
   if (filters?.includeAgentCreatedTasks !== false) return undefined;
-  return filters.creationVisibilityUserId
+  const visible = filters.creationVisibilityUserId
     ? or(humanCreatedIssueCondition(), touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
     : humanCreatedIssueCondition();
+  return filters.includeChats && !filters.excludeChats
+    ? or(visible, eq(issues.originKind, CHAT_TASK_ORIGIN_KIND))!
+    : visible;
 }
 
 async function blockedInboxIssueConditions(
@@ -6540,6 +6572,9 @@ async function blockedInboxIssueConditions(
     !filters?.originId
   ) {
     conditions.push(ne(issues.originKind, "routine_execution"));
+  }
+  if (filters?.excludeChats && !filters?.originKind && !filters?.originId) {
+    conditions.push(ne(issues.originKind, CHAT_TASK_ORIGIN_KIND));
   }
 
   return { conditions, contextUserId };
@@ -8423,6 +8458,9 @@ export function issueService(db: Db) {
         !filters?.originId
       ) {
         conditions.push(ne(issues.originKind, "routine_execution"));
+      }
+      if (filters?.excludeChats && !filters?.originKind && !filters?.originId) {
+        conditions.push(ne(issues.originKind, CHAT_TASK_ORIGIN_KIND));
       }
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`-task_search.score`;
@@ -11361,6 +11399,7 @@ export function issueService(db: Db) {
             and(
               eq(chatConversations.companyId, existing.companyId),
               eq(chatConversations.issueId, existing.id),
+              ordinaryChatConversation(),
             ),
           )
           .limit(1)
@@ -11759,7 +11798,13 @@ export function issueService(db: Db) {
           if (actorRun?.runtimeMode === "legacy" && actorRun.contextSnapshot?.issueId === id &&
               receiptExisting.assigneeAgentId === actorAgentId &&
               typeof patch.assigneeAgentId === "string" && patch.assigneeAgentId !== actorAgentId &&
-              parseIssueExecutionState(patch.executionState)?.status === "pending") {
+              (parseIssueExecutionState(patch.executionState)?.status === "pending" || isWorkflowReviewReturn({
+                previousState: receiptExisting.executionState,
+                nextState: patch.executionState,
+                reviewerAgentId: actorAgentId,
+                returnAgentId: patch.assigneeAgentId,
+                status: patch.status,
+              }))) {
             await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb),
               '{legacyWorkflowHandoffIssueId}', to_jsonb(${id}::text), true)` })
               .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, receiptExisting.companyId),
@@ -11966,6 +12011,12 @@ export function issueService(db: Db) {
           userId: actorUserId ?? null,
         });
         await recordChatCompletion(tx, receiptExisting, updated);
+        // A closed customer request tells the customer in their chat.
+        await recordCustomerRequestOutcome(tx, receiptExisting, updated);
+        // Linked Jira issues follow the task status; the worker runs after commit.
+        if (receiptExisting.status !== updated.status || issueData.title !== undefined || issueData.description !== undefined) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.jiraStatusSync, updated.id);
+        }
         if (receiptExisting.status !== "done" && updated.status === "done") await recordTaskCompletionReceipt(tx as unknown as Db, updated);
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
@@ -12020,6 +12071,14 @@ export function issueService(db: Db) {
           }
           if (updated.status === "done" || updated.status === "cancelled") {
             await finalizeSummarySlotsForTerminalIssue(tx, updated);
+            if (existing.status !== "done" && existing.status !== "cancelled") {
+              // Report-only, after commit: never blocks or rolls back the close.
+              queuedPostCommitActions.push({
+                type: "check_closed_issue_follow_ups",
+                companyId: updated.companyId,
+                issueId: updated.id,
+              });
+            }
             // Every terminal transition funnels through here, including direct
             // service callers (tree control, recovery, status cards)
             // that never touch the HTTP routes. Governed cards expire; ordinary

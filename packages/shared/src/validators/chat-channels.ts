@@ -93,6 +93,24 @@ export const createChatEndpointSchema = z
     message: "Slack app details only apply to Slack connections", path: ["slackApp"],
   });
 
+/** A chat role: lower case letters, digits, _ or -, at most 32 (also usable in staffApproval.roles). */
+export const chatRoleSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
+
+/**
+ * Role routing (WhatsApp and Telegram), stored in the channel's setup. Owner
+ * or admin only. memberRoles keys are Paperclip user ids.
+ */
+export const chatRoleRoutingSchema = z
+  .object({
+    memberRoles: z.record(z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/), chatRoleSchema)
+      .refine((value) => Object.keys(value).length <= 500, { message: "At most 500 members" }),
+    routes: z.record(chatRoleSchema, z.object({ agentId: z.string().uuid(), mode: z.literal("staff") }).strict())
+      .refine((value) => Object.keys(value).length <= 32, { message: "At most 32 routes" }),
+    supportGroupAgentId: z.string().uuid().nullable().optional(),
+    databaseAdminAgentId: z.string().uuid().nullable().optional(),
+  })
+  .strict();
+
 export const updateChatEndpointSchema = z
   .object({
     executionDefaults: chatExecutionDefaultsSchema.nullable().optional(),
@@ -103,6 +121,17 @@ export const updateChatEndpointSchema = z
     requireAtMention: z.boolean().optional(),
     allowGroupChats: z.boolean().optional(),
     allowUnlinkedPeople: z.boolean().optional(),
+    ownerCardPush: z.boolean().optional(),
+    whatsAppUnknownSenders: z.enum(["ignore", "client"]).optional(),
+    whatsAppCustomerRateLimit: z.object({
+      messages: z.number().int().min(1).max(200),
+      windowMinutes: z.number().int().min(1).max(1440),
+    }).strict().optional(),
+    answerClientGroups: z.boolean().optional(),
+    customerAgentId: z.string().uuid().nullable().optional(),
+    customerRequestAssigneeAgentId: z.string().uuid().nullable().optional(),
+    roleRouting: chatRoleRoutingSchema.nullable().optional(),
+    quietChatCloseMinutes: z.number().int().min(0).max(10080).nullable().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {
@@ -118,6 +147,63 @@ export const photonChannelConfigurationSchema = z.union([
 export const inspectPhotonProjectSchema = z.object({
   projectId: photonProjectIdSchema,
   projectSecret: z.string().min(1).max(4096),
+}).strict();
+
+/** Start or restart WhatsApp linking: a QR code, or a pairing code for a number. */
+export const whatsAppLinkSchema = z.union([
+  z.object({ mode: z.literal("qr") }).strict(),
+  z.object({ mode: z.literal("code"), phone: z.string().trim().min(7).max(32).regex(/^\+?[0-9 ()-]+$/) }).strict(),
+]);
+
+/**
+ * A WhatsApp username as entered: optional "@", letters, digits, "." and "_"
+ * (3-35 characters, at least one letter, no leading, trailing or repeated ".").
+ * Stored lowercase without "@".
+ */
+export const whatsAppUsernameSchema = z.string().trim()
+  .regex(/^@?(?=[A-Za-z0-9._]*[A-Za-z])(?!\.)(?!.*\.\.)[A-Za-z0-9._]{3,35}(?<!\.)$/, "Use 3-35 letters, digits, '.' or '_'");
+
+/**
+ * WhatsApp pre-approved people: number (E.164 digits, optional "+") and/or
+ * WhatsApp username -> Paperclip user. A person whose number WhatsApp hides
+ * behind a username can be pre-approved by the username alone.
+ */
+export const whatsAppKnownPeopleSchema = z.object({
+  people: z.array(z.object({
+    phone: z.string().trim().regex(/^\+?\d{6,15}$/).optional(),
+    username: whatsAppUsernameSchema.optional(),
+    paperclipUserId: z.string().trim().min(1).max(128),
+  }).strict().refine((entry) => Boolean(entry.phone || entry.username), {
+    message: "Each pre-approved person needs a number or a username",
+  })).max(500),
+}).strict();
+
+/** A Telegram username as entered: optional "@", 5-32 letters, digits or "_", starting with a letter. */
+export const telegramUsernameSchema = z.string().trim()
+  .regex(/^@?[A-Za-z][A-Za-z0-9_]{4,31}$/, "Use 5-32 letters, digits or '_', starting with a letter");
+
+/**
+ * Telegram pre-approved people: username and/or numeric user id -> Paperclip
+ * user. A username can change, so the first match also records the user id.
+ */
+export const telegramKnownPeopleSchema = z.object({
+  people: z.array(z.object({
+    username: telegramUsernameSchema.optional(),
+    telegramUserId: z.string().trim().regex(/^\d{1,20}$/).optional(),
+    paperclipUserId: z.string().trim().min(1).max(128),
+  }).strict().refine((entry) => Boolean(entry.username || entry.telegramUserId), {
+    message: "Each pre-approved person needs a username or a user id",
+  })).max(500),
+}).strict();
+
+/** The client (academy) of a WhatsApp or Telegram group, or null to clear it. */
+export const chatClientGroupClientSchema = z.object({
+  academyName: z.string().trim().min(1).max(200).refine((value) => !/[\r\n|]/.test(value), "One line, without '|'"),
+  academyId: z.string().trim().min(1).max(100).regex(/^[\w.:/#-]+$/, "Use letters, digits and - _ . : / #"),
+}).strict();
+
+export const setChatClientGroupSchema = z.object({
+  client: chatClientGroupClientSchema.nullable(),
 }).strict();
 
 export const configureChatEndpointSchema = z

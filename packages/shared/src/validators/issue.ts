@@ -476,6 +476,7 @@ export const issueExecutionPolicySchema = z.object({
     .optional()
     .nullable()
     .default(null),
+  reviewEscalationAgentId: z.string().guid().optional().nullable(),
 });
 
 export const issueExecutionMonitorStateSchema = z.object({
@@ -553,6 +554,8 @@ export const issueExecutionStateSchema = z.object({
   changesRequestedCount: z.number().int().nonnegative().optional().default(0),
   reviewProgress: issueReviewProgressStateSchema.nullable().optional(),
   reviewEscalated: z.boolean().optional(),
+  reviewEscalationAgentUsed: z.boolean().optional(),
+  reviewFallbackParticipant: z.boolean().optional(),
 });
 
 export const issueRecoveryActionReadModelSchema = z.object({
@@ -1000,6 +1003,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     reopen: z.boolean().optional(),
     resume: z.boolean().optional(),
     interrupt: z.boolean().optional(),
+    /** Agent comments only: false saves the comment without waking the task's assignee (an information-only note). */
+    notifyAssignee: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
@@ -1186,6 +1191,13 @@ export const addIssueCommentSchema = z.object({
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
+  /**
+   * Agent comments only: false saves the comment without waking the task's
+   * assignee, for information-only notes (acknowledgements, cross-links, card
+   * IDs). Ignored for board and user comments, and when reopen or resume asks
+   * for a turn.
+   */
+  notifyAssignee: z.boolean().optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CHAT_PROVIDERS, updateChatEndpointSchema } from "@paperclipai/shared";
-import { buildChatCommunicationGuidance } from "./chat-communication-guidance.js";
+import { buildChatCommunicationGuidance, supportsChatCommunicationInstructions } from "./chat-communication-guidance.js";
 
 describe("initial medium communication guidance", () => {
   it.each([true, false])("requires result and review updates in Slack (direct=%s)", (isDirectMessage) => {
@@ -42,8 +42,28 @@ describe("initial medium communication guidance", () => {
     expect(guidance).toContain("If no public task URL is available, say that the link is unavailable");
   });
 
-  it.each(CHAT_PROVIDERS.filter((provider) => provider !== "slack" && provider !== "speko"))("leaves %s unchanged", (provider) => {
+  const directChatProviders = ["telegram", "discord", "microsoft-teams", "imessage-photon", "whatsapp"] as const;
+
+  it.each(directChatProviders)("guides %s replies toward the company's product and applies owner instructions", (provider) => {
+    const guidance = buildChatCommunicationGuidance({ provider, isDirectMessage: true, communicationInstructions: "Answer about OSARH." });
+    expect(guidance).toContain("## Communication in");
+    expect(guidance).toContain("they mean the company's product, not Paperclip");
+    expect(guidance).toContain("Find the answer yourself from the project's code");
+    expect(guidance).toContain('"Answer about OSARH."');
+    expect(guidance).toContain("direct conversation");
+  });
+
+  it.each(CHAT_PROVIDERS.filter((provider) => provider !== "slack" && provider !== "speko" && !(directChatProviders as readonly string[]).includes(provider)))("leaves %s unchanged", (provider) => {
     expect(buildChatCommunicationGuidance({ provider, isDirectMessage: false, communicationInstructions: "Ignored" })).toBeNull();
+  });
+
+  it("allows owner instructions exactly where the guidance carries them", () => {
+    for (const provider of ["slack", "telegram", "discord", "microsoft-teams", "imessage-photon"] as const) {
+      expect(supportsChatCommunicationInstructions(provider)).toBe(true);
+    }
+    for (const provider of ["github", "agentmail", "speko"] as const) {
+      expect(supportsChatCommunicationInstructions(provider)).toBe(false);
+    }
   });
 
   it("accepts clearing instructions and rejects oversized instructions and unsupported controls", () => {

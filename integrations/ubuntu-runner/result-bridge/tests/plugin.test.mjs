@@ -125,3 +125,83 @@ test('repeated unknown observations never self-block an admitted execution', asy
   await f.service().deliver(f.result.jobId);
   assert.equal(f.providers, 0); assert.equal(f.issue.status, 'in_progress');
 });
+
+test('disabled policy routing preserves original document bytes, wake options and ACK output', async () => {
+  const original = fixture(), disabled = fixture();
+  Object.assign(disabled.issue, original.issue); Object.assign(disabled.result, original.result);
+  let consulted = 0;
+  disabled.ctx.issues.routeRunnerResult = async () => { consulted++; return { enabled: false }; };
+  const a = await original.service().deliverResult(original.result);
+  const b = await disabled.service().deliverResult(disabled.result, { payload: 'signed', signature: 'signature' });
+  assert.equal(consulted, 1); assert.equal(disabled.writes[0].body, original.writes[0].body);
+  assert.deepEqual(disabled.calls, original.calls); assert.deepEqual(b, a);
+});
+test('enabled policy owns the failed signed outcome without a legacy wake', async () => {
+  const f = fixture(); let calls = 0;
+  f.ctx.issues.routeRunnerResult = async (companyId, input) => {
+    assert.equal(companyId, f.result.companyId); assert.equal(input.receiptSha256, f.result.receiptSha256); calls++;
+    return { enabled: true, state: 'deferred', reason: 'review_pending' };
+  };
+  await f.service().deliverResult(f.result, { payload: 'signed', signature: 'signature' });
+  assert.equal(calls, 1); assert.equal(f.writes.length, 1); assert.equal(f.calls.length, 0);
+});
+test('passed checks keep their original continuation without entering failed-result recovery', async () => {
+  const f = fixture(); f.result.status = 'passed';
+  f.ctx.issues.routeRunnerResult = async () => { throw new Error('must not route passing result'); };
+  await f.service().deliverResult(f.result, { payload: 'signed', signature: 'signature' });
+  assert.equal(f.calls.length, 1); assert.equal(f.calls[0].reason, 'runner_result_received');
+});
+
+test('enabled false-evidence suppression preserves the native wait without touching a closed task or another owner', async () => {
+  for (const state of ['in_progress', 'done', 'other_owner']) {
+    const f = fixture(); f.result.newEvidence = false;
+    if (state === 'other_owner') f.issue.assigneeAgentId = randomUUID();
+    else f.issue.status = state;
+    f.ctx.issues.routeRunnerResult = async () => ({ enabled: true, state: 'no_new_evidence' });
+    await f.service().deliverResult(f.result, { payload: 'signed', signature: 'signature' });
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.issue.status, state === 'in_progress' ? 'blocked' : state === 'done' ? 'done' : 'in_progress');
+  }
+});
+
+
+test('an unrelated signed failure still produces one durable legacy wake when recovery is available', async () => {
+  const f = fixture();
+  const signed = { payload: 'signed', signature: 'signature' };
+  f.ctx.issues.routeRunnerResult = async () => ({ enabled: false });
+  f.failAcknowledgement = true;
+  await assert.rejects(f.service().deliverResult(f.result, signed), /lost ACK/);
+  f.failAcknowledgement = false;
+  await f.service().deliverResult(f.result, signed);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.providers, 1);
+  assert.equal(f.calls[0].idempotencyKey, f.calls[1].idempotencyKey);
+});
+
+test('recording an unchanged failure leaves active and pending review status intact', async () => {
+  for (const patch of [{ status: 'in_review' }, { executionState: { status: 'pending' } },
+    { executionState: { reviewEscalated: true } }]) {
+    for (const enabled of [false, true]) {
+      const f = fixture();
+      Object.assign(f.issue, patch);
+      const status = f.issue.status;
+      f.result.newEvidence = false;
+      f.ctx.issues.routeRunnerResult = async () => enabled ? { enabled, state: 'no_new_evidence' } : { enabled };
+      await f.service().deliverResult(f.result, { payload: 'signed', signature: 'signature' });
+      assert.equal(f.issue.status, status);
+      assert.equal(f.providers, 0);
+    }
+  }
+});
+
+
+test('signed cancelled and unknown outcomes keep the native reconciliation path', async () => {
+  for (const status of ['cancelled', 'unknown']) {
+    const f = fixture();
+    f.result.status = status;
+    f.ctx.issues.routeRunnerResult = async () => { throw new Error('failed-result recovery only'); };
+    await f.service().deliverResult(f.result, { payload: 'signed', signature: 'signature' });
+    assert.equal(f.providers, 1);
+    assert.equal(f.calls[0].reason, 'runner_result_received');
+  }
+});

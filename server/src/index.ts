@@ -61,6 +61,9 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { jiraStatusSyncService, JIRA_SWEEP_INTERVAL_MS } from "./services/jira-status-sync.js";
+import { chatQuietCloseService, QUIET_CHAT_SWEEP_INTERVAL_MS } from "./services/chat-channels/quiet-close.js";
+import { planUpgradeLinkWatcher, PLAN_LINK_SWEEP_INTERVAL_MS } from "./services/customer-platform/plan-upgrades.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
@@ -1460,6 +1463,63 @@ async function startServerWithDatabaseTeardown(
       .catch(err => logger.error({ err }, "post-commit chat completion delivery failed")));
   });
   server.on("close", unsubscribeChatCompletions);
+  // Linked Jira issues follow task status. Status commits in issueService.update
+  // notify this queue (hint = task id); other status writers and missed events
+  // are caught by the periodic sweep. One run at a time per process.
+  const jiraStatusSync = jiraStatusSyncService(db as any, app.locals.toolGateway);
+  let jiraNextSweepAt = Date.now();
+  const jiraStatusWorker = deliveryWork.register(DELIVERY_QUEUES.jiraStatusSync, {
+    retryMs: JIRA_SWEEP_INTERVAL_MS,
+    coalesceMs: 500,
+    run: async (signal) => {
+      jiraNextSweepAt = Date.now() + JIRA_SWEEP_INTERVAL_MS;
+      await jiraStatusSync.sweep(signal);
+    },
+    hasPending: () => jiraStatusSync.hasPending(),
+    onSettled: (hints) => { for (const id of hints ?? []) jiraStatusSync.noteIssueChanged(id); },
+    nextRunAt: () => jiraNextSweepAt,
+    nextRunAtOnError: () => Date.now() + JIRA_SWEEP_INTERVAL_MS,
+  });
+  const unsubscribeJiraStatus = subscribeAllCompanyLiveEvents(event => {
+    if (event.type !== "activity.logged" || typeof event.payload.entityId !== "string"
+      || (event.payload.action !== "issue.updated" && event.payload.action !== "issue.created")) return;
+    jiraStatusSync.noteIssueChanged(event.payload.entityId);
+    jiraStatusWorker.wake();
+  });
+  server.on("close", unsubscribeJiraStatus);
+  // Quiet chats close silently once the agent had the last word and nothing
+  // happened for the channel's minutes. One bounded batch per sweep, guarded
+  // by a transaction advisory lock so only one process sweeps at a time.
+  const chatQuietClose = chatQuietCloseService(db as any);
+  let chatQuietCloseNextSweepAt = Date.now() + QUIET_CHAT_SWEEP_INTERVAL_MS;
+  deliveryWork.register(DELIVERY_QUEUES.chatQuietClose, {
+    retryMs: QUIET_CHAT_SWEEP_INTERVAL_MS,
+    run: async (signal) => {
+      chatQuietCloseNextSweepAt = Date.now() + QUIET_CHAT_SWEEP_INTERVAL_MS;
+      const result = await chatQuietClose.sweep(signal);
+      if (result.closed > 0 || result.failed > 0) logger.info(result, "Quiet chat sweep closed chats");
+    },
+    hasPending: async () => false,
+    nextRunAt: () => chatQuietCloseNextSweepAt,
+    nextRunAtOnError: () => Date.now() + QUIET_CHAT_SWEEP_INTERVAL_MS,
+  });
+  // Plan upgrade payment links: each open link (48 hours plus a grace period)
+  // is checked with the platform every couple of minutes; a paid link closes
+  // its request (the customer is told once), an ended one tells the support
+  // group. Each outcome is applied once under a per-order lock.
+  const planUpgradeLinks = planUpgradeLinkWatcher(db as any);
+  let planUpgradeLinksNextSweepAt = Date.now() + PLAN_LINK_SWEEP_INTERVAL_MS;
+  deliveryWork.register(DELIVERY_QUEUES.planUpgradeLinks, {
+    retryMs: PLAN_LINK_SWEEP_INTERVAL_MS,
+    run: async (signal) => {
+      planUpgradeLinksNextSweepAt = Date.now() + PLAN_LINK_SWEEP_INTERVAL_MS;
+      const result = await planUpgradeLinks.sweep(signal);
+      if (result.paid > 0 || result.ended > 0 || result.failed > 0) logger.info(result, "Plan upgrade link sweep");
+    },
+    hasPending: async () => false,
+    nextRunAt: () => planUpgradeLinksNextSweepAt,
+    nextRunAtOnError: () => Date.now() + PLAN_LINK_SWEEP_INTERVAL_MS,
+  });
   const cleanupInspectionRuntime = environmentRuntimeService(db as any, { pluginWorkerManager });
   const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   const historicalCleanup = historicalCleanupVerificationService(db as any, {

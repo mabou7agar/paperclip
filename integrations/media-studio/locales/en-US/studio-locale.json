@@ -1,0 +1,12 @@
+{
+ "_about": "Studio locale for American English. Copied to /studio/References/studio-locale.json on first start when STUDIO_LOCALE=en-US. Edit it there, not here.",
+ "language": "en",
+ "ttsLanguage": "en-US",
+ "dialect": "American English (neutral, conversational)",
+ "standardForm": "formal written English",
+ "requireMarks": false,
+ "lexicon": "/studio/References/lexicon.json",
+ "defaultVoice": "narrator",
+ "brandName": "",
+ "sampleText": ""
+}
