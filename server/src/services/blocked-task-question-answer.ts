@@ -123,3 +123,57 @@ export async function isCurrentQuestionWait(
     )).limit(1);
   return Boolean(match);
 }
+
+/**
+ * The worker can park on its own question after the answer has already
+ * arrived: the answer's wake waited behind the asking run, and that run parked
+ * without reading it. `isCurrentQuestionWait` only binds a park made before the
+ * answer, so this admits the same self-park when it came after the answer.
+ * Every other binding is the same: the park was recorded by the assignee from
+ * the asking run, it is still the latest block transition, and its descriptor
+ * names this question. Any later re-block or descriptor change by another actor
+ * breaks one of those bindings.
+ */
+async function isSelfParkAfterAnswer(
+  db: Db,
+  input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
+): Promise<boolean> {
+  if (!await isAnsweredQuestionForBlockedTask(db, input)) return false;
+  const interactionId = input.contextSnapshot!.interactionId as string;
+  const q = issueThreadInteractions;
+  const [match] = await db.select({ id: q.id }).from(q)
+    .innerJoin(issues, and(eq(issues.id, q.issueId), eq(issues.companyId, q.companyId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, q.sourceRunId), eq(heartbeatRuns.companyId, q.companyId)))
+    .innerJoin(activityLog, and(
+      eq(activityLog.companyId, q.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, input.issueId), eq(activityLog.action, "issue.updated"),
+      eq(activityLog.runId, q.sourceRunId), eq(activityLog.actorType, "agent"),
+      eq(activityLog.actorId, input.agentId), eq(activityLog.agentId, input.agentId),
+    ))
+    .where(and(
+      eq(q.id, interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
+      eq(q.status, "answered"), eq(q.continuationPolicy, "wake_assignee"),
+      eq(q.addresseeAgentId, q.resolvedByAgentId), eq(q.createdByAgentId, input.agentId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "succeeded"),
+      eq(issues.assigneeAgentId, input.agentId), eq(issues.status, "blocked"),
+      gte(issues.blockedTransitionAt, q.resolvedAt),
+      gte(activityLog.createdAt, issues.blockedTransitionAt),
+      sql`${activityLog.details}->>'status' = 'blocked'`,
+      sql`${activityLog.details}->'unblockDescriptor' = ${issues.unblockDescriptor}`,
+      sql`${issues.unblockDescriptor}->'owner'->>'agentId' = ${input.agentId}`,
+      sql`${issues.unblockDescriptor}->>'action' ~* ${"(^|[^a-z0-9-])" + interactionId + "([^a-z0-9-]|$)"}`,
+    )).limit(1);
+  return Boolean(match);
+}
+
+/**
+ * The claim-time fact for an answer on a task its assignee parked on that
+ * question, in either order of park and answer. It reads server rows only and
+ * writes nothing: the hold stays in place and the turn stays restricted.
+ */
+export async function isSelfParkedOnAnsweredQuestion(
+  db: Db,
+  input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
+): Promise<boolean> {
+  return await isCurrentQuestionWait(db, input) || await isSelfParkAfterAnswer(db, input);
+}

@@ -1020,6 +1020,71 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     },
   );
 
+  // The answer arrived while the asking run was still working, and that run
+  // then parked on the question without reading it.
+  async function seedAnswerThenPark() {
+    const seeded = await seedQuestionWait();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+    await db.update(issueThreadInteractions).set({ resolvedAt: new Date(issue.blockedTransitionAt!.getTime() - 500) })
+      .where(eq(issueThreadInteractions.id, seeded.interactionId));
+    return seeded;
+  }
+
+  it("delivers an answer that arrived before the asking run parked on it, once", async () => {
+    const seeded = await seedAnswerThenPark();
+    const attempts = await Promise.allSettled([seeded.wake(), seeded.wake()]);
+    for (const attempt of attempts) {
+      if (attempt.status === "rejected") {
+        expect(isUniqueViolation(attempt.reason, "agent_wakeup_requests_question_response_delivery_idempotency_uq")).toBe(true);
+      }
+    }
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, seeded.companyId));
+    expect(runs.filter(run => run.wakeupRequestId).map(run => run.errorCode)).toEqual([null]);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+    expect(issue).toMatchObject({ status: "blocked", checkoutRunId: null });
+  });
+
+  it.each(["repark", "board", "other author", "user resolver", "other agent resolver"])(
+    "keeps a task parked after the answer idle when the binding breaks (%s)", async change => {
+      const s = await seedAnswerThenPark();
+      if (change === "repark") await db.update(issues).set({ blockedTransitionAt: new Date() }).where(eq(issues.id, s.issueId));
+      if (change === "board") await db.update(issues).set({ unblockDescriptor: { owner: "board", action: s.interactionId } })
+        .where(eq(issues.id, s.issueId));
+      if (change === "other author") await db.update(activityLog).set({ actorId: s.answererId })
+        .where(eq(activityLog.entityId, s.issueId));
+      if (change === "user resolver") await db.update(issueThreadInteractions)
+        .set({ resolvedByAgentId: null, resolvedByUserId: "responsible-user" }).where(eq(issueThreadInteractions.id, s.interactionId));
+      if (change === "other agent resolver") {
+        const otherId = randomUUID();
+        await db.insert(agents).values({ id: otherId, companyId: s.companyId, name: "Not the addressee", role: "engineer", status: "active",
+          adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+        await db.update(issueThreadInteractions).set({ resolvedByAgentId: otherId }).where(eq(issueThreadInteractions.id, s.interactionId));
+      }
+      await s.wake();
+      await heartbeat.drainActiveRunExecutions();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["user resolver", "other agent resolver"])(
+    "keeps a question wait parked when someone other than the addressee answered (%s)", async change => {
+      const s = await seedQuestionWait();
+      if (change === "user resolver") await db.update(issueThreadInteractions)
+        .set({ resolvedByAgentId: null, resolvedByUserId: "responsible-user" }).where(eq(issueThreadInteractions.id, s.interactionId));
+      else {
+        const otherId = randomUUID();
+        await db.insert(agents).values({ id: otherId, companyId: s.companyId, name: "Not the addressee", role: "engineer", status: "active",
+          adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+        await db.update(issueThreadInteractions).set({ resolvedByAgentId: otherId }).where(eq(issueThreadInteractions.id, s.interactionId));
+      }
+      await s.wake();
+      await heartbeat.drainActiveRunExecutions();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     { name: "with the question's source comment", withSourceComment: true },
     { name: "without a source comment", withSourceComment: false },

@@ -9,7 +9,7 @@ import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
-import { isAnsweredQuestionForBlockedTask, isCurrentQuestionWait } from "./blocked-task-question-answer.js";
+import { isAnsweredQuestionForBlockedTask, isSelfParkedOnAnsweredQuestion } from "./blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey } from "./unblock-owner-wake.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
@@ -2313,7 +2313,7 @@ export function heartbeatService(
           idempotencyKey: await readRunWakeIdempotencyKey(db, { companyId: agent.companyId, runId: run.id }),
         };
         answersBlockedTask = issueDependencyReadiness.isDependencyReady
-          ? await isCurrentQuestionWait(db, answer)
+          ? await isSelfParkedOnAnsweredQuestion(db, answer)
           : await isAnsweredQuestionForBlockedTask(db, answer);
         if (answersBlockedTask) context.dependencyBlockedInteraction = true;
       }

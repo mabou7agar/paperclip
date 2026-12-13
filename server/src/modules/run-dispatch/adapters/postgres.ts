@@ -44,7 +44,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
-import { ANSWERABLE_WAITING_TASK_STATUSES, isAnsweredQuestionForBlockedTask, isCurrentQuestionWait } from "../../../services/blocked-task-question-answer.js";
+import { ANSWERABLE_WAITING_TASK_STATUSES, isAnsweredQuestionForBlockedTask, isSelfParkedOnAnsweredQuestion } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -677,7 +677,7 @@ export function createPostgresRunDispatchAdapter(
       const ready = (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId);
       isBlockedTaskQuestionAnswer = ready?.isDependencyReady === false
         ? await isAnsweredQuestionForBlockedTask(dbOrTx as Db, answer)
-        : Boolean(ready?.isDependencyReady && issue.status === "blocked" && await isCurrentQuestionWait(dbOrTx as Db, answer));
+        : Boolean(ready?.isDependencyReady && issue.status === "blocked" && await isSelfParkedOnAnsweredQuestion(dbOrTx as Db, answer));
     }
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
