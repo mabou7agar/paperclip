@@ -113,15 +113,34 @@ export async function fetchPullRequest(repository, number, request = gh) {
     throw new Error("Use a GitHub owner/repository and a positive pull request number.");
   }
   const [owner, repo] = repository.split("/");
-  const view = () => request(["pr", "view", String(number), "--repo", `github.com/${repository}`, "--json", VIEW_FIELDS]);
+  let restOnly = false;
+  const view = async () => {
+    if (!restOnly) {
+      try {
+        return await request(["pr", "view", String(number), "--repo", `github.com/${repository}`, "--json", VIEW_FIELDS]);
+      } catch {
+        // An installation can read the PR yet be denied GraphQL fields from a fork.
+        restOnly = true;
+      }
+    }
+    const pr = await request(["api", "--method", "GET", `repos/${repository}/pulls/${number}`]);
+    return {
+      number: pr.number,
+      state: pr.state?.toUpperCase(),
+      isDraft: pr.draft,
+      baseRefName: pr.base?.ref,
+      headRefOid: pr.head?.sha,
+      changedFiles: pr.changed_files,
+    };
+  };
   const head = await view();
   const baseRef = () => request(["api", "--method", "GET",
     `repos/${repository}/branches/${encodeURIComponent(head.baseRefName)}`]);
   const base = await baseRef();
   const [pages, threadPages, rulePages] = await Promise.all([
     request(["api", "--method", "GET", `repos/${repository}/pulls/${number}/files?per_page=100`, "--paginate", "--slurp"]),
-    request(["api", "graphql", "--paginate", "--slurp", "-f", `query=${THREAD_QUERY}`,
-      "-f", `owner=${owner}`, "-f", `repo=${repo}`, "-F", `number=${number}`]),
+    restOnly ? null : request(["api", "graphql", "--paginate", "--slurp", "-f", `query=${THREAD_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${repo}`, "-F", `number=${number}`]).catch(() => null),
     request(["api", "--method", "GET", `repos/${repository}/rules/branches/${encodeURIComponent(head.baseRefName)}?per_page=100`,
       "--paginate", "--slurp"]).catch(() => null),
   ]);

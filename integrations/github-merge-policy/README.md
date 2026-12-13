@@ -142,14 +142,17 @@ and provide the same tests, review, and acceptance receipts as for a
 single-repository scan. Organization-mode receipts are under
 `<owner>/<repository>/<number>.json` in the evidence directory. Failed
 repository or PR reads mark the report partial and the process exits 2.
-A failed identity or inventory check stops the scan before it reads PRs.
+A configured target missing from the installation is listed in
+`unavailableTargets` and marks the report partial. A failed identity or
+inventory check stops the scan before it reads PRs.
 
 Schedule invocations without overlap. A thrown per-PR read or receipt error
 gets an owner-approval hold and the scan exits 2. Inspect each decision's
 reasons for other incomplete input. A partial scan reports a failed service
-with its individual PR outcomes preserved. An app authorization or PR list
-failure exits 1. No scan
-triggers tests, provider runs, GitHub comments, approvals, or merges.
+with its individual PR outcomes preserved. Single-repository mode exits 1
+when it cannot list PRs. A GraphQL denial allows the scanner to classify
+paths using the REST API, with eligibility held when required checks or
+review data cannot be verified. No scan triggers tests, provider runs, GitHub comments, approvals, or merges.
 
 On a Docker-backed Paperclip host, the `systemd/` files provide an hourly
 example. Configure `APP_ID`, `INSTALLATION_ID`, `REPOSITORY_ID`, `REPOSITORY`,

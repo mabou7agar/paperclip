@@ -38,11 +38,16 @@ export async function scanOrganization(policy, organization, installation, {
         repositories[index] = await scanRepository(installation.repositories[index]);
       }
     }));
+  const installed = new Set(installation.repositories);
+  const unavailableTargets = policy.targets
+    .filter(({ repository }) => !installed.has(repository.toLowerCase()))
+    .map(({ repository, baseRef }) => ({ repository, baseRef }));
   return {
     mode: "dry_run",
     organization,
     checkedAt: new Date().toISOString(),
-    partial: repositories.some((entry) => entry.partial),
+    partial: unavailableTargets.length > 0 || repositories.some((entry) => entry.partial),
+    unavailableTargets,
     repositories,
   };
 }

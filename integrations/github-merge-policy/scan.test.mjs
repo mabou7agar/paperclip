@@ -145,6 +145,7 @@ test("scans each open PR once, keeps sensitive changes held and reports unavaila
     } } } }];
     assert.deepEqual(args.slice(0, 3), ["api", "--method", "GET"]);
     const path = args[3];
+    if (path.endsWith("/pulls/14")) throw new Error("GitHub read failed");
     if (path.includes("/pulls?")) return [[{ number: 11 }, { number: 12 }], [{ number: 13 }, { number: 14 }]];
     if (path.includes("/files?")) {
       const number = Number(path.match(/pulls\/(\d+)\//)[1]);
@@ -333,4 +334,37 @@ test("scans all branches with isolated tokens and never qualifies an unconfigure
   assert.deepEqual(empty.results, []);
   assert.equal(empty.partial, false);
   assert.equal(unavailable.partial, true);
+});
+
+test("REST fallback classifies sensitive PRs while keeping unverified review data on hold", async () => {
+  const policy = validatePolicy({ mode: "dry_run", targets: [{
+    repository, baseRef: "production", requiredChecks: ["build"],
+    reviewerIds: ["reviewer"], acceptorIds: ["lead"], lowRiskPaths: ["docs/"],
+  }] });
+  const baseSha = "a".repeat(40);
+  const headSha = "b".repeat(40);
+  let prViews = 0;
+  const read = async (args) => {
+    if (args[1] === "view") {
+      prViews++;
+      throw new Error("GraphQL access denied for fork status");
+    }
+    assert.equal(args[1], "--method");
+    const endpoint = args[3];
+    if (endpoint.endsWith("/pulls/12")) {
+      return { number: 12, state: "open", draft: false, changed_files: 1,
+        base: { ref: "production" }, head: { sha: headSha } };
+    }
+    if (endpoint.includes("/files?")) return [[{ filename: "config/auth.php", status: "modified" }]];
+    if (endpoint.includes("/rules/")) return [[]];
+    return { protected: false, commit: { sha: baseSha } };
+  };
+  const report = await scanPullRequests(policy, policy.targets[0], { numbers: [12], read });
+  assert.equal(report.partial, false);
+  assert.equal(prViews, 1);
+  const [risk] = report.results;
+  assert.equal(risk.ownerApprovalRequired, true);
+  assert.deepEqual(risk.reasons, ["sensitive_change:auth", "outside_low_risk_allowlist"]);
+  assert.equal(risk.headSha, headSha);
+  assert.equal(risk.baseSha, baseSha);
 });
