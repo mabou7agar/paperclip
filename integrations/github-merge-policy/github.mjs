@@ -10,6 +10,17 @@ const VIEW_FIELDS = [
 const FUNCTIONAL_RULES_OUTSIDE_ROLLUP = new Set([
   "code_scanning", "merge_queue", "required_deployments", "workflows",
 ]);
+const FILES_PER_PAGE = 100;
+const MAX_PR_FILES = 3000;
+// Keep repository contents out of process output except the bounded text
+// patches required for low-risk document qualification.
+const PR_FILE_FIELDS = String.raw`map(
+  {filename, status, additions, deletions}
+  + (if has("previous_filename") then {previous_filename} else {} end)
+  + (if (.filename | test("\\.(md|txt)$"; "i"))
+      and (.patch | type == "string" and length <= 32768)
+    then {patch} else {} end)
+)`;
 const THREAD_QUERY = `
   query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
     repository(owner: $owner, name: $repo) {
@@ -107,6 +118,23 @@ function safeDocumentModes(file, base, head) {
   return regularFile(previous) && regularFile(current);
 }
 
+async function pullRequestFiles(repository, number, changedFiles, request) {
+  if (!Number.isSafeInteger(changedFiles) || changedFiles < 1) return [];
+  const entries = [];
+  const pageCount = Math.ceil(Math.min(changedFiles, MAX_PR_FILES) / FILES_PER_PAGE);
+  for (let page = 1; page <= pageCount; page++) {
+    const files = await request(["api", "--method", "GET",
+      `repos/${repository}/pulls/${number}/files?per_page=${FILES_PER_PAGE}&page=${page}`, "--jq", PR_FILE_FIELDS]);
+    if (!Array.isArray(files) || files.length > FILES_PER_PAGE
+        || files.some((entry) => typeof entry?.filename !== "string")) {
+      throw new Error("The changed file list was unavailable.");
+    }
+    entries.push(...files);
+    if (files.length < FILES_PER_PAGE) break;
+  }
+  return entries;
+}
+
 export async function fetchPullRequest(repository, number, request = gh) {
   if (!/^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i.test(repository)
       || !Number.isSafeInteger(number) || number < 1) {
@@ -137,14 +165,13 @@ export async function fetchPullRequest(repository, number, request = gh) {
   const baseRef = () => request(["api", "--method", "GET",
     `repos/${repository}/branches/${encodeURIComponent(head.baseRefName)}`]);
   const base = await baseRef();
-  const [pages, threadPages, rulePages] = await Promise.all([
-    request(["api", "--method", "GET", `repos/${repository}/pulls/${number}/files?per_page=100`, "--paginate", "--slurp"]),
+  const [entries, threadPages, rulePages] = await Promise.all([
+    pullRequestFiles(repository, number, head.changedFiles, request),
     restOnly ? null : request(["api", "graphql", "--paginate", "--slurp", "-f", `query=${THREAD_QUERY}`,
       "-f", `owner=${owner}`, "-f", `repo=${repo}`, "-F", `number=${number}`]).catch(() => null),
     request(["api", "--method", "GET", `repos/${repository}/rules/branches/${encodeURIComponent(head.baseRefName)}?per_page=100`,
       "--paginate", "--slurp"]).catch(() => null),
   ]);
-  const entries = Array.isArray(pages) && pages.every(Array.isArray) ? pages.flat() : [];
   // Fetch trees only for document-only candidates. Trees reveal symlinks,
   // executable files, and submodules, where the PR file patch cannot.
   const tree = (revision) => /^[a-f\d]{40}$/.test(revision)

@@ -124,7 +124,7 @@ test("reads a complete revision and rejects drift and active document markup", a
     } } } } }];
     if (args[3].includes("/pulls/")) {
       if (moveBaseAfterFiles) branchSha = "c".repeat(40);
-      return [[{ filename: "docs/guide.md", status: "modified", additions: 1, deletions: 1, patch }]];
+      return [{ filename: "docs/guide.md", status: "modified", additions: 1, deletions: 1, patch }];
     }
     if (args[3].includes("/git/trees/")) {
       return { truncated: false, tree: [{ path: "docs/guide.md", type: "blob", mode: gitMode }] };
@@ -150,4 +150,31 @@ test("reads a complete revision and rejects drift and active document markup", a
   assert.ok(evaluateMergePolicy(policy, await read(), evidence).reasons.includes("missing_or_stale_evidence"));
   assert.ok(requests.every((args) => args[1] === "view" || args[1] === "graphql"
     || (args[1] === "--method" && args[2] === "GET")));
+});
+
+test("reads large PR file lists in bounded pages and holds a truncated list", async () => {
+  const base = { protected: false, commit: { sha: baseSha } };
+  const view = { number: 100, state: "OPEN", isDraft: false, baseRefName: "production",
+    headRefOid: headSha, changedFiles: 101, statusCheckRollup: [] };
+  const filePages = [];
+  let omitLast = false;
+  const read = async (args) => {
+    if (args[1] === "view") return view;
+    if (args[1] === "graphql" || args[3].includes("/rules/")) return [[]];
+    if (!args[3].includes("/files?")) return base;
+    assert.equal(args[4], "--jq");
+    const page = Number(new URL(args[3], "https://example.com").searchParams.get("page"));
+    filePages.push(page);
+    if (page === 2) return omitLast ? [] : [{ filename: "src/Auth.php", status: "modified" }];
+    return Array.from({ length: 100 }, (_, index) => ({ filename: `src/file${index}.php`, status: "modified" }));
+  };
+  const complete = await fetchPullRequest(repository, 100, read);
+  assert.deepEqual(filePages, [1, 2]);
+  assert.ok(complete.filesComplete);
+  assert.ok(evaluateMergePolicy(policy, complete, evidence).reasons.includes("sensitive_change:auth"));
+
+  omitLast = true;
+  const incomplete = await fetchPullRequest(repository, 100, read);
+  assert.equal(incomplete.filesComplete, false);
+  assert.ok(evaluateMergePolicy(policy, incomplete, evidence).reasons.includes("incomplete_change_evidence"));
 });

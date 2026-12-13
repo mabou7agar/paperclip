@@ -149,7 +149,7 @@ test("scans each open PR once, keeps sensitive changes held and reports unavaila
     if (path.includes("/pulls?")) return [[{ number: 11 }, { number: 12 }], [{ number: 13 }, { number: 14 }]];
     if (path.includes("/files?")) {
       const number = Number(path.match(/pulls\/(\d+)\//)[1]);
-      return [[{ filename: refs.get(number), status: "modified" }]];
+      return [{ filename: refs.get(number), status: "modified" }];
     }
     if (path.includes("/rules/")) return [[]];
     return { protected: false, commit: { sha: baseSha } };
@@ -316,7 +316,7 @@ test("scans all branches with isolated tokens and never qualifies an unconfigure
     }
     if (path.includes("/files?")) {
       const number = Number(path.match(/pulls\/(\d+)\//)[1]);
-      return [[{ filename: paths[number - 1], status: "modified" }]];
+      return [{ filename: paths[number - 1], status: "modified" }];
     }
     if (path.includes("/rules/")) return [[]];
     return base;
@@ -355,7 +355,7 @@ test("REST fallback classifies sensitive PRs while keeping unverified review dat
       return { number: 12, state: "open", draft: false, changed_files: 1,
         base: { ref: "production" }, head: { sha: headSha } };
     }
-    if (endpoint.includes("/files?")) return [[{ filename: "config/auth.php", status: "modified" }]];
+    if (endpoint.includes("/files?")) return [{ filename: "config/auth.php", status: "modified" }];
     if (endpoint.includes("/rules/")) return [[]];
     return { protected: false, commit: { sha: baseSha } };
   };
