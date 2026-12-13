@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { PLAIN_DOCUMENT_EXTENSION } from "./policy.mjs";
 
 const run = promisify(execFile);
 const VIEW_FIELDS = [
   "number", "state", "isDraft", "baseRefName", "headRefOid",
   "mergeStateStatus", "reviewDecision", "statusCheckRollup", "changedFiles",
 ].join(",");
+const FUNCTIONAL_RULES_OUTSIDE_ROLLUP = new Set([
+  "code_scanning", "merge_queue", "required_deployments", "workflows",
+]);
 const THREAD_QUERY = `
   query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
     repository(owner: $owner, name: $repo) {
@@ -21,7 +25,8 @@ const THREAD_QUERY = `
 
 async function gh(args) {
   try {
-    const { stdout } = await run("gh", args, { timeout: 30_000, maxBuffer: 12 * 1024 * 1024 });
+    const command = args[0] === "api" ? [...args, "--hostname", "github.com"] : args;
+    const { stdout } = await run("gh", command, { timeout: 30_000, maxBuffer: 12 * 1024 * 1024 });
     return JSON.parse(stdout);
   } catch {
     // CLI errors can contain provider or credential details.
@@ -29,12 +34,35 @@ async function gh(args) {
   }
 }
 
-function checkConclusion(check) {
+function checkStatus(check) {
   if (check?.__typename === "CheckRun" && check.status === "COMPLETED") {
-    return check.conclusion?.toLowerCase();
+    return { name: check.name, conclusion: check.conclusion?.toLowerCase() };
   }
-  if (check?.__typename === "StatusContext") return check.state?.toLowerCase();
-  return "pending_or_unknown";
+  if (check?.__typename === "StatusContext") return { name: check.context, conclusion: check.state?.toLowerCase() };
+  return { name: check?.name, conclusion: "pending_or_unknown" };
+}
+
+function requiredChecks(branch, rulePages) {
+  if (!Array.isArray(rulePages) || !rulePages.every(Array.isArray)) return null;
+  const classic = branch?.protection?.required_status_checks;
+  if (branch?.protected !== false && !Array.isArray(classic?.contexts)) return null;
+  const requirements = (classic?.contexts ?? []).map((context) => ({ context }));
+  if (Array.isArray(classic?.checks)) requirements.push(...classic.checks);
+  for (const rule of rulePages.flat()) {
+    if (FUNCTIONAL_RULES_OUTSIDE_ROLLUP.has(rule.type)) return null;
+    if (rule.type !== "required_status_checks") continue;
+    const contexts = rule.parameters?.required_status_checks;
+    if (!Array.isArray(contexts)) return null;
+    requirements.push(...contexts);
+  }
+  const byName = new Map();
+  for (const item of requirements) {
+    if (typeof item?.context !== "string" || !item.context) return null;
+    const appId = item.app_id ?? item.integration_id;
+    const appPinned = appId != null && appId !== -1;
+    byName.set(item.context, Boolean(byName.get(item.context) || appPinned));
+  }
+  return [...byName].map(([name, appPinned]) => ({ name, appPinned }));
 }
 
 function readThreads(pages) {
@@ -53,7 +81,27 @@ function safeDocumentPatch(file) {
   const additions = lines.filter((line) => line.startsWith("+"));
   const deletions = lines.filter((line) => line.startsWith("-"));
   return additions.length === file.additions && deletions.length === file.deletions
-    && additions.every((line) => !/[<>{}]|^\+\s*(?:import|export)\b|^\+\s*---\s*$/i.test(line));
+    && additions.every((line) =>
+      !/[<>{}]|^\+\s*(?:import|export)\b|^\+\s*---\s*$|\b(?:javascript|vbscript|data):|&(?:#|colon;)/i.test(line));
+}
+
+function treeEntries(response) {
+  return response?.truncated === false && Array.isArray(response.tree)
+    ? new Map(response.tree.map((entry) => [entry.path, entry]))
+    : null;
+}
+
+function regularFile(entry) {
+  return entry?.type === "blob" && entry.mode === "100644";
+}
+
+function safeDocumentModes(file, base, head) {
+  if (!base || !head) return false;
+  const previous = base.get(file.previous_filename ?? file.filename);
+  const current = head.get(file.filename);
+  if (file.status === "added") return !previous && regularFile(current);
+  if (file.status === "removed") return regularFile(previous) && !current;
+  return regularFile(previous) && regularFile(current);
 }
 
 export async function fetchPullRequest(repository, number, request = gh) {
@@ -62,29 +110,40 @@ export async function fetchPullRequest(repository, number, request = gh) {
     throw new Error("Use a GitHub owner/repository and a positive pull request number.");
   }
   const [owner, repo] = repository.split("/");
-  const view = () => request(["pr", "view", String(number), "--repo", repository, "--json", VIEW_FIELDS]);
+  const view = () => request(["pr", "view", String(number), "--repo", `github.com/${repository}`, "--json", VIEW_FIELDS]);
   const head = await view();
   const baseRef = () => request(["api", "--method", "GET",
-    `repos/${repository}/git/ref/heads/${encodeURIComponent(head.baseRefName)}`]);
+    `repos/${repository}/branches/${encodeURIComponent(head.baseRefName)}`]);
   const base = await baseRef();
-  const [pages, threadPages] = await Promise.all([
+  const [pages, threadPages, rulePages] = await Promise.all([
     request(["api", "--method", "GET", `repos/${repository}/pulls/${number}/files?per_page=100`, "--paginate", "--slurp"]),
     request(["api", "graphql", "--paginate", "--slurp", "-f", `query=${THREAD_QUERY}`,
       "-f", `owner=${owner}`, "-f", `repo=${repo}`, "-F", `number=${number}`]),
+    request(["api", "--method", "GET", `repos/${repository}/rules/branches/${encodeURIComponent(head.baseRefName)}?per_page=100`,
+      "--paginate", "--slurp"]).catch(() => null),
   ]);
+  const entries = Array.isArray(pages) && pages.every(Array.isArray) ? pages.flat() : [];
+  // Fetch trees only for document-only candidates. Trees reveal symlinks,
+  // executable files, and submodules, where the PR file patch cannot.
+  const tree = (revision) => /^[a-f\d]{40}$/.test(revision)
+    ? request(["api", "--method", "GET", `repos/${repository}/git/trees/${revision}?recursive=1`]).catch(() => null)
+    : null;
+  const [baseTree, headTree] = entries.length > 0 && entries.every((file) =>
+    PLAIN_DOCUMENT_EXTENSION.test(file.filename) && (!file.previous_filename || PLAIN_DOCUMENT_EXTENSION.test(file.previous_filename)))
+    ? (await Promise.all([tree(base?.commit?.sha), tree(head.headRefOid)])).map(treeEntries)
+    : [];
   const [latest, branch] = await Promise.all([
     view(),
     baseRef(),
   ]);
-  const entries = Array.isArray(pages) && pages.every(Array.isArray) ? pages.flat() : [];
   const files = entries.map((file) => ({
     path: file.filename,
     ...(file.previous_filename !== undefined ? { previousPath: file.previous_filename } : {}),
-    documentPatchSafe: safeDocumentPatch(file),
+    documentPatchSafe: safeDocumentModes(file, baseTree, headTree) && safeDocumentPatch(file),
   }));
   // A mismatch may mean pagination ran during a force-push or the base moved.
-  const sameRevision = head.headRefOid === latest.headRefOid && typeof base?.object?.sha === "string"
-    && base.object.sha === branch?.object?.sha && head.baseRefName === latest.baseRefName;
+  const sameRevision = head.headRefOid === latest.headRefOid && typeof base?.commit?.sha === "string"
+    && base.commit.sha === branch?.commit?.sha && head.baseRefName === latest.baseRefName;
   const filesComplete = sameRevision && latest.number === number
     && entries.length === latest.changedFiles && new Set(files.map((file) => file.path)).size === entries.length
     && entries.every((file) => ["added", "modified", "removed", "renamed"].includes(file.status)
@@ -95,13 +154,14 @@ export async function fetchPullRequest(repository, number, request = gh) {
     state: latest.state,
     draft: latest.isDraft,
     baseRef: latest.baseRefName,
-    baseSha: branch?.object?.sha,
+    baseSha: branch?.commit?.sha,
     headSha: latest.headRefOid,
     mergeState: latest.mergeStateStatus,
     reviewDecision: latest.reviewDecision,
     githubChecks: Array.isArray(latest.statusCheckRollup) && latest.statusCheckRollup.length < 100
-      ? latest.statusCheckRollup.map(checkConclusion)
+      ? latest.statusCheckRollup.map(checkStatus)
       : null,
+    requiredGithubChecks: requiredChecks(branch, rulePages),
     hasUnresolvedThreads: readThreads(threadPages),
     files,
     filesComplete,

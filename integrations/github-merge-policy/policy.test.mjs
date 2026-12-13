@@ -15,24 +15,27 @@ const policy = validatePolicy({
     requiredChecks: ["focused", "docs"],
     reviewerIds: ["tech-lead"],
     acceptorIds: ["delivery-lead"],
+    ctoMergeRecordActorId: "cto",
   }],
 });
 
 const pr = {
   repository, number: 100, baseRef: "production", baseSha, headSha,
   state: "OPEN", draft: false, mergeState: "BLOCKED", reviewDecision: "REVIEW_REQUIRED",
-  hasUnresolvedThreads: false, githubChecks: ["success"], filesComplete: true,
+  hasUnresolvedThreads: false, githubChecks: [{ name: "ci", conclusion: "success" }], filesComplete: true,
+  requiredGithubChecks: [{ name: "ci", appPinned: false }],
   files: [{ path: "docs/guide.md", documentPatchSafe: true }],
 };
 const evidence = {
   repository, number: 100, baseSha, headSha,
-  implementation: { actorId: "worker", provider: "openai" },
+  implementation: [{ actorId: "worker", provider: "openai" }],
   checks: [
     { name: "focused", conclusion: "success", reference: "test:1" },
     { name: "docs", conclusion: "success", reference: "test:2" },
   ],
   review: { actorId: "tech-lead", provider: "anthropic", transport: "claude_acp", outcome: "accepted", reference: "review:1" },
   acceptance: { actorId: "delivery-lead", outcome: "accepted", reference: "acceptance:1" },
+  ctoMergeRecord: { actorId: "cto", outcome: "accepted", reference: "cto:1" },
 };
 
 test("qualifies a review-blocked low-risk PR with exact revision receipts", () => {
@@ -52,9 +55,11 @@ test("holds for missing, failed, duplicate or stale test and review evidence", (
     { ...evidence, checks: [...evidence.checks, evidence.checks[0]] },
     { ...evidence, review: undefined },
     { ...evidence, review: { ...evidence.review, actorId: "worker" } },
-    { ...evidence, implementation: { actorId: "worker", provider: "Anthropic" } },
+    { ...evidence, implementation: [{ actorId: "worker", provider: "claude" }] },
+    { ...evidence, implementation: [...evidence.implementation, { actorId: "co-author", provider: "anthropic" }] },
     { ...evidence, review: { ...evidence.review, outcome: "changes_requested" } },
     { ...evidence, acceptance: undefined },
+    { ...evidence, ctoMergeRecord: undefined },
   ]) {
     assert.equal(evaluateMergePolicy(policy, pr, candidate).decision, "hold");
   }
@@ -80,7 +85,9 @@ test("never qualifies auth, database, migrations or unknown paths from passing r
 test("holds unknown, incomplete or conflicting GitHub states", () => {
   for (const changes of [
     { hasUnresolvedThreads: true }, { hasUnresolvedThreads: null },
-    { githubChecks: ["failure"] }, { githubChecks: ["pending_or_unknown"] },
+    { githubChecks: [{ name: "ci", conclusion: "failure" }] },
+    { githubChecks: [] }, { requiredGithubChecks: null },
+    { requiredGithubChecks: [{ name: "ci", appPinned: true }] },
     { reviewDecision: "CHANGES_REQUESTED" }, { mergeState: "DIRTY" },
     { draft: true }, { state: "MERGED" },
   ]) {
@@ -106,6 +113,8 @@ test("reads a complete revision and rejects drift and active document markup", a
   let branchSha = baseSha;
   let moveBaseAfterFiles = false;
   let patch = "@@ -1 +1 @@\n-Old text\n+New text";
+  let gitMode = "100644";
+  let rules = [[]];
   const requests = [];
   const github = async (args) => {
     requests.push(args);
@@ -113,11 +122,15 @@ test("reads a complete revision and rejects drift and active document markup", a
     if (args[1] === "graphql") return [{ data: { repository: { pullRequest: { reviewThreads: {
       nodes: [], pageInfo: { hasNextPage: false },
     } } } } }];
-    if (args[3].includes("/files?")) {
+    if (args[3].includes("/pulls/")) {
       if (moveBaseAfterFiles) branchSha = "c".repeat(40);
       return [[{ filename: "docs/guide.md", status: "modified", additions: 1, deletions: 1, patch }]];
     }
-    return { object: { sha: branchSha } };
+    if (args[3].includes("/git/trees/")) {
+      return { truncated: false, tree: [{ path: "docs/guide.md", type: "blob", mode: gitMode }] };
+    }
+    if (args[3].includes("/rules/")) return rules;
+    return { protected: true, protection: { required_status_checks: { contexts: [] } }, commit: { sha: branchSha } };
   };
   const read = () => fetchPullRequest(repository, 100, github);
   assert.equal(evaluateMergePolicy(policy, await read(), evidence).decision, "admin_merge_candidate");
@@ -126,6 +139,12 @@ test("reads a complete revision and rejects drift and active document markup", a
   patch = "@@ -1 +1 @@\n-Old text";
   assert.equal(evaluateMergePolicy(policy, await read(), evidence).decision, "owner_approval_required");
   patch = "@@ -1 +1 @@\n-Old text\n+New text";
+  gitMode = "120000";
+  assert.equal(evaluateMergePolicy(policy, await read(), evidence).decision, "owner_approval_required");
+  gitMode = "100644";
+  rules = [[{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "unreported" }] } }]];
+  assert.ok(evaluateMergePolicy(policy, await read(), evidence).reasons.includes("required_github_check_missing:unreported"));
+  rules = [[]];
   moveBaseAfterFiles = true;
   assert.ok(evaluateMergePolicy(policy, await read(), evidence).reasons.includes("incomplete_change_evidence"));
   assert.ok(evaluateMergePolicy(policy, await read(), evidence).reasons.includes("missing_or_stale_evidence"));

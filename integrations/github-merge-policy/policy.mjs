@@ -1,6 +1,7 @@
 const REPOSITORY = /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i;
 const SHA = /^[a-f\d]{40}$/;
-const SAFE_DOCUMENT = /\.(?:md|rst|txt)$/i;
+export const PLAIN_DOCUMENT_EXTENSION = /\.(?:md|txt)$/i;
+const PROVIDERS = new Set(["anthropic", "openai", "google", "zai", "deepseek", "mistral", "xai"]);
 const RISK_TERMS = new Map([
   ["auth", /(?:^|[^a-z\d])(?:auth|oauth\d*|authentication|authorization|login|logout|session|sessions|jwt|sso|saml|mfa|otp|credential|credentials|password|token|tokens|security|permission|permissions|polic(?:y|ies)|middleware)(?:[^a-z\d]|$)/i],
   ["migration", /(?:^|[^a-z\d])(?:migrate|migration|migrations|schema|schemas|ddl)(?:[^a-z\d]|$)/i],
@@ -29,9 +30,10 @@ export function validatePolicy(policy) {
   for (const target of policy.targets) {
     if (!target || !REPOSITORY.test(target.repository ?? "") || !isPath(target.baseRef)
         || !isList(target.lowRiskPaths, (path) => typeof path === "string"
-          && (path.endsWith("/") ? isPath(path.slice(0, -1)) : isPath(path) && SAFE_DOCUMENT.test(path)))
+          && (path.endsWith("/") ? isPath(path.slice(0, -1)) : isPath(path) && PLAIN_DOCUMENT_EXTENSION.test(path)))
         || !isList(target.requiredChecks, isText)
-        || !isList(target.reviewerIds, isText) || !isList(target.acceptorIds, isText)) {
+        || !isList(target.reviewerIds, isText) || !isList(target.acceptorIds, isText)
+        || (target.ctoMergeRecordActorId !== undefined && !isText(target.ctoMergeRecordActorId))) {
       throw new Error("Each target needs a repository, base ref, allowed document paths, required checks, reviewers and acceptors.");
     }
     const scope = `${target.repository.toLowerCase()}:${target.baseRef}`;
@@ -52,7 +54,7 @@ function classify(files, target) {
       for (const [category, pattern] of RISK_TERMS) {
         if (pattern.test(searchable)) categories.add(category);
       }
-      if (!SAFE_DOCUMENT.test(path) || !target.lowRiskPaths.some((allowed) =>
+      if (!PLAIN_DOCUMENT_EXTENSION.test(path) || !target.lowRiskPaths.some((allowed) =>
         allowed.endsWith("/") ? path.startsWith(allowed) : path === allowed)) {
         outsideAllowlist.add(path);
       }
@@ -81,20 +83,40 @@ function checkEvidence(pr, target, evidence) {
       blockers.push(`check_required:${name}`);
     }
   }
-  const { implementation, review, acceptance } = evidence;
-  if (!isText(implementation?.actorId) || !isText(implementation?.provider)
-      || review?.outcome !== "accepted" || review.transport !== "claude_acp"
-      || review.provider !== "anthropic" || review.provider === implementation.provider.trim().toLowerCase()
-      || review.actorId === implementation.actorId || !target.reviewerIds.includes(review.actorId)
+  const { implementation, review, acceptance, ctoMergeRecord } = evidence;
+  const attributed = Array.isArray(implementation) && implementation.length > 0
+    && implementation.every((actor) => isText(actor?.actorId) && PROVIDERS.has(actor?.provider));
+  const authors = new Set(attributed ? implementation.map((actor) => actor.actorId) : []);
+  if (!attributed || review?.outcome !== "accepted" || review.transport !== "claude_acp"
+      || review.provider !== "anthropic" || implementation.some((actor) => actor.provider === review.provider)
+      || authors.has(review.actorId) || !target.reviewerIds.includes(review.actorId)
       || !isText(review.reference)) {
     blockers.push("independent_claude_acp_review_required");
   }
   if (acceptance?.outcome !== "accepted" || !target.acceptorIds.includes(acceptance.actorId)
-      || acceptance.actorId === implementation?.actorId || acceptance.actorId === review?.actorId
+      || authors.has(acceptance.actorId) || acceptance.actorId === review?.actorId
       || !isText(acceptance.reference)) {
     blockers.push("lead_acceptance_required");
   }
+  if (target.ctoMergeRecordActorId
+      && (ctoMergeRecord?.outcome !== "accepted" || ctoMergeRecord.actorId !== target.ctoMergeRecordActorId
+        || !isText(ctoMergeRecord.reference))) blockers.push("cto_merge_record_required");
   return blockers;
+}
+
+function githubCheckBlockers(pr) {
+  if (!Array.isArray(pr.githubChecks) || !Array.isArray(pr.requiredGithubChecks)
+      || pr.githubChecks.some((check) => check.conclusion !== "success")) {
+    return ["github_checks_unavailable_or_not_successful"];
+  }
+  return pr.requiredGithubChecks.flatMap((check) => {
+    // The status rollup lacks app IDs. An app-pinned requirement is advisory
+    // only and must be resolved through the normal GitHub merge flow.
+    if (check.appPinned) return [`github_check_source_unverified:${check.name}`];
+    return pr.githubChecks.some((actual) => actual.name === check.name)
+      ? []
+      : [`required_github_check_missing:${check.name}`];
+  });
 }
 
 export function evaluateMergePolicy(policy, pr, evidence) {
@@ -129,10 +151,7 @@ export function evaluateMergePolicy(policy, pr, evidence) {
     return result("owner_approval_required", reasons, { ...risk, ownerApprovalRequired: true });
   }
   if (pr.state !== "OPEN" || pr.draft !== false) return result("hold", ["pull_request_not_open_and_ready"]);
-  const blockers = checkEvidence(pr, target, evidence);
-  if (!Array.isArray(pr.githubChecks) || pr.githubChecks.some((check) => check !== "success")) {
-    blockers.push("github_checks_unavailable_or_not_successful");
-  }
+  const blockers = [...checkEvidence(pr, target, evidence), ...githubCheckBlockers(pr)];
   if (pr.hasUnresolvedThreads !== false) blockers.push("review_threads_unresolved_or_unavailable");
   if (pr.reviewDecision === "CHANGES_REQUESTED") blockers.push("github_changes_requested");
   if (blockers.length) return result("hold", blockers);
