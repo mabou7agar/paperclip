@@ -411,6 +411,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { settleHeldAnswerContinuations } from "../services/blocked-task-question-answer.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -15310,8 +15311,15 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
+      // The assignee parking its own task: the status and its activity row,
+      // which records the actor, the run and the resulting status version,
+      // commit together. An answer to the assignee's question is admitted on
+      // that row only, so a failed activity insert also rolls the park back.
+      const agentSelfParks = enteringBlocked && actor.actorType === "agent" && Boolean(actor.agentId) &&
+        existing.assigneeAgentId === actor.agentId &&
+        (updateFields.assigneeAgentId === undefined || updateFields.assigneeAgentId === actor.agentId);
       const persistReviewActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId);
+        enteringReviewRequested || Boolean(reviewInteractionId) || agentSelfParks;
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -15625,6 +15633,7 @@ export function issueRoutes(
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
+              ...(agentSelfParks ? { statusVersion: updated.statusVersion } : {}),
               _previous: Object.keys(changes).length > 0 ? previous : undefined,
             },
           },
@@ -16048,6 +16057,11 @@ export function issueRoutes(
             ),
           },
         });
+      if (existing.status !== issue.status || existing.assigneeAgentId !== issue.assigneeAgentId) {
+        // Answers held while the task was blocked are handed back to their
+        // delivery once the block is released, or superseded by a new owner.
+        await settleHeldAnswerContinuations(db, { companyId: issue.companyId, issueId: issue.id });
+      }
       if (transition.reviewerFallback) {
         // Recorded after the update committed, so it never describes a review that did not start.
         await logActivity(db, {

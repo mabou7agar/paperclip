@@ -122,7 +122,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_execution_lock_changed"
   | "issue_blocked"
   | "issue_review_participant_changed"
-  | "issue_continuation_waiting_on_review";
+  | "issue_continuation_waiting_on_review"
+  | "answer_continuation_held";
 
 export type StalenessDecision =
   | { stale: false }
@@ -155,6 +156,12 @@ export type QueuedRunFacts = {
   isUnstartedTaskQuestionAnswer?: boolean;
   /** Verified under the issue lock: an answer to the assignee's own question, on a blocked or todo task that still has unresolved blockers. */
   isBlockedTaskQuestionAnswer?: boolean;
+  /**
+   * The run is the single delivery of an answer to the assignee's own question
+   * on its blocked task, but the self-park can't be verified as the latest
+   * change. The answer is held for the release of the block, never dropped.
+   */
+  isHeldAnswerCandidate?: boolean;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
@@ -544,6 +551,14 @@ export function decideQueuedRunStaleness(
       requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask,
       terminalBypass: true,
     });
+    if (earlyStatus === "not_in_progress" && facts.issueStatus === "blocked" && facts.isHeldAnswerCandidate === true) {
+      return {
+        stale: true,
+        errorCode: "answer_continuation_held",
+        reason: "Held because the answered question's task is blocked by something other than its assignee's own wait; the answer is delivered once the block is released",
+        details: { issueId: facts.issueId, currentStatus: facts.issueStatus },
+      };
+    }
     if (earlyStatus === "not_in_progress") {
       return {
         stale: true,

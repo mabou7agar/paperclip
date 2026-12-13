@@ -44,7 +44,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
-import { ANSWERABLE_WAITING_TASK_STATUSES, isAnsweredQuestionForBlockedTask, isSelfParkedOnAnsweredQuestion } from "../../../services/blocked-task-question-answer.js";
+import { ANSWERABLE_WAITING_TASK_STATUSES, ANSWER_CONTINUATION_HELD, isAnsweredQuestionForBlockedTask, isSelfParkedOnAnsweredQuestion, representDiedAnswerRun } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -679,6 +679,14 @@ export function createPostgresRunDispatchAdapter(
         ? await isAnsweredQuestionForBlockedTask(dbOrTx as Db, answer)
         : Boolean(ready?.isDependencyReady && issue.status === "blocked" && await isSelfParkedOnAnsweredQuestion(dbOrTx as Db, answer));
     }
+    // The answer's own delivery on a blocked task whose park can't be verified
+    // as the assignee's latest self-park: hold it for the release of the block.
+    const isHeldAnswerCandidate = Boolean(isResolvedInteractionContinuation && issue?.status === "blocked" &&
+      !isBlockedTaskQuestionAnswer && !input.scheduledRetryReason &&
+      await isAnsweredQuestionForBlockedTask(dbOrTx as Db, {
+        companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
+        idempotencyKey: await readRunWakeIdempotencyKey(dbOrTx as Db, { companyId: input.companyId, runId: input.runId }),
+      }));
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
@@ -710,6 +718,7 @@ export function createPostgresRunDispatchAdapter(
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isBlockedTaskQuestionAnswer,
+      isHeldAnswerCandidate,
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
@@ -1213,7 +1222,11 @@ export function createPostgresRunDispatchAdapter(
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
         await tx
           .update(agentWakeupRequests)
-          .set({ status: "skipped", finishedAt: now, error: decision.reason, updatedAt: now })
+          // A held answer is recorded as cancelled with its marker so the release
+          // of the block can find it; the delivery key fence excludes it.
+          .set(decision.errorCode === "answer_continuation_held"
+            ? { status: "cancelled", finishedAt: now, error: ANSWER_CONTINUATION_HELD, updatedAt: now }
+            : { status: "skipped", finishedAt: now, error: decision.reason, updatedAt: now })
           .where(
             and(
               eq(agentWakeupRequests.id, row.wakeupRequestId),
@@ -1226,6 +1239,8 @@ export function createPostgresRunDispatchAdapter(
       }
 
       const context = parseObject(row.contextSnapshot);
+      if (decision.errorCode === "issue_not_in_progress")
+        await representDiedAnswerRun(tx as unknown as Db, { companyId: row.companyId, issueId, retryRun: row, now });
       if (decision.errorCode === "issue_waiting_for_response" && context.connectionIntentResolution === "existing_connection"
         && context.source === "connection_intent.resolved" && context.interactionKind === "connection_intent"
         && typeof context.interactionId === "string") {

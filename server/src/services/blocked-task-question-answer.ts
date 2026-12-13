@@ -1,6 +1,9 @@
 import { and, eq, gte, lte, sql, isNotNull, ne, notInArray, or } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { inArray } from "drizzle-orm";
+import { agentWakeupRequests, issueQuestionResponseDeliveries } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 /** The key of the single wake the question-response delivery issues per answered question. */
 export function answeredQuestionWakeKey(interactionId: string) {
@@ -167,6 +170,39 @@ async function isSelfParkAfterAnswer(
 }
 
 /**
+ * The self-park row must still describe the issue. The assignee's park writes
+ * its activity row in the status transaction and records the resulting
+ * `statusVersion`, which the database bumps on every status or assignee
+ * change by any writer. A row without that version (written by an older
+ * server or another path), a row without a run, or any later status or
+ * assignee change makes the fence fail, and the answer is held, not dropped.
+ */
+async function isLatestSelfPark(
+  db: Db,
+  input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
+): Promise<boolean> {
+  const interactionId = input.contextSnapshot!.interactionId as string;
+  const q = issueThreadInteractions;
+  const [match] = await db.select({ id: activityLog.id }).from(q)
+    .innerJoin(issues, and(eq(issues.id, q.issueId), eq(issues.companyId, q.companyId)))
+    .innerJoin(activityLog, and(
+      eq(activityLog.companyId, q.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, input.issueId), eq(activityLog.action, "issue.updated"),
+      isNotNull(activityLog.runId), eq(activityLog.runId, q.sourceRunId), eq(activityLog.actorType, "agent"),
+      eq(activityLog.actorId, input.agentId), eq(activityLog.agentId, input.agentId),
+    ))
+    .where(and(
+      eq(q.id, interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
+      eq(issues.assigneeAgentId, input.agentId), eq(issues.status, "blocked"),
+      gte(activityLog.createdAt, issues.blockedTransitionAt),
+      sql`${activityLog.details}->>'status' = 'blocked'`,
+      sql`${activityLog.details}->>'statusVersion' = ${issues.statusVersion}::text`,
+      sql`${activityLog.details}->'unblockDescriptor' = ${issues.unblockDescriptor}`,
+    )).limit(1);
+  return Boolean(match);
+}
+
+/**
  * The claim-time fact for an answer on a task its assignee parked on that
  * question, in either order of park and answer. It reads server rows only and
  * writes nothing: the hold stays in place and the turn stays restricted.
@@ -175,5 +211,143 @@ export async function isSelfParkedOnAnsweredQuestion(
   db: Db,
   input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
 ): Promise<boolean> {
-  return await isCurrentQuestionWait(db, input) || await isSelfParkAfterAnswer(db, input);
+  return (await isCurrentQuestionWait(db, input) || await isSelfParkAfterAnswer(db, input)) &&
+    await isLatestSelfPark(db, input);
+}
+
+/**
+ * Cause states of an answer's delivery wake, on its existing
+ * `agent_wakeup_requests` row:
+ * - pending: queued or deferred behind the task's execution;
+ * - consumed: its run reached `startedAt`;
+ * - held: cancelled with this marker in `error` because the task was blocked
+ *   by something other than its assignee's verified self-park;
+ * - released: a held row whose answer was handed back to the delivery once;
+ * - superseded: a held row whose task was reassigned or closed.
+ */
+export const ANSWER_CONTINUATION_HELD = "answer_continuation_held";
+export const ANSWER_CONTINUATION_RELEASED = "answer_continuation_released";
+export const ANSWER_CONTINUATION_SUPERSEDED = "answer_continuation_superseded";
+const RELEASING_TASK_STATUSES = ["todo", "in_progress", "in_review"];
+
+/**
+ * Settles held answers after a task's status or assignee changed. Event
+ * driven only: there is no timer. When the block is released and the task is
+ * still with the agent who asked, the answer's durable delivery is re-armed in
+ * the same transaction that marks the held row released, so the delivery sends
+ * the wake again under the same key, at most once per hold. A reassigned or
+ * closed task supersedes the hold instead. A task that is still blocked keeps it.
+ */
+export async function settleHeldAnswerContinuations(
+  db: Db,
+  input: { companyId: string; issueId: string },
+): Promise<{ released: string[]; superseded: string[] }> {
+  const released: string[] = [], superseded: string[] = [];
+  await db.transaction(async tx => {
+    const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+      .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+      .for("update").limit(1);
+    const held = await tx.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "cancelled"),
+      eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD),
+      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+      sql`${agentWakeupRequests.idempotencyKey} LIKE 'question-response:%'`,
+    )).for("update");
+    if (!held.length) return;
+    const now = new Date();
+    for (const row of held) {
+      const interactionId = row.idempotencyKey!.slice("question-response:".length);
+      const [question] = isUuidLike(interactionId) ? await tx.select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, input.companyId),
+          eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.status, "answered"),
+          eq(issueThreadInteractions.createdByAgentId, row.agentId),
+        )).limit(1) : [];
+      const releasable = Boolean(issue && question && issue.assigneeAgentId === row.agentId &&
+        RELEASING_TASK_STATUSES.includes(issue.status));
+      if (releasable) {
+        const [delivery] = await tx.update(issueQuestionResponseDeliveries).set({
+          status: "pending", deliveryMode: null, targetRunId: null, targetTurnId: null,
+          lastErrorCode: ANSWER_CONTINUATION_RELEASED, updatedAt: now,
+        }).where(and(
+          eq(issueQuestionResponseDeliveries.companyId, input.companyId),
+          eq(issueQuestionResponseDeliveries.interactionId, interactionId),
+          eq(issueQuestionResponseDeliveries.issueId, input.issueId),
+          inArray(issueQuestionResponseDeliveries.status, ["delivered", "fallback_queued", "failed"]),
+        )).returning({ id: issueQuestionResponseDeliveries.id });
+        // Without its durable delivery the answer stays held; it is never dropped.
+        if (!delivery) continue;
+        await tx.update(agentWakeupRequests).set({ error: ANSWER_CONTINUATION_RELEASED, updatedAt: now })
+          .where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD)));
+        released.push(row.id);
+      } else if (!issue || issue.assigneeAgentId !== row.agentId || !question ||
+          ["done", "cancelled", "backlog"].includes(issue.status)) {
+        await tx.update(agentWakeupRequests).set({ error: ANSWER_CONTINUATION_SUPERSEDED, updatedAt: now })
+          .where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD)));
+        superseded.push(row.id);
+      }
+    }
+    if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+  });
+  return { released, superseded };
+}
+
+const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
+/** Deaths of an answer's run after which the answer is no longer re-presented. */
+const MAX_DIED_ANSWER_RUNS = 2;
+
+/**
+ * A run that started on an answer and died before finishing (process loss and
+ * similar infrastructure failures) gets the existing interaction-continuation
+ * retry. That retry carries its own key and a retry reason, so on a blocked
+ * task it is cancelled as "not in progress" and the answer would be lost.
+ * When that happens, hand the answer back to its durable delivery, in the same
+ * transaction as the cancellation, so the delivery wakes the assignee again
+ * under the answer's own key and the usual claim-time checks decide. Bounded
+ * by the number of the answer's runs that have died; no timer.
+ */
+export async function representDiedAnswerRun(
+  tx: Db,
+  input: { companyId: string; issueId: string; retryRun: typeof heartbeatRuns.$inferSelect; now: Date },
+): Promise<boolean> {
+  const context = (input.retryRun.contextSnapshot ?? {}) as Record<string, unknown>;
+  const interactionId = typeof context.interactionId === "string" ? context.interactionId : null;
+  if (context.retryReason !== INTERACTION_CONTINUATION_INFRA_RETRY_REASON || !interactionId || !isUuidLike(interactionId)) return false;
+  const key = answeredQuestionWakeKey(interactionId);
+  // Walk the retry chain back to the run the answer's own delivery started.
+  let runId = input.retryRun.retryOfRunId;
+  let origin: { agentId: string } | null = null;
+  for (let hop = 0; runId && hop < 4 && !origin; hop++) {
+    const [prior] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, retryOfRunId: heartbeatRuns.retryOfRunId,
+      startedAt: heartbeatRuns.startedAt, status: heartbeatRuns.status, key: agentWakeupRequests.idempotencyKey })
+      .from(heartbeatRuns)
+      .leftJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+        eq(agentWakeupRequests.companyId, heartbeatRuns.companyId)))
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+    if (!prior || prior.agentId !== input.retryRun.agentId) return false;
+    if (prior.key === key) origin = prior.startedAt && prior.status === "failed" ? prior : null;
+    if (prior.key === key && !origin) return false;
+    runId = prior.retryOfRunId;
+  }
+  if (!origin) return false;
+  const [{ died }] = await tx.select({ died: sql<number>`count(*)::int` }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.idempotencyKey, key),
+    eq(agentWakeupRequests.status, "failed"),
+  ));
+  if (died > MAX_DIED_ANSWER_RUNS) return false;
+  const [issue] = await tx.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status }).from(issues)
+    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+  if (!issue || issue.assigneeAgentId !== origin.agentId || ["done", "cancelled", "backlog"].includes(issue.status)) return false;
+  const [delivery] = await tx.update(issueQuestionResponseDeliveries).set({
+    status: "pending", deliveryMode: null, targetRunId: null, targetTurnId: null,
+    lastErrorCode: "answer_run_died", updatedAt: input.now,
+  }).where(and(
+    eq(issueQuestionResponseDeliveries.companyId, input.companyId),
+    eq(issueQuestionResponseDeliveries.interactionId, interactionId),
+    eq(issueQuestionResponseDeliveries.issueId, input.issueId),
+    inArray(issueQuestionResponseDeliveries.status, ["delivered", "fallback_queued"]),
+  )).returning({ id: issueQuestionResponseDeliveries.id });
+  if (!delivery) return false;
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+  return true;
 }

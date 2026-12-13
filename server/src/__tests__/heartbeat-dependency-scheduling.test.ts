@@ -49,6 +49,8 @@ import { commitNativeStatusDecision } from "../services/native-runtime/status-de
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "../services/native-runtime/status-arbiter.js";
 import { issueService } from "../services/issues.js";
 import { isFamilyTaskAssignee } from "../services/unblock-owner-wake.js";
+import { issueQuestionResponseDeliveries } from "@paperclipai/db";
+import { ANSWER_CONTINUATION_HELD } from "../services/blocked-task-question-answer.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -975,12 +977,12 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     await db.update(issueThreadInteractions).set({
       sourceRunId, createdAt: new Date(blockedAt.getTime() - 1000), resolvedAt: new Date(),
     }).where(eq(issueThreadInteractions.id, interactionId));
-    await db.update(issues).set({ blockedTransitionAt: blockedAt, unblockDescriptor: descriptor })
-      .where(eq(issues.id, issueId));
+    const [parked] = await db.update(issues).set({ blockedTransitionAt: blockedAt, unblockDescriptor: descriptor })
+      .where(eq(issues.id, issueId)).returning({ statusVersion: issues.statusVersion });
     await db.insert(activityLog).values({
       companyId, actorType: "agent", actorId: askerId, agentId: askerId, runId: sourceRunId,
       action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: blockedAt,
-      details: { status: "blocked", unblockDescriptor: descriptor },
+      details: { status: "blocked", unblockDescriptor: descriptor, statusVersion: parked.statusVersion },
     });
     return seeded;
   }
@@ -1084,6 +1086,182 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       expect(mockAdapterExecute).not.toHaveBeenCalled();
     },
   );
+
+  async function answerWakeRows(companyId: string, interactionId: string) {
+    return db.select({ status: agentWakeupRequests.status, error: agentWakeupRequests.error }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, `question-response:${interactionId}`)));
+  }
+
+  it.each(["board re-block", "reassign and back", "no run on the park row", "park row from another path"])(
+    "holds the answer, never drops it, when the self-park is not the latest change (%s)", async change => {
+      const s = await seedQuestionWait();
+      if (change === "board re-block") {
+        // Another writer moves the task out of and back into blocked with the same descriptor.
+        await db.update(issues).set({ status: "todo" }).where(eq(issues.id, s.issueId));
+        await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, s.issueId));
+      }
+      if (change === "reassign and back") {
+        await db.update(issues).set({ assigneeAgentId: s.answererId }).where(eq(issues.id, s.issueId));
+        await db.update(issues).set({ assigneeAgentId: s.askerId }).where(eq(issues.id, s.issueId));
+      }
+      if (change === "no run on the park row") await db.update(activityLog).set({ runId: null }).where(eq(activityLog.entityId, s.issueId));
+      if (change === "park row from another path") await db.update(activityLog)
+        .set({ details: sql`${activityLog.details} - 'statusVersion'` }).where(eq(activityLog.entityId, s.issueId));
+      await s.wake();
+      await heartbeat.drainActiveRunExecutions();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      expect(await answerWakeRows(s.companyId, s.interactionId)).toEqual([{ status: "cancelled", error: ANSWER_CONTINUATION_HELD }]);
+      const runs = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, s.companyId), sql`${heartbeatRuns.wakeupRequestId} is not null`));
+      expect(runs.map(run => run.errorCode)).toEqual(["answer_continuation_held"]);
+    },
+  );
+
+  it("holds an answer resolved by someone other than the addressee instead of running it", async () => {
+    const s = await seedQuestionWait();
+    await db.update(issueThreadInteractions).set({ resolvedByAgentId: null, resolvedByUserId: "responsible-user" })
+      .where(eq(issueThreadInteractions.id, s.interactionId));
+    await s.wake();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(await answerWakeRows(s.companyId, s.interactionId)).toEqual([{ status: "cancelled", error: ANSWER_CONTINUATION_HELD }]);
+  });
+
+  it("does not hold a wake without the delivery's key, or on a task that is not blocked", async () => {
+    const s = await seedQuestionWait();
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, s.issueId));
+    await s.wake();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect((await answerWakeRows(s.companyId, s.interactionId)).filter(row => row.error === ANSWER_CONTINUATION_HELD)).toEqual([]);
+  });
+
+  it("runs one continuation when the answer arrives during the asking run, which then parks on it", async () => {
+    const s = await seedAnsweredQuestionOnBlockedTask({ withSourceComment: false, interactionStatus: "pending", issueStatus: "in_progress" });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, s.blockerId));
+    const asking = await heartbeat.wakeup(s.askerId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: s.issueId }, contextSnapshot: { issueId: s.issueId, wakeReason: "issue_assigned" },
+    });
+    expect(asking).not.toBeNull();
+    await db.update(issueThreadInteractions).set({ sourceRunId: asking!.id, createdAt: new Date(Date.now() - 60_000) })
+      .where(eq(issueThreadInteractions.id, s.interactionId));
+    const base = mockAdapterExecute.getMockImplementation()!;
+    mockAdapterExecute.mockImplementationOnce(async (...args: Parameters<typeof base>) => {
+      // The answer arrives while the asking run still holds the task...
+      await db.update(issueThreadInteractions).set({
+        status: "answered", resolvedByAgentId: s.answererId, resolvedAt: new Date(),
+        result: { version: 1, answers: [{ questionId: "option", optionIds: ["first"] }] },
+      }).where(eq(issueThreadInteractions.id, s.interactionId));
+      await s.wake();
+      // ...and the run then parks on the question without reading it, recording the park atomically.
+      const descriptor = { owner: { agentId: s.askerId }, action: `Await lead answer to ${s.interactionId}` };
+      const parkedAt = new Date(Date.now() + 5);
+      await db.transaction(async tx => {
+        const [parked] = await tx.update(issues).set({ status: "blocked", blockedTransitionAt: parkedAt, unblockDescriptor: descriptor })
+          .where(eq(issues.id, s.issueId)).returning({ statusVersion: issues.statusVersion });
+        await tx.insert(activityLog).values({
+          companyId: s.companyId, actorType: "agent", actorId: s.askerId, agentId: s.askerId, runId: asking!.id,
+          action: "issue.updated", entityType: "issue", entityId: s.issueId, createdAt: parkedAt,
+          details: { status: "blocked", unblockDescriptor: descriptor, statusVersion: parked.statusVersion },
+        });
+      });
+      return base(...args);
+    });
+    await heartbeat.drainActiveRunExecutions();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(2);
+    const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.companyId, s.companyId));
+    expect(runs.filter(run => run.errorCode === "issue_not_in_progress")).toEqual([]);
+    expect(await answerWakeRows(s.companyId, s.interactionId)).toHaveLength(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, s.issueId));
+    expect(issue).toMatchObject({ status: "blocked", checkoutRunId: null });
+  });
+
+  it("runs one continuation for a self-park racing the answer's delivery", async () => {
+    const s = await seedAnsweredQuestionOnBlockedTask({ withSourceComment: false, issueStatus: "in_progress" });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, s.blockerId));
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: s.companyId, agentId: s.askerId, status: "succeeded" });
+    await db.update(issueThreadInteractions).set({ sourceRunId, createdAt: new Date(Date.now() - 60_000), resolvedAt: new Date(Date.now() - 30_000) })
+      .where(eq(issueThreadInteractions.id, s.interactionId));
+    const descriptor = { owner: { agentId: s.askerId }, action: `Await lead answer to ${s.interactionId}` };
+    const park = db.transaction(async tx => {
+      const parkedAt = new Date();
+      const [parked] = await tx.update(issues).set({ status: "blocked", blockedTransitionAt: parkedAt, unblockDescriptor: descriptor })
+        .where(eq(issues.id, s.issueId)).returning({ statusVersion: issues.statusVersion });
+      await tx.insert(activityLog).values({
+        companyId: s.companyId, actorType: "agent", actorId: s.askerId, agentId: s.askerId, runId: sourceRunId,
+        action: "issue.updated", entityType: "issue", entityId: s.issueId, createdAt: parkedAt,
+        details: { status: "blocked", unblockDescriptor: descriptor, statusVersion: parked.statusVersion },
+      });
+    });
+    await Promise.allSettled([park, s.wake()]);
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, s.companyId), sql`${heartbeatRuns.wakeupRequestId} is not null`));
+    expect(runs.filter(run => run.errorCode === "issue_not_in_progress")).toEqual([]);
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+  });
+
+  async function seedDiedAnswerRun(options: { originStatus?: string; started?: boolean; issueStatus?: string } = {}) {
+    const s = await seedQuestionWait();
+    const originRunId = randomUUID(), originWakeId = randomUUID(), retryRunId = randomUUID(), retryWakeId = randomUUID();
+    await db.update(issues).set({ status: options.issueStatus ?? "blocked" }).where(eq(issues.id, s.issueId));
+    await db.insert(issueQuestionResponseDeliveries).values({
+      companyId: s.companyId, issueId: s.issueId, interactionId: s.interactionId, correlationId: `question-response:${s.interactionId}`,
+      payloadSha256: "synthetic", status: "fallback_queued", deliveryMode: "wake_fallback",
+    });
+    const context = { issueId: s.issueId, taskId: s.issueId, interactionId: s.interactionId, interactionKind: "ask_user_questions",
+      interactionStatus: "answered", mutation: "interaction", wakeReason: "issue_commented", source: "issue.interaction.respond" };
+    await db.insert(agentWakeupRequests).values([
+      { id: originWakeId, companyId: s.companyId, agentId: s.askerId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+        status: options.originStatus ?? "failed", idempotencyKey: `question-response:${s.interactionId}`, payload: { issueId: s.issueId } },
+      { id: retryWakeId, companyId: s.companyId, agentId: s.askerId, source: "automation", triggerDetail: "system",
+        reason: "interaction_continuation_infra_retry", status: "queued",
+        idempotencyKey: `interaction-continuation:${s.companyId}:${s.issueId}:${originRunId}:1`, payload: { issueId: s.issueId } },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      { id: originRunId, companyId: s.companyId, agentId: s.askerId, status: options.originStatus ?? "failed", errorCode: "process_lost",
+        wakeupRequestId: originWakeId, startedAt: options.started === false ? null : new Date(), contextSnapshot: context },
+      { id: retryRunId, companyId: s.companyId, agentId: s.askerId, status: "queued", wakeupRequestId: retryWakeId, retryOfRunId: originRunId,
+        scheduledRetryReason: "interaction_continuation_infra_retry", scheduledRetryAttempt: 1,
+        contextSnapshot: { ...context, retryOfRunId: originRunId, retryReason: "interaction_continuation_infra_retry" } },
+    ]);
+    await db.update(agentWakeupRequests).set({ runId: retryRunId }).where(eq(agentWakeupRequests.id, retryWakeId));
+    const delivery = async () => (await db.select().from(issueQuestionResponseDeliveries)
+      .where(eq(issueQuestionResponseDeliveries.interactionId, s.interactionId)))[0];
+    return { ...s, retryRunId, delivery };
+  }
+
+  it("re-presents an answer whose run started and died, once, through its own delivery", async () => {
+    const s = await seedDiedAnswerRun();
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const outcome = await adapter.cancelStaleQueuedRun({ runId: s.retryRunId, companyId: s.companyId, expectedStatus: "queued", now: new Date() });
+    expect(outcome).toMatchObject({ outcome: "cancelled" });
+    expect(await s.delivery()).toMatchObject({ status: "pending", lastErrorCode: "answer_run_died" });
+  });
+
+  it.each([
+    { name: "the origin run never started", options: { started: false } },
+    { name: "the origin run finished", options: { originStatus: "succeeded" } },
+    { name: "the task is done", options: { issueStatus: "done" } },
+  ])("does not re-present an answer when $name", async ({ options }) => {
+    const s = await seedDiedAnswerRun(options);
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: s.retryRunId, companyId: s.companyId, expectedStatus: "queued", now: new Date() });
+    expect((await s.delivery()).status).toBe("fallback_queued");
+  });
+
+  it("stops re-presenting an answer whose runs keep dying", async () => {
+    const s = await seedDiedAnswerRun();
+    await db.insert(agentWakeupRequests).values([1, 2].map(() => ({
+      companyId: s.companyId, agentId: s.askerId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+      status: "failed", idempotencyKey: `question-response:${s.interactionId}`, payload: { issueId: s.issueId },
+    })));
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: s.retryRunId, companyId: s.companyId, expectedStatus: "queued", now: new Date() });
+    expect((await s.delivery()).status).toBe("fallback_queued");
+  });
 
   it.each([
     { name: "with the question's source comment", withSourceComment: true },
