@@ -103,7 +103,7 @@ because every category that would need them is denied.
 | `receipt_tuple_mismatch` | A resolved receipt or artifact is bound to another tuple (for example the B1→B2 replay) |
 | `receipt_unverifiable` | An unknown source, a source that cannot bind base, a read failure, the wrong kind, or another repository, company or task |
 | `staging_sha_mismatch` | The staging branch tip or deploy run is not the candidate |
-| `staging_interval_unproven` | No H-2 contract; served app, assets or workers not the candidate; generation changed; live generation differs; or a staging test ran outside the interval |
+| `staging_interval_unproven` | No H-2 contract; served app, assets or workers not the candidate; generation changed; live generation differs; the attested interval does not contain the decision time; a staging test ran outside the interval; or a test ended before it started |
 | `isolation_unproven` | No H-3 attestation, incomplete coverage, or another generation |
 | `test_class_missing:<c>` | No receipt for the class from the configured suite, a required case not executed or skipped, zero tests, or a staging class not run against `https://osarh.xyz` |
 | `test_failed:<c>` | A failed case |
@@ -112,18 +112,31 @@ because every category that would need them is denied.
 | `review_stale_sha` | The review is for another head |
 | `review_revoked` | The review was revoked or dismissed |
 | `review_provider_not_independent` | The reviewer is a contributor; an independent stage shares a provider with any contributor; a provider is unknown; or there is no implementation receipt |
-| `evidence_not_sanitized` | Missing scan receipt, a field outside the allowlist, a finding, an unscanned artifact, a rules-hash change, or a scanner error |
+| `evidence_not_sanitized` | Missing scan receipt, a field outside the allowlist, an identifier outside the policy vocabulary, a finding, an unscanned artifact, a rules-hash change, or a scanner error |
 | `bundle_hash_mismatch` | The bundle bytes changed after hashing |
 | `high_risk:<c>`, `unknown_category` | Classifier refusals |
 | `duplicate_input` | Same identity and same inputs. The stored outcome is returned and no entry is added |
 | `stale_at_use` | From `verifyStagingDecisionAtUse`: anything changed between record and use, or could not be read |
 | `not_applicable_no_runtime_change` | Docs only |
 
+## Evidence sanitization (C-8)
+
+- **Order:** field-allowlist projection, then scan, then hash of the final bytes, then a scan receipt bound to those hashes.
+- **Accepted types:** only two structured types exist, `test_assertions` and `counts`. There is no free text, and no screenshots, HTML, raw logs or URLs with query strings.
+- **Identifiers:** a suite id must be one of the policy's `suites[*].suiteId`, and an assertion name one of its `requiredCases`. A grammar alone would still admit a name written as an identifier, such as `customer.jane.doe`.
+- **Aliases:** synthetic aliases are opaque hex (`syn-<8–32 hex>`).
+- **Types:** every value must have its primitive type.
+- **Rules hash:** `rulesHashFor(vocabulary)` covers the scanner rules, the allowlist and that vocabulary.
+- **Claim boundary:** the evaluator claims allowlisted structure with zero scanner findings, not the absence of PII.
+
 ## Decision at use (C-4)
 
 The result is a receipt for one observation. Its `inputsHash` covers the tuple,
-policy version, rules hash, bundle hash, CI and review receipt states, staging
-attestation and generation, and the GitHub checks. A consumer calls
+policy version, rules hash, bundle hash, the **full** resolved receipts
+(implementation, CI, reviews, tests), the staging attestation and live
+generation, the isolation attestation, and the GitHub checks. A source that
+later reports a different outcome under the same reference is therefore a new
+input. The ledger never answers it with an older stored outcome. A consumer calls
 `verifyStagingDecisionAtUse` with a fresh PR snapshot and the same trusted
 sources. Any difference, or any read failure, returns `stale_at_use`.
 

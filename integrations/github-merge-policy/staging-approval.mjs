@@ -1,7 +1,7 @@
 import { PROVIDERS, SHA, githubCheckBlockers, isPath, isText } from "./policy.mjs";
 import { classifyStagingChange } from "./staging-classify.mjs";
 import { gateIdentity, recordAttempt } from "./staging-ledger.mjs";
-import { RULES_HASH, canonicalJson, sha256, verifySanitization } from "./staging-sanitize.mjs";
+import { canonicalJson, evidenceVocabulary, rulesHashFor, sha256, verifySanitization } from "./staging-sanitize.mjs";
 import { resolveReceipt } from "./staging-sources.mjs";
 
 // Evidence-bound staging approval evaluator (OSA-778, design OSA-783 synthesis).
@@ -70,7 +70,7 @@ function within(time, start, end) {
   return TIME.test(time ?? "") && Date.parse(start) <= Date.parse(time) && Date.parse(time) <= Date.parse(end);
 }
 
-async function checkStaging(policy, candidate, bundle, trustedSources) {
+async function checkStaging(policy, candidate, bundle, trustedSources, observedAt) {
   const reasons = [];
   const staging = bundle.staging ?? {};
   if (staging.branchTipSha !== candidate.headSha || staging.deployRun?.headSha !== candidate.headSha) {
@@ -94,7 +94,10 @@ async function checkStaging(policy, candidate, bundle, trustedSources) {
       || !STAGING_COMPONENTS.every((component) => attestation.components?.[component] === candidate.headSha)
       || !Number.isSafeInteger(attestation.generationBefore)
       || attestation.generationBefore !== attestation.generationAfter
-      || !TIME.test(attestation.intervalStart ?? "") || !TIME.test(attestation.intervalEnd ?? "")) {
+      || !TIME.test(attestation.intervalStart ?? "") || !TIME.test(attestation.intervalEnd ?? "")
+      // The contract covers [first test start, decision]: an interval that
+      // ended before this decision does not prove what is served now.
+      || !within(observedAt, attestation.intervalStart, attestation.intervalEnd)) {
     reasons.push("staging_interval_unproven");
     return { reasons, attestation: null };
   }
@@ -106,13 +109,13 @@ async function checkStaging(policy, candidate, bundle, trustedSources) {
     generation = undefined;
   }
   if (generation !== attestation.generationAfter) return { reasons: ["staging_interval_unproven"], attestation: null };
-  return { reasons, attestation };
+  return { reasons, attestation, generation };
 }
 
 async function checkIsolation(trustedSources, bundle, attestation) {
   const attester = trustedSources?.isolation;
   if (!attester || typeof attester.resolve !== "function" || !isText(bundle.isolation?.attestationRef)) {
-    return ["isolation_unproven"];
+    return { reasons: ["isolation_unproven"], record: null };
   }
   let record;
   try {
@@ -123,8 +126,8 @@ async function checkIsolation(trustedSources, bundle, attestation) {
   return record && record.ref === bundle.isolation.attestationRef
     && ISOLATION_COVERAGE.every((area) => record.coverage?.includes(area))
     && (!attestation || record.generation === attestation.generationBefore)
-    ? []
-    : ["isolation_unproven"];
+    ? { reasons: [], record }
+    : { reasons: ["isolation_unproven"], record: null };
 }
 
 async function resolveAll(trustedSources, refs, scope, kind, reasons) {
@@ -181,7 +184,8 @@ function checkTests(policy, categories, tests, attestation, reasons) {
       for (const test of covered) {
         // Without an attestation the staging check has already refused.
         if (attestation && (!within(test.startedAt, attestation.intervalStart, attestation.intervalEnd)
-            || !within(test.endedAt, attestation.intervalStart, attestation.intervalEnd))) {
+            || !within(test.endedAt, attestation.intervalStart, attestation.intervalEnd)
+            || Date.parse(test.startedAt) > Date.parse(test.endedAt))) {
           reasons.add("staging_interval_unproven");
         }
       }
@@ -265,9 +269,10 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
   if (!computedBundleHash || bundle.bundleHash !== computedBundleHash) reasons.add("bundle_hash_mismatch");
 
   // H-3 is a pre-flight gate, H-2 the served identity over the interval.
-  const staging = await checkStaging(policy, tuple, bundle, trustedSources);
+  const staging = await checkStaging(policy, tuple, bundle, trustedSources, observedAt);
   staging.reasons.forEach((reason) => reasons.add(reason));
-  (await checkIsolation(trustedSources, bundle, staging.attestation)).forEach((reason) => reasons.add(reason));
+  const isolation = await checkIsolation(trustedSources, bundle, staging.attestation);
+  isolation.reasons.forEach((reason) => reasons.add(reason));
 
   const scope = { companyId: policy.companyId, repository: tuple.repository, issueIds: target.issueIds };
   const asRefs = (values) => (Array.isArray(values) ? values : []);
@@ -300,26 +305,37 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
 
   const coverage = checkTests(policy, classification.categories, bound(tests), staging.attestation, reasons);
 
-  if (!verifySanitization(bundle.artifacts, bundle.sanitization)) reasons.add("evidence_not_sanitized");
+  const vocabulary = evidenceVocabulary(policy.suites);
+  if (!verifySanitization(bundle.artifacts, bundle.sanitization, vocabulary)) reasons.add("evidence_not_sanitized");
   else if (bundle.artifacts.some((artifact) => artifact.headSha !== tuple.headSha)) reasons.add("receipt_tuple_mismatch");
 
-  const sorted = [...reasons].sort();
-  const decision = sorted.length ? "refused" : "would_grant_dry_run";
-  // The observation that a consumer must re-check at use (C-4).
+  // The observation that a consumer must re-check at use (C-4). It holds the
+  // full resolved receipts and attestations, not only their references, so a
+  // source that later reports a different outcome under the same reference is
+  // a new input and never matches a stored outcome.
   const observation = {
     tuple,
     policyVersion: policy.policyVersion,
-    rulesHash: RULES_HASH,
+    rulesHash: rulesHashFor(vocabulary),
     bundleHash: computedBundleHash,
-    ci: ciReceipts.map((receipt) => [receipt.ref, receipt.conclusion]).sort(),
-    reviews: reviews.map((receipt) => [receipt.ref, receipt.outcome, receipt.tuple?.headSha ?? null]).sort(),
-    tests: bound(tests).map((receipt) => receipt.ref).sort(),
-    staging: staging.attestation
-      ? { ref: staging.attestation.ref, generation: staging.attestation.generationBefore, intervalEnd: staging.attestation.intervalEnd }
-      : null,
+    receipts: [...implementation, ...ci, ...reviews, ...tests],
+    staging: staging.attestation ? { attestation: staging.attestation, generation: staging.generation } : null,
+    isolation: isolation.record,
     github: { checks: pr.githubChecks ?? null, required: pr.requiredGithubChecks ?? null },
   };
-  const inputsHash = sha256(canonicalJson(observation));
+  let inputsHash;
+  try {
+    inputsHash = sha256(canonicalJson(observation));
+  } catch {
+    // A source returned a value that cannot be hashed.
+    observation.receipts = null;
+    observation.staging = null;
+    observation.isolation = null;
+    inputsHash = sha256(canonicalJson(observation));
+    reasons.add("receipt_unverifiable");
+  }
+  const sorted = [...reasons].sort();
+  const decision = sorted.length ? "refused" : "would_grant_dry_run";
   const details = {
     classification,
     requiredClasses: coverage,

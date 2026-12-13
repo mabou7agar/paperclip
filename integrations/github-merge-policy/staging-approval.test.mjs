@@ -6,7 +6,7 @@ import {
 } from "./staging-approval.mjs";
 import { classifyStagingChange, isLiteralPhpArray } from "./staging-classify.mjs";
 import { createMemoryLedger, gateIdentity, invalidate, recordAttempt } from "./staging-ledger.mjs";
-import { RULES_HASH, sanitizeEvidence } from "./staging-sanitize.mjs";
+import { evidenceVocabulary, rulesHashFor, sanitizeEvidence } from "./staging-sanitize.mjs";
 import { githubChecksSource, paperclipReviewSource, resolveReceipt, runnerJobSource } from "./staging-sources.mjs";
 
 // Fail-closed tests 1-28 from the OSA-783 synthesis §3.6, plus unit tests for
@@ -43,6 +43,7 @@ const policy = validateStagingPolicy({
   }],
 });
 
+const vocabulary = evidenceVocabulary(policy.suites);
 const tuple = { repository, prNumber: 7, headSha: H, baseSha: B1, mergeBaseSha: MB, treeSha: TREE };
 
 function basePr() {
@@ -123,10 +124,10 @@ function baseBundle() {
   const sanitized = sanitizeEvidence([
     { type: "counts", headSha: H, tests: 5, failures: 0, errors: 0, skipped: 0, durationMs: 1200 },
     {
-      type: "test_assertions", class: "http_browser", suiteId: "i18n-render", headSha: H, alias: "syn-tenant01",
+      type: "test_assertions", class: "http_browser", suiteId: "i18n-render", headSha: H, alias: "syn-0a1b2c3d",
       durationMs: 900, assertions: [{ name: "rtl_dir", result: "passed", status: 200 }, { name: "key_rendered", result: "passed" }],
     },
-  ]);
+  ], vocabulary);
   assert.deepEqual(sanitized.rejected, []);
   return seal({
     schema: "osarh.staging-evidence.v1",
@@ -317,10 +318,10 @@ test("13 secret, PII, unscanned artifact or scanner error refuses with evidence_
     assert.equal(outcome.decision, "refused");
   }
   for (const value of ["+966 55 123 4567", "4111 1111 1111 1111", "محمد", "1234567890", ["AK", "IA", "ABCDEFGHIJKLMNOP"].join("")]) {
-    const result = sanitizeEvidence([{ type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 1, x: value }]);
+    const result = sanitizeEvidence([{ type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 1, x: value }], vocabulary);
     assert.deepEqual(result.artifacts, []);
   }
-  assert.ok(sanitizeEvidence([{ ...good.artifacts[1], alias: "syn-1234567890" }]).rejected.length > 0);
+  assert.ok(sanitizeEvidence([{ ...good.artifacts[1], alias: "syn-1234567890" }], vocabulary).rejected.length > 0);
 });
 
 test("14 changed bundle bytes refuse with bundle_hash_mismatch", async () => {
@@ -588,11 +589,76 @@ test("real trusted sources cannot bind base and are excluded (U-3)", async () =>
 });
 
 test("sanitizer binds the scan receipt to the sanitized bytes", () => {
-  const first = sanitizeEvidence([{ type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 5 }]);
-  assert.equal(first.receipt.rulesHash, RULES_HASH);
+  const first = sanitizeEvidence([{ type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 5 }], vocabulary);
+  assert.equal(first.receipt.rulesHash, rulesHashFor(vocabulary));
+  assert.notEqual(rulesHashFor(vocabulary), rulesHashFor(evidenceVocabulary({})));
   assert.equal(first.receipt.findings, 0);
   assert.equal(first.receipt.inputSha256.length, 1);
-  const rejected = sanitizeEvidence([{ type: "screenshot", png: "..." }, { type: "counts", headSha: H }]);
+  const rejected = sanitizeEvidence([{ type: "screenshot", png: "..." }, { type: "counts", headSha: H }], vocabulary);
   assert.deepEqual(rejected.artifacts, []);
   assert.deepEqual(rejected.rejected, ["field_not_allowlisted", "field_not_allowlisted"]);
+});
+
+test("OSA786-FU-1 identifiers outside the policy vocabulary are refused as free text", async () => {
+  const good = baseBundle().artifacts[1];
+  for (const artifact of [
+    { ...good, assertions: [{ name: "customer.jane.doe", result: "passed" }] },
+    { ...good, suiteId: "customer.jane.doe" },
+    { ...good, assertions: [{ name: 7, result: "passed" }] },
+    { ...good, assertions: [{ name: ["rtl_dir"], result: "passed" }] },
+    { ...good, alias: "syn-janedoe" },
+    { ...good, class: ["unit"] },
+  ]) {
+    const result = sanitizeEvidence([artifact], vocabulary);
+    assert.deepEqual(result.artifacts, [], JSON.stringify(artifact));
+    assert.deepEqual(result.rejected, ["field_not_allowlisted"]);
+  }
+  // A bundle sealed with a free-text identifier refuses in the evaluator.
+  await refusedWith(["evidence_not_sanitized"], {
+    change: (f) => {
+      const artifacts = [{ ...good, assertions: [{ name: "customer.jane.doe", result: "passed" }] }];
+      f.bundle = seal({ ...f.bundle, artifacts, sanitization: { ...f.bundle.sanitization }, bundleHash: undefined });
+    },
+  });
+});
+
+test("OSA786-FU-2 the attested interval must reach the decision and tests must be ordered", async () => {
+  // Same tests and unchanged live generation, but the interval ended before
+  // the decision.
+  const late = { ...sources(baseReceipts()), now: () => "2026-12-13T11:00:01Z" };
+  await refusedWith(["staging_interval_unproven"], { trusted: late });
+  const early = { ...sources(baseReceipts()), now: () => "2026-12-13T09:59:59Z" };
+  await refusedWith(["staging_interval_unproven"], { trusted: early });
+  await refusedWith(["staging_interval_unproven"], {
+    change: (f) => {
+      f.receipts.negative.startedAt = "2026-12-13T10:30:00Z";
+      f.receipts.negative.endedAt = "2026-12-13T10:20:00Z";
+    },
+  });
+});
+
+test("OSA786-FU-3 a changed receipt outcome under the same reference is a new input", async () => {
+  const ledger = createMemoryLedger();
+  const receipts = baseReceipts();
+  const first = await evaluate({ ledger, receipts });
+  assert.equal(first.decision, "would_grant_dry_run");
+  receipts.unit.failedCases = ["placeholder_parity"];
+  const second = await evaluate({ ledger, receipts });
+  assert.equal(second.decision, "refused");
+  assert.deepEqual(second.reasons, ["test_failed:unit"]);
+  assert.notEqual(second.inputsHash, first.inputsHash);
+  const revoked = baseReceipts();
+  const ledger2 = createMemoryLedger();
+  await evaluate({ ledger: ledger2, receipts: revoked });
+  revoked.sec.outcome = "revoked";
+  assert.deepEqual((await evaluate({ ledger: ledger2, receipts: revoked })).reasons, ["review_revoked"]);
+  // A staging attestation that changes under the same reference is also new.
+  const ledger3 = createMemoryLedger();
+  const trusted = sources(baseReceipts());
+  await evaluate({ ledger: ledger3, trusted });
+  const original = trusted.staging.resolve;
+  trusted.staging.resolve = async (ref) => ({ ...(await original(ref)), intervalStart: "2026-12-13T10:05:00Z" });
+  const changed = await evaluate({ ledger: ledger3, trusted });
+  assert.equal(changed.decision, "would_grant_dry_run");
+  assert.equal(changed.ledgerEntry.attempt, 3);
 });

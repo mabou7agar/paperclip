@@ -9,36 +9,56 @@ export const SCANNER = "osarh-staging-evidence-scan";
 export const SCANNER_VERSION = "1";
 
 const SHA = /^[a-f\d]{40}$/;
-const NAME = /^[a-z][a-z\d_.:-]{0,79}$/;
-const ALIAS = /^syn-[a-z\d]{4,32}$/;
+// Synthetic aliases are opaque hex, so they cannot carry a name or message.
+const ALIAS = /^syn-[a-f\d]{8,32}$/;
+const CLASSES = ["unit", "http_browser", "negative"];
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
+const string = (pattern) => (value) => typeof value === "string" && pattern.test(value);
+const member = (values) => (value) => typeof value === "string" && values.includes(value);
+
+// The only identifiers an artifact may carry: the suite ids and required case
+// names from the reviewed policy. A grammar alone would still admit free text
+// such as a person's name written as an identifier.
+export function evidenceVocabulary(suites) {
+  const entries = Object.values(suites ?? {});
+  return {
+    suiteIds: [...new Set(entries.map((suite) => suite?.suiteId))].filter((id) => typeof id === "string").sort(),
+    caseNames: [...new Set(entries.flatMap((suite) => suite?.requiredCases ?? []))]
+      .filter((name) => typeof name === "string").sort(),
+  };
+}
 
 // One entry per evidence type. Each field has a value predicate; anything not
 // listed is refused rather than silently dropped, so a producer cannot hide
 // free text in an unexpected field.
-const ALLOWLIST = {
-  test_assertions: {
-    type: (value) => value === "test_assertions",
-    class: (value) => ["unit", "http_browser", "negative"].includes(value),
-    suiteId: (value) => NAME.test(value),
-    headSha: (value) => SHA.test(value),
-    alias: (value) => ALIAS.test(value),
-    durationMs: count,
-    assertions: (value) => Array.isArray(value) && value.length > 0 && value.length <= 500
-      && value.every((item) => item && Object.keys(item).every((key) => ["name", "result", "status"].includes(key))
-        && NAME.test(item.name) && ["passed", "failed", "skipped"].includes(item.result)
-        && (item.status === undefined || (Number.isSafeInteger(item.status) && item.status >= 100 && item.status <= 599))),
-  },
-  counts: {
-    type: (value) => value === "counts",
-    headSha: (value) => SHA.test(value),
-    tests: count,
-    failures: count,
-    errors: count,
-    skipped: count,
-    durationMs: count,
-  },
-};
+function allowlist(vocabulary) {
+  const suiteId = member(vocabulary?.suiteIds ?? []);
+  const caseName = member(vocabulary?.caseNames ?? []);
+  return {
+    test_assertions: {
+      type: (value) => value === "test_assertions",
+      class: member(CLASSES),
+      suiteId,
+      headSha: string(SHA),
+      alias: string(ALIAS),
+      durationMs: count,
+      assertions: (value) => Array.isArray(value) && value.length > 0 && value.length <= 500
+        && value.every((item) => item && typeof item === "object" && !Array.isArray(item)
+          && Object.keys(item).every((key) => ["name", "result", "status"].includes(key))
+          && caseName(item.name) && member(["passed", "failed", "skipped"])(item.result)
+          && (item.status === undefined || (Number.isSafeInteger(item.status) && item.status >= 100 && item.status <= 599))),
+    },
+    counts: {
+      type: (value) => value === "counts",
+      headSha: string(SHA),
+      tests: count,
+      failures: count,
+      errors: count,
+      skipped: count,
+      durationMs: count,
+    },
+  };
+}
 
 export function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -88,18 +108,24 @@ function luhnCard(text) {
   return false;
 }
 
-export const RULES_HASH = sha256(canonicalJson({
-  scanner: SCANNER,
-  version: SCANNER_VERSION,
-  rules: RULES.map(([name, pattern]) => [name, pattern.source, pattern.flags]),
-  luhn: true,
-  allowlist: Object.fromEntries(Object.entries(ALLOWLIST).map(([type, fields]) => [type, Object.keys(fields).sort()])),
-}));
+// The rules hash covers the scanner rules, the field allowlist and the policy
+// vocabulary, so a change to any of them is a new input.
+export function rulesHashFor(vocabulary) {
+  return sha256(canonicalJson({
+    scanner: SCANNER,
+    version: SCANNER_VERSION,
+    rules: RULES.map(([name, pattern]) => [name, pattern.source, pattern.flags]),
+    luhn: true,
+    alias: ALIAS.source,
+    allowlist: Object.fromEntries(Object.entries(allowlist(vocabulary)).map(([type, fields]) => [type, Object.keys(fields).sort()])),
+    vocabulary: { suiteIds: vocabulary?.suiteIds ?? [], caseNames: vocabulary?.caseNames ?? [] },
+  }));
+}
 
 // Returns the projected artifact, or null when any field is outside the
 // allowlist or fails its predicate.
-export function projectArtifact(artifact) {
-  const fields = ALLOWLIST[artifact?.type];
+export function projectArtifact(artifact, vocabulary) {
+  const fields = allowlist(vocabulary)[artifact?.type];
   if (!fields || typeof artifact !== "object" || Array.isArray(artifact)) return null;
   const keys = Object.keys(artifact);
   if (keys.some((key) => !Object.hasOwn(fields, key))) return null;
@@ -118,7 +144,7 @@ export function scanText(text) {
 
 // Collect -> project -> scan -> hash -> bind. Rejected artifacts are never
 // returned; only their reason codes are kept.
-export function sanitizeEvidence(artifacts) {
+export function sanitizeEvidence(artifacts, vocabulary) {
   const accepted = [];
   const rejected = [];
   for (const artifact of Array.isArray(artifacts) ? artifacts : []) {
@@ -126,7 +152,7 @@ export function sanitizeEvidence(artifacts) {
     let bytes;
     let findings;
     try {
-      projected = projectArtifact(artifact);
+      projected = projectArtifact(artifact, vocabulary);
       bytes = projected && canonicalJson(projected);
       findings = projected ? scanText(bytes) : null;
     } catch {
@@ -143,7 +169,7 @@ export function sanitizeEvidence(artifacts) {
     receipt: {
       scanner: SCANNER,
       version: SCANNER_VERSION,
-      rulesHash: RULES_HASH,
+      rulesHash: rulesHashFor(vocabulary),
       inputSha256: accepted.map((entry) => entry.sha256).sort(),
       findings: rejected.length,
     },
@@ -152,12 +178,12 @@ export function sanitizeEvidence(artifacts) {
 
 // Re-runs the pipeline over the artifacts in a bundle and checks that the
 // bundle's scan receipt is bound to exactly those sanitized bytes.
-export function verifySanitization(artifacts, receipt) {
+export function verifySanitization(artifacts, receipt, vocabulary) {
   if (!Array.isArray(artifacts) || artifacts.length === 0 || !receipt) return false;
-  const rerun = sanitizeEvidence(artifacts);
+  const rerun = sanitizeEvidence(artifacts, vocabulary);
   const declared = Array.isArray(receipt.inputSha256) ? [...receipt.inputSha256].sort() : null;
   return rerun.rejected.length === 0 && rerun.artifacts.length === artifacts.length
     && receipt.scanner === SCANNER && receipt.version === SCANNER_VERSION
-    && receipt.rulesHash === RULES_HASH && receipt.findings === 0 && declared !== null
+    && receipt.rulesHash === rerun.receipt.rulesHash && receipt.findings === 0 && declared !== null
     && canonicalJson(declared) === canonicalJson(rerun.receipt.inputSha256);
 }
