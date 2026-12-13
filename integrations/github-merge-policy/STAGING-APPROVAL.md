@@ -122,6 +122,7 @@ because every category that would need them is denied.
 | `evidence_not_sanitized` | Missing scan receipt, a field outside the allowlist, an identifier outside the policy vocabulary, a finding, an unscanned artifact, a rules-hash change, or a scanner error |
 | `bundle_hash_mismatch` | The bundle bytes changed after hashing |
 | `high_risk:<c>`, `unknown_category` | Classifier refusals |
+| `ledger_integrity_mismatch` | A stored ledger entry for the identity does not match its recomputed dedup key, carries a key it must not carry, or has an unknown status. Nothing is appended |
 | `stale_at_use` | From `verifyStagingDecisionAtUse`: anything changed between record and use, or could not be read |
 | `not_applicable_no_runtime_change` | Docs only |
 
@@ -138,7 +139,9 @@ because every category that would need them is denied.
 ## Decision at use (C-4)
 
 The result is a receipt for one observation. Its `inputsHash` covers the tuple,
-the classification, policy version, rules hash, bundle hash, the **full**
+the classification, policy version, the effective policy content (`policyHash`,
+OSA787-FU-INPUT-COVERAGE: mode, version, company, staging host, suites and the
+matched target; other targets are excluded), rules hash, bundle hash, the **full**
 resolved receipts (implementation, CI, reviews, tests), the staging attestation
 and live generation, the isolation attestation, the GitHub checks and the
 unresolved-thread state. A source that later reports a different outcome under
@@ -154,19 +157,34 @@ use, not on an atomic read-and-record.
 ## Ledger (C-5, W7 partial)
 
 - **Identity:** `gateIdentity = sha256(companyId|repository|prNumber|baseRef|headSha|baseSha|gate)`, full length.
-  `policyVersion` and `inputsHash` are attributes of an attempt, not part of the identity.
+  `policyVersion`, `policyHash` and `inputsHash` are attributes of an attempt, not part of the identity.
+  An edited policy body under an unchanged `policyVersion` label changes `policyHash` and
+  `inputsHash`, so it is a new attempt and never a duplicate.
 - **State machine:** `none → refused* → granted (once) → invalidated`.
   - Entries are only appended: a `pending` marker, then the outcome.
   - **Dedup key (OSA786-FU-3b):** `attemptKey = sha256(canonicalJson({inputsHash, status, reasons}))`,
     over the outcome-affecting inputs **and** the computed outcome. A changed
     outcome is never a duplicate, even if an input were missing from `inputsHash`.
-    Each stored outcome carries the key of what was actually written.
-  - A stored outcome with the same key only suppresses the append. The evaluator
-    still returns the decision it has just computed, with `ledgerWrite:
-    "duplicate_input"` and `duplicateOfAttempt`; otherwise `ledgerWrite: "appended"`
+    Each stored outcome carries the key of what was actually written. A
+    `pending` marker or an `invalidated` entry carries no key.
+  - **Integrity on read (OSA787-FU-LEDGER-INTEGRITY):** every read goes through
+    `readLedger`, which recomputes the key of every stored entry. One mismatch,
+    a key on a `pending` or `invalidated` entry, or an unknown status throws
+    `LedgerIntegrityError`; `recordAttempt` and `invalidate` append nothing, and
+    the evaluator refuses with `ledger_integrity_mismatch` (`ledgerWrite: "none"`).
+    The key is an unkeyed hash: this detects an entry that disagrees with itself,
+    not a writer that recomputes the key over forged content. Write access to a
+    persistent store remains its own control.
+  - **Result (OSA787-FU-LEDGER-API):** `recordAttempt` says what was written, never what to decide:
+    - `{ write: "appended", attempt, entry }`: this call appended `entry`, which may be a downgraded refusal.
+    - `{ write: "duplicate", attempt }`: a stored outcome has the same key. Nothing is appended and no entry is returned.
+    - `{ write: "lost_grant_race", attempt, winner }`: this call evaluated `granted`, but another writer's grant was stored first.
+      Nothing is appended. `winner` is the only stored entry the API ever returns.
+  - The evaluator returns the decision it has just computed, with `ledgerWrite:
+    "duplicate_input"` and `duplicateOfAttempt`, or `ledgerWrite: "appended"`
     and `ledgerEntry`. `duplicate_input` is not a decision.
-  - A second grant on the same identity records `already_granted`, and a grant after invalidation records `invalidated`.
-  - A writer that loses a concurrent grant returns the winner's entry.
+  - A grant on an already granted identity is appended as `already_granted`, even with the same inputs, and a grant
+    after invalidation as `invalidated`. A stored grant is never a duplicate.
 - **Evaluator use:** the evaluator records only `refused` and `would_grant_dry_run`.
   Nothing in this change writes `granted`. Tests 23 and 24 exercise that path on the ledger interface directly.
 - **Persistence:** there is **no persistent store**. CTO ruling U-2 accepts the

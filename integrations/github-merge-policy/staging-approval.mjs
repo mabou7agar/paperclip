@@ -1,6 +1,6 @@
 import { PROVIDERS, SHA, githubCheckBlockers, isPath, isText } from "./policy.mjs";
 import { classifyStagingChange } from "./staging-classify.mjs";
-import { attemptKey, gateIdentity, recordAttempt } from "./staging-ledger.mjs";
+import { LedgerIntegrityError, attemptKey, gateIdentity, recordAttempt } from "./staging-ledger.mjs";
 import { canonicalJson, evidenceVocabulary, rulesHashFor, sha256, verifySanitization } from "./staging-sanitize.mjs";
 import { resolveReceipt } from "./staging-sources.mjs";
 
@@ -331,11 +331,15 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
   // full resolved receipts and attestations, not only their references, so a
   // source that later reports a different outcome under the same reference is
   // a new input and never matches a stored outcome. It also holds the
-  // classification and every GitHub field the CI rule reads.
+  // classification and every GitHub field the CI rule reads, and the hash of
+  // the effective policy content, so an edited policy body under an unchanged
+  // policyVersion label is a new input (OSA787-FU-INPUT-COVERAGE).
+  const policyHash = effectivePolicyHash(policy, target);
   const observation = {
     tuple,
     classification,
     policyVersion: policy.policyVersion,
+    policyHash,
     rulesHash: rulesHashFor(vocabulary),
     bundleHash: computedBundleHash,
     receipts: [...implementation, ...ci, ...reviews, ...tests],
@@ -365,6 +369,7 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
     requiredClasses: coverage,
     tuple,
     policyVersion: policy.policyVersion,
+    policyHash,
     inputsHash,
     bundleHash: computedBundleHash,
   };
@@ -374,23 +379,41 @@ export async function evaluateStagingApproval(policy, pr, bundle, trustedSources
     companyId: policy.companyId, repository: tuple.repository, prNumber: tuple.prNumber,
     baseRef: pr.baseRef, headSha: tuple.headSha, baseSha: tuple.baseSha, gate: GATE,
   });
-  const recorded = await recordAttempt(ledger, identity, {
-    gateIdentity: identity,
-    policyVersion: policy.policyVersion,
-    inputsHash,
-    dedupKey: attemptKey(inputsHash, decision, sorted),
-    bundleHash: computedBundleHash,
-    observedAt,
-    evaluator: trustedSources?.evaluator ?? null,
-  }, async () => ({ status: decision, reasons: sorted }));
-  // OSA786-FU-3b: the decision returned is always the one evaluated now. A
-  // duplicate only means that no entry was appended.
-  if (recorded.duplicate) {
+  let recorded;
+  try {
+    recorded = await recordAttempt(ledger, identity, {
+      gateIdentity: identity,
+      policyVersion: policy.policyVersion,
+      policyHash,
+      inputsHash,
+      dedupKey: attemptKey(inputsHash, decision, sorted),
+      bundleHash: computedBundleHash,
+      observedAt,
+      evaluator: trustedSources?.evaluator ?? null,
+    }, async () => ({ status: decision, reasons: sorted }));
+  } catch (error) {
+    // OSA787-FU-LEDGER-INTEGRITY: a ledger whose stored entries do not match
+    // their own keys refuses; nothing is appended.
+    if (!(error instanceof LedgerIntegrityError)) throw error;
+    const refusal = [...new Set([...sorted, error.code])].sort();
+    return result("refused", refusal, { ...details, gateIdentity: identity, ledgerWrite: "none" });
+  }
+  // OSA786-FU-3b: the decision returned is always the one evaluated now. The
+  // ledger result only says what was written (OSA787-FU-LEDGER-API).
+  if (recorded.write === "duplicate") {
     return result(decision, sorted, {
-      ...details, gateIdentity: identity, ledgerWrite: "duplicate_input", duplicateOfAttempt: recorded.entry.attempt,
+      ...details, gateIdentity: identity, ledgerWrite: "duplicate_input", duplicateOfAttempt: recorded.attempt,
     });
   }
+  if (recorded.write !== "appended") throw new Error(`Unexpected ledger write ${recorded.write}.`);
   return result(decision, sorted, { ...details, gateIdentity: identity, ledgerWrite: "appended", ledgerEntry: recorded.entry });
+}
+
+// The effective policy for one target: every policy field the evaluator reads
+// for it. Other targets are excluded, so editing them is not a new input here.
+function effectivePolicyHash(policy, target) {
+  const { mode, policyVersion, companyId, stagingHost, suites } = policy;
+  return sha256(canonicalJson({ mode, policyVersion, companyId, stagingHost, suites, target }));
 }
 
 // Consumption check (C-4). A consumer re-reads the current PR snapshot and the

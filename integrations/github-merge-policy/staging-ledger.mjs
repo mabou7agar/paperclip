@@ -7,6 +7,7 @@ import { canonicalJson, sha256 } from "./staging-sanitize.mjs";
 // A store implements:
 //   read(identity) -> { revision, entries }             (revision 0 = empty)
 //   compareAndSet(identity, expectedRevision, entries)  -> { ok, revision }
+// Callers read through readLedger, never store.read directly.
 
 export const TERMINAL = new Set(["refused", "would_grant_dry_run", "not_applicable_no_runtime_change", "granted"]);
 const MAX_CAS_ATTEMPTS = 8;
@@ -52,6 +53,41 @@ export function attemptKey(inputsHash, status, reasons) {
   return sha256(canonicalJson({ inputsHash, status, reasons: [...reasons].sort() }));
 }
 
+// OSA787-FU-LEDGER-INTEGRITY: thrown when a stored entry does not match its
+// own content. The evaluator turns it into a refusal with `code`.
+export const LEDGER_INTEGRITY_MISMATCH = "ledger_integrity_mismatch";
+export class LedgerIntegrityError extends Error {
+  constructor(attempt) {
+    super(`Ledger entry ${attempt} does not match its recomputed dedup key.`);
+    this.code = LEDGER_INTEGRITY_MISMATCH;
+  }
+}
+
+// Reads one identity and recomputes the dedup key of every stored entry. A
+// stored outcome must carry exactly attemptKey(inputsHash, status, reasons);
+// a `pending` or `invalidated` entry carries no key; any other status is
+// unknown. A single mismatch anywhere refuses the whole read, so a corrupted
+// or forged entry can neither suppress an append nor be counted as a state.
+export async function readLedger(ledger, identity) {
+  const { revision, entries } = await ledger.read(identity);
+  entries.forEach((entry, index) => {
+    if (!entryIntact(entry)) throw new LedgerIntegrityError(index + 1);
+  });
+  return { revision, entries };
+}
+
+function entryIntact(entry) {
+  if (!TERMINAL.has(entry?.status)) {
+    return (entry?.status === "pending" || entry?.status === "invalidated") && entry.dedupKey === undefined;
+  }
+  try {
+    return typeof entry.inputsHash === "string" && Array.isArray(entry.reasons ?? [])
+      && entry.dedupKey === attemptKey(entry.inputsHash, entry.status, entry.reasons ?? []);
+  } catch {
+    return false;
+  }
+}
+
 function storedOutcome(entries, dedupKey) {
   return entries.find((entry) => entry.dedupKey === dedupKey && TERMINAL.has(entry.status)) ?? null;
 }
@@ -60,13 +96,22 @@ function storedOutcome(entries, dedupKey) {
 // compare-and-sets the outcome. Entries are only ever appended; a `pending`
 // entry left by a crash stays as history and the next attempt with the same
 // key is evaluated again. `attempt.dedupKey` is the caller's attemptKey over
-// its inputs and its computed outcome. A stored outcome with the same key
-// suppresses only the append: `duplicate` is true and `entry` is the matching
-// history entry, which the caller must not use as its current decision.
-// Each stored outcome carries the key of what was actually written.
-// `granted` is accepted at most once per identity and never after
-// `invalidated`: a grant that was already decided records a refusal, and a
-// writer that loses a concurrent grant returns the winner.
+// its inputs and its computed outcome.
+//
+// The result says what was written, never what to decide (OSA787-FU-LEDGER-API):
+//   { write: "appended", attempt, entry }  this call appended `entry`, which
+//                                           may be a downgraded refusal
+//   { write: "duplicate", attempt }        a stored outcome has the same key;
+//                                           nothing appended, no entry exposed
+//   { write: "lost_grant_race", attempt, winner }
+//                                           this call evaluated `granted` but
+//                                           another writer's grant was stored
+//                                           first; nothing appended
+// `winner` is the only stored entry the API ever returns. `granted` is
+// accepted at most once per identity and never after `invalidated`: a grant
+// on an already granted or invalidated identity is appended as a refusal.
+// Every read goes through readLedger and throws LedgerIntegrityError on a
+// mismatch.
 export async function recordAttempt(ledger, identity, attempt, evaluate) {
   if (typeof attempt?.dedupKey !== "string" || attempt.dedupKey === "") {
     throw new Error("An attempt needs a dedup key.");
@@ -75,11 +120,14 @@ export async function recordAttempt(ledger, identity, attempt, evaluate) {
   let state = "none";
   let pending = null;
   for (let tries = 0; tries < MAX_CAS_ATTEMPTS && !claimed; tries += 1) {
-    const { revision, entries } = await ledger.read(identity);
+    const { revision, entries } = await readLedger(ledger, identity);
+    // A stored grant is not a duplicate: the attempt is evaluated against the
+    // granted state and recorded as `already_granted` or `invalidated`.
     const previous = storedOutcome(entries, attempt.dedupKey);
-    if (previous) return { duplicate: true, entry: previous };
+    if (previous && previous.status !== "granted") return { write: "duplicate", attempt: previous.attempt };
     state = effectiveState(entries);
-    pending = { ...attempt, status: "pending", attempt: entries.length + 1 };
+    const { dedupKey: _claimKey, ...claim } = attempt;
+    pending = { ...claim, status: "pending", attempt: entries.length + 1 };
     const written = await ledger.compareAndSet(identity, revision, [...entries, pending]);
     if (written.ok) claimed = written;
   }
@@ -92,16 +140,17 @@ export async function recordAttempt(ledger, identity, attempt, evaluate) {
   const keyed = (value) => ({ ...value, dedupKey: attemptKey(value.inputsHash, value.status, value.reasons ?? []) });
   entry = keyed(entry);
   for (let tries = 0; tries < MAX_CAS_ATTEMPTS; tries += 1) {
-    const { revision, entries } = await ledger.read(identity);
-    const previous = storedOutcome(entries, entry.dedupKey);
-    if (previous) return { duplicate: true, entry: previous };
+    const { revision, entries } = await readLedger(ledger, identity);
     if (entry.status === "granted") {
       const winner = entries.find((candidate) => candidate.status === "granted");
-      if (winner) return { duplicate: true, entry: winner };
+      if (winner) return { write: "lost_grant_race", attempt: winner.attempt, winner: { ...winner } };
       if (effectiveState(entries) === "invalidated") entry = keyed({ ...entry, status: "refused", reasons: ["invalidated"] });
     }
-    const written = await ledger.compareAndSet(identity, revision, [...entries, { ...entry, attempt: entries.length + 1 }]);
-    if (written.ok) return { duplicate: false, entry };
+    const previous = storedOutcome(entries, entry.dedupKey);
+    if (previous) return { write: "duplicate", attempt: previous.attempt };
+    const appended = { ...entry, attempt: entries.length + 1 };
+    const written = await ledger.compareAndSet(identity, revision, [...entries, appended]);
+    if (written.ok) return { write: "appended", attempt: appended.attempt, entry: { ...appended } };
   }
   throw new Error("Ledger compare-and-set did not settle.");
 }
@@ -109,7 +158,7 @@ export async function recordAttempt(ledger, identity, attempt, evaluate) {
 // Appends an invalidation. History is never rewritten and nothing is re-granted.
 export async function invalidate(ledger, identity, reason, observedAt) {
   for (let tries = 0; tries < MAX_CAS_ATTEMPTS; tries += 1) {
-    const { revision, entries } = await ledger.read(identity);
+    const { revision, entries } = await readLedger(ledger, identity);
     const written = await ledger.compareAndSet(identity, revision,
       [...entries, { status: "invalidated", reasons: [reason], observedAt, attempt: entries.length + 1 }]);
     if (written.ok) return written;

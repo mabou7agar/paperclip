@@ -5,7 +5,10 @@ import {
   bundleHash, evaluateStagingApproval, validateStagingPolicy, verifyStagingDecisionAtUse,
 } from "./staging-approval.mjs";
 import { classifyStagingChange, isLiteralPhpArray } from "./staging-classify.mjs";
-import { attemptKey, createMemoryLedger, gateIdentity, invalidate, recordAttempt } from "./staging-ledger.mjs";
+import {
+  LEDGER_INTEGRITY_MISMATCH, LedgerIntegrityError, attemptKey, createMemoryLedger, gateIdentity, invalidate, readLedger,
+  recordAttempt,
+} from "./staging-ledger.mjs";
 import { evidenceVocabulary, rulesHashFor, sanitizeEvidence } from "./staging-sanitize.mjs";
 import {
   BINDING_FIELDS, githubChecksSource, paperclipReviewSource, receiptBinding, resolveReceipt, runnerJobSource,
@@ -440,7 +443,7 @@ test("22 duplicate input returns the current decision and adds no entry", async 
   assert.deepEqual(entries.map((entry) => entry.status), ["pending", "would_grant_dry_run"]);
 });
 
-test("23 two concurrent grants leave exactly one granted entry; the loser returns the winner", async () => {
+test("23 two concurrent grants leave exactly one granted entry; the loser gets lost_grant_race and the winner", async () => {
   for (const sameInputs of [true, false]) {
     const ledger = createMemoryLedger();
     const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
@@ -456,9 +459,12 @@ test("23 two concurrent grants leave exactly one granted entry; the loser return
     const { entries } = await ledger.read(identity);
     assert.equal(entries.filter((entry) => entry.status === "granted").length, 1);
     const granted = entries.find((entry) => entry.status === "granted");
-    assert.deepEqual([a.entry.status, b.entry.status], ["granted", "granted"]);
-    assert.equal(a.entry.inputsHash, granted.inputsHash);
-    assert.equal(b.entry.inputsHash, granted.inputsHash);
+    const winner = [a, b].find((result) => result.write === "appended");
+    const loser = [a, b].find((result) => result.write === "lost_grant_race");
+    assert.ok(winner && loser && winner !== loser);
+    assert.deepEqual(winner.entry, granted);
+    assert.deepEqual(loser.winner, granted);
+    assert.equal(loser.attempt, granted.attempt);
     assert.ok(evaluations >= 1);
   }
 });
@@ -471,6 +477,7 @@ test("24 a policy-version change on a granted identity never grants twice", asyn
     async () => ({ status: "granted", reasons: [] }));
   assert.equal((await grant("v1", "in-1")).entry.status, "granted");
   const second = await grant("v2", "in-2");
+  assert.equal(second.write, "appended");
   assert.equal(second.entry.status, "refused");
   assert.deepEqual(second.entry.reasons, ["already_granted"]);
   await invalidate(ledger, identity, "head_moved", "2026-12-13T12:00:00Z");
@@ -774,7 +781,9 @@ test("OSA786-FU-3 a changed receipt outcome under the same reference is a new in
   trusted.staging.resolve = async (ref) => ({ ...(await original(ref)), intervalStart: "2026-12-13T10:05:00Z" });
   const changed = await evaluate({ ledger: ledger3, trusted });
   assert.equal(changed.decision, "would_grant_dry_run");
-  assert.equal(changed.ledgerEntry.attempt, 3);
+  // Entries: pending, would-grant, pending, would-grant. Since OSA-790 the
+  // returned entry is the stored one, so it carries the outcome's number.
+  assert.equal(changed.ledgerEntry.attempt, 4);
 });
 
 test("OSA786-FU-3b a changed unresolved-thread state after a stored would-grant returns the current refusal", async () => {
@@ -843,12 +852,12 @@ test("OSA786-FU-3b the ledger dedups on the outcome-bound key and requires one",
   const attempt = (status, reasons) => recordAttempt(ledger, identity,
     { inputsHash: "in-1", dedupKey: attemptKey("in-1", status, reasons), policyVersion: "v1" },
     async () => ({ status, reasons }));
-  assert.equal((await attempt("would_grant_dry_run", [])).duplicate, false);
+  assert.equal((await attempt("would_grant_dry_run", [])).write, "appended");
   // Same inputsHash, different outcome: appended, never deduplicated.
   const refused = await attempt("refused", ["ci_not_clean"]);
-  assert.equal(refused.duplicate, false);
+  assert.equal(refused.write, "appended");
   assert.equal(refused.entry.status, "refused");
-  assert.equal((await attempt("refused", ["ci_not_clean"])).duplicate, true);
+  assert.equal((await attempt("refused", ["ci_not_clean"])).write, "duplicate");
   assert.equal(attemptKey("in-1", "refused", ["b", "a"]), attemptKey("in-1", "refused", ["a", "b"]));
   await assert.rejects(recordAttempt(ledger, identity, { inputsHash: "in-1" }, async () => ({ status: "refused", reasons: [] })),
     /dedup key/);
@@ -856,32 +865,171 @@ test("OSA786-FU-3b the ledger dedups on the outcome-bound key and requires one",
   assert.deepEqual(entries.map((entry) => entry.status), ["pending", "would_grant_dry_run", "pending", "refused"]);
 });
 
-test("OSA786-FU-3b an outcome change with an unchanged inputsHash is appended, not deduplicated", async () => {
-  // A target edit without a policyVersion bump leaves inputsHash unchanged;
-  // only the outcome-bound key separates the attempts.
+test("OSA786-FU-3b an outcome change after a target edit is appended, not deduplicated", async () => {
+  // Since OSA787-FU-INPUT-COVERAGE a target edit without a policyVersion bump
+  // also changes inputsHash; the outcome-bound key still separates attempts.
   const ledger = createMemoryLedger();
   const first = await evaluate({ ledger });
   assert.equal(first.decision, "would_grant_dry_run");
   const stricter = { ...policy, targets: policy.targets.map((target) => ({ ...target, requiredChecks: [...target.requiredChecks, "lint"] })) };
   const current = await evaluateStagingApproval(stricter, basePr(), baseBundle(), sources(baseReceipts()), ledger);
-  assert.equal(current.inputsHash, first.inputsHash);
+  assert.notEqual(current.inputsHash, first.inputsHash);
   assert.equal(current.decision, "refused");
   assert.deepEqual(current.reasons, ["ci_not_clean"]);
   assert.equal(current.ledgerWrite, "appended");
 });
 
-test("OSA786-FU-3b a stored entry is never returned as the current decision", async () => {
-  // A store whose matching entry disagrees with the evaluation (corruption or
-  // an older writer) only suppresses the append.
+test("OSA787-FU-LEDGER-INTEGRITY a tampered stored entry refuses with ledger_integrity_mismatch", async () => {
+  // Before OSA-790 a stored outcome whose content no longer matched its key
+  // silently suppressed the append. Every read now recomputes every key.
+  const tampers = [
+    ["outcome status and reasons", (entries) => { entries[1] = { ...entries[1], status: "refused", reasons: ["tampered"] }; }],
+    ["outcome inputsHash", (entries) => { entries[1] = { ...entries[1], inputsHash: "0".repeat(64) }; }],
+    ["outcome reasons", (entries) => { entries[1] = { ...entries[1], reasons: ["ci_not_clean"] }; }],
+    ["outcome key", (entries) => { entries[1] = { ...entries[1], dedupKey: attemptKey("other", "would_grant_dry_run", []) }; }],
+    ["outcome key removed", (entries) => { delete entries[1].dedupKey; }],
+    ["outcome reasons not a list", (entries) => { entries[1] = { ...entries[1], reasons: "ci_not_clean" }; }],
+    ["pending marker carrying a key", (entries) => { entries[0] = { ...entries[0], dedupKey: entries[1].dedupKey }; }],
+    ["unknown status", (entries) => { entries[1] = { ...entries[1], status: "granted " }; }],
+    ["empty entry", (entries) => { entries.push(null); }],
+  ];
+  for (const [label, tamper] of tampers) {
+    const ledger = createMemoryLedger();
+    const first = await evaluate({ ledger });
+    assert.equal(first.ledgerWrite, "appended", label);
+    const { revision, entries } = await ledger.read(first.gateIdentity);
+    tamper(entries);
+    assert.equal((await ledger.compareAndSet(first.gateIdentity, revision, entries)).ok, true, label);
+    const stored = await ledger.read(first.gateIdentity);
+    const current = await evaluate({ ledger });
+    assert.equal(current.decision, "refused", label);
+    assert.deepEqual(current.reasons, [LEDGER_INTEGRITY_MISMATCH], label);
+    assert.equal(current.ledgerWrite, "none", label);
+    assert.equal(current.ledgerEntry, undefined, label);
+    // Nothing was appended, and the same input without a ledger still grants.
+    assert.deepEqual(await ledger.read(first.gateIdentity), stored, label);
+    assert.equal((await evaluate()).decision, "would_grant_dry_run", label);
+    await assert.rejects(readLedger(ledger, first.gateIdentity), LedgerIntegrityError, label);
+    await assert.rejects(invalidate(ledger, first.gateIdentity, "head_moved", "2026-12-13T12:00:00Z"),
+      (error) => error instanceof LedgerIntegrityError && error.code === LEDGER_INTEGRITY_MISMATCH, label);
+  }
+  // A refusal that has other reasons keeps them next to the integrity code.
   const ledger = createMemoryLedger();
   const first = await evaluate({ ledger });
   const { revision, entries } = await ledger.read(first.gateIdentity);
-  entries[1] = { ...entries[1], status: "refused", reasons: ["tampered"] };
-  assert.equal((await ledger.compareAndSet(first.gateIdentity, revision, entries)).ok, true);
-  const current = await evaluate({ ledger });
-  assert.equal(current.ledgerWrite, "duplicate_input");
-  assert.equal(current.decision, "would_grant_dry_run");
-  assert.deepEqual(current.reasons, []);
+  entries[1] = { ...entries[1], reasons: ["tampered"] };
+  await ledger.compareAndSet(first.gateIdentity, revision, entries);
+  const refused = await evaluate({ ledger, change: (f) => { f.pr.hasUnresolvedThreads = true; } });
+  assert.deepEqual(refused.reasons, ["ci_not_clean", LEDGER_INTEGRITY_MISMATCH]);
+});
+
+test("OSA787-FU-LEDGER-INTEGRITY an intact ledger reads, and every entry it writes recomputes", async () => {
+  const ledger = createMemoryLedger();
+  const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
+  const grant = (inputsHash) => recordAttempt(ledger, identity,
+    { inputsHash, dedupKey: attemptKey(inputsHash, "granted", []) }, async () => ({ status: "granted", reasons: [] }));
+  await grant("in-1");
+  await grant("in-2");
+  await invalidate(ledger, identity, "head_moved", "2026-12-13T12:00:00Z");
+  await grant("in-3");
+  const { entries } = await readLedger(ledger, identity);
+  assert.deepEqual(entries.map((entry) => entry.status),
+    ["pending", "granted", "pending", "refused", "invalidated", "pending", "refused"]);
+  for (const entry of entries) {
+    if (entry.status === "pending" || entry.status === "invalidated") assert.equal(entry.dedupKey, undefined);
+    else assert.equal(entry.dedupKey, attemptKey(entry.inputsHash, entry.status, entry.reasons));
+  }
+});
+
+test("OSA787-FU-LEDGER-API recordAttempt returns appended, duplicate or lost_grant_race", async () => {
+  const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
+  const attempt = (ledger, inputsHash, status, reasons = [], gate) => recordAttempt(ledger, identity,
+    { inputsHash, dedupKey: attemptKey(inputsHash, status, reasons) },
+    async () => { await gate?.(); return { status, reasons }; });
+
+  // appended: the entry this call wrote, with its attempt number.
+  const ledger = createMemoryLedger();
+  const appended = await attempt(ledger, "in-1", "refused", ["ci_not_clean"]);
+  assert.deepEqual(Object.keys(appended).sort(), ["attempt", "entry", "write"]);
+  assert.equal(appended.write, "appended");
+  assert.equal(appended.attempt, 2);
+  assert.deepEqual(appended.entry, (await ledger.read(identity)).entries[1]);
+
+  // duplicate: only the attempt number of the matching outcome, no entry.
+  const duplicate = await attempt(ledger, "in-1", "refused", ["ci_not_clean"]);
+  assert.deepEqual(duplicate, { write: "duplicate", attempt: 2 });
+
+  // A grant on a granted identity is appended as a refusal, never returned as
+  // a duplicate of the stored grant, even with the same inputs.
+  const granted = await attempt(ledger, "in-2", "granted");
+  assert.equal(granted.write, "appended");
+  assert.equal(granted.entry.status, "granted");
+  const again = await attempt(ledger, "in-2", "granted");
+  assert.equal(again.write, "appended");
+  assert.equal(again.entry.status, "refused");
+  assert.deepEqual(again.entry.reasons, ["already_granted"]);
+  assert.equal(again.winner, undefined);
+
+  // lost_grant_race: the grant was stored by another writer after this call
+  // claimed its attempt. The winner is the only stored entry ever returned.
+  const raced = createMemoryLedger();
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const loser = attempt(raced, "in-3", "granted", [], () => held);
+  await new Promise((resolve) => setImmediate(resolve));
+  const winner = await attempt(raced, "in-4", "granted");
+  release();
+  const lost = await loser;
+  assert.deepEqual(Object.keys(lost).sort(), ["attempt", "winner", "write"]);
+  assert.equal(lost.write, "lost_grant_race");
+  assert.deepEqual(lost.winner, winner.entry);
+  assert.equal(lost.attempt, winner.attempt);
+  // The returned winner is a copy; changing it does not change the store.
+  lost.winner.status = "refused";
+  const { entries } = await readLedger(raced, identity);
+  assert.deepEqual(entries.map((entry) => entry.status), ["pending", "pending", "granted"]);
+
+  // No result carries the old `duplicate` flag.
+  for (const result of [appended, duplicate, granted, again, winner, lost]) assert.equal(result.duplicate, undefined);
+});
+
+test("OSA787-FU-INPUT-COVERAGE a changed policy body under the same version label is a new attempt, never a duplicate", async () => {
+  const ledger = createMemoryLedger();
+  const first = await evaluate({ ledger });
+  assert.equal(first.decision, "would_grant_dry_run");
+  const edits = [
+    ["issue ids", (p) => ({ ...p, targets: p.targets.map((target) => ({ ...target, issueIds: [...target.issueIds, "issue-2"] })) })],
+    ["reviewer ids", (p) => ({ ...p, targets: p.targets.map((target) => ({ ...target,
+      reviewStages: target.reviewStages.map((stage) => ({ ...stage, reviewerIds: [...stage.reviewerIds, "another"] })) })) })],
+    ["suite revision", (p) => ({ ...p, suites: { ...p.suites, negative: { ...p.suites.negative, suiteRevision: "r2" } } })],
+  ];
+  let attempt = 2;
+  for (const [label, edit] of edits) {
+    const edited = validateStagingPolicy(edit(policy));
+    assert.equal(edited.policyVersion, policy.policyVersion, label);
+    const current = await evaluateStagingApproval(edited, basePr(), baseBundle(), sources(baseReceipts()), ledger);
+    assert.notEqual(current.policyHash, first.policyHash, label);
+    assert.notEqual(current.inputsHash, first.inputsHash, label);
+    if (current.decision === "would_grant_dry_run") {
+      assert.equal(current.ledgerWrite, "appended", label);
+      attempt += 2;
+      assert.equal(current.ledgerEntry.attempt, attempt, label);
+      assert.equal(current.ledgerEntry.policyHash, current.policyHash, label);
+    } else {
+      // An edit may also change the outcome; it is still never a duplicate.
+      assert.notEqual(current.ledgerWrite, "duplicate_input", label);
+      attempt += 2;
+    }
+    // A decision recorded under the old body is stale under the new one.
+    assert.deepEqual((await verifyStagingDecisionAtUse(edited, first, basePr(), baseBundle(), sources(baseReceipts()))).reasons,
+      ["stale_at_use"], label);
+  }
+  // Editing another target's policy is not an input of this one.
+  const other = validateStagingPolicy({ ...policy, targets: [...policy.targets, { ...policy.targets[0], baseRef: "main" }] });
+  const unrelated = await evaluateStagingApproval(other, basePr(), baseBundle(), sources(baseReceipts()), ledger);
+  assert.equal(unrelated.policyHash, first.policyHash);
+  assert.equal(unrelated.inputsHash, first.inputsHash);
+  assert.equal(unrelated.ledgerWrite, "duplicate_input");
 });
 
 test("OSA786-D-2 an unbound review does not count and refuses with review_missing:<stage>", async () => {
