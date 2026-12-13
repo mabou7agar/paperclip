@@ -1,0 +1,225 @@
+# Staging approval evaluator (dry run)
+
+`evaluateStagingApproval` decides whether a pull request **would** qualify for
+an internal low-risk approval, based on evidence from the exact revision tested
+on the osarh.xyz staging environment. The design is the OSA-783 synthesis
+(OSA-778). This is the dry-run evaluator only (work items W1–W9).
+
+**It writes nothing.** There is no GitHub write path and no merge path in any
+mode. The GitHub App stays read-only, and every GitHub call in these modules is
+a `GET`. The output is an advisory observation. It never replaces the
+independent review, the Claude ACP review, required review stages, or the
+CTO and owner gates. It does not create a Paperclip approval or advance a stage.
+
+## Modes
+
+| Mode | Result |
+|---|---|
+| `disabled` (default when `mode` is omitted) | `disabled` / `policy_disabled` |
+| `dry_run` | `would_grant_dry_run`, `not_applicable_no_runtime_change`, `duplicate_input`, `out_of_scope`, or `refused` with reason codes |
+| `internal_record` | **Not implemented.** `validateStagingPolicy` throws. Enabling it is CTO decision U-6. |
+
+The new path can never return an `admin_*` state (test 26). The existing
+`evaluateMergePolicy` and its `admin_merge_candidate` label are unchanged
+(lead decision U-1).
+
+## Modules
+
+| File | Work item | Purpose |
+|---|---|---|
+| `staging-approval.mjs` | W2, W6 | `evaluateStagingApproval`, `verifyStagingDecisionAtUse`, `validateStagingPolicy` |
+| `staging-classify.mjs` | W3 | v1 classifier and literal-PHP check |
+| `staging-sources.mjs` | W4 | read-only receipt resolvers, one per trusted source |
+| `staging-sanitize.mjs` | W5 | allowlist projection, scanner, scan-receipt binding |
+| `staging-ledger.mjs` | W7 (partial) | gate identity, state machine, in-memory compare-and-set |
+| `staging-approval.test.mjs` | W8 | fail-closed tests 1–28 and unit tests |
+
+It reuses `isPath`, `isText`, `SHA`, `PROVIDERS` and `githubCheckBlockers`
+from `policy.mjs`, which only gained `export` keywords. `evaluateMergePolicy`
+keeps every safeguard from `955ac509`: `implementation[]` independence against
+every contributor, mandatory `documentPatchSafe`, required and app-pinned
+checks, and the CTO merge record.
+
+## Inputs
+
+```js
+evaluateStagingApproval(policy, prSnapshot, bundle, trustedSources, ledger?)
+```
+
+- **`policy`**: see `validateStagingPolicy`. It has `mode`, `policyVersion`,
+  `companyId`, `stagingHost` (`osarh.xyz`), `suites` and `targets`.
+  - `suites` maps each test class to `{suiteId, suiteRevision, requiredCases[]}`.
+  - Each target has `{repository, baseRef, issueIds[], requiredChecks[], reviewStages[]}`.
+  - Each review stage has `{stage, reviewerIds[], independent, provider?}`, and at least one stage must be independent.
+- **`prSnapshot`**: the read-only GitHub snapshot from `github.mjs`, plus
+  `mergeBaseSha`, `treeSha`, and for each file `status`, `binary` and `headText`.
+  `headText` is the head content of `source/lang` files.
+- **`bundle`** (`osarh.staging-evidence.v1`): it holds **references only**.
+  - `candidate {repository, prNumber, baseRef, headSha, baseSha, mergeBaseSha, treeSha}`
+  - receipt references: `implementation`, `ci[]`, `reviews[]`, `tests[]`
+  - `staging {branchTipSha, deployRun{runId, headSha}, attestationRef}`
+  - `isolation {attestationRef}`
+  - sanitized `artifacts[]`, `sanitization`, and `bundleHash`
+
+  Receipt bodies in a bundle are never read.
+- **`trustedSources`**:
+  - `receipts`: resolvers keyed by source name.
+  - `staging`: the H-2 interval and generation contract, `{resolve(ref), currentGeneration()}`.
+  - `isolation`: the H-3 pre-flight attestation, `{resolve(ref)}`.
+  - `now()`.
+
+  These are inputs. This change adds no revision marker, endpoint, guard or fixture.
+- **`ledger`**: an optional store with `read` and `compareAndSet`. Only
+  `createMemoryLedger()` exists. Without a ledger nothing is recorded.
+
+## v1 classifier (C-6)
+
+Paths are matched with the leading `source/` removed, so application paths
+cannot slip past a high-risk rule.
+
+| Category | Rule | Outcome |
+|---|---|---|
+| `docs` | `*.md`, `*.rst`, `*.txt` outside `source/{app,bootstrap,config,database,lang,modules,public,resources,routes,storage,vendor,node_modules}/`, with `documentPatchSafe: true` | `not_applicable_no_runtime_change` (never a grant; the existing low-risk merge rule still applies) |
+| `i18n_literal` | `source/lang/**/*.json` whose values are all strings, or `source/lang/**/*.php` that is exactly `<?php return [ 'key' => 'literal', … ];`, with nested arrays and comments allowed | requires `unit`, `http_browser` on staging, and `negative` on staging |
+| high risk | `auth_permissions`, `db_migration`, `billing_payments`, `tenant_isolation_data`, `deployment_ci`, `credentials_env`, `dependencies` | `high_risk:<category>` |
+| active content | `.js`, `.ts`, `.vue`, `.css`, `.blade.php`, `.php` that is not a proven literal, `.html`, `.svg`, `.yml`, … | `high_risk:active_content` |
+| anything else | unknown extension, binary, deletion, incomplete file list, missing head text, or a rename with an ineligible side | `unknown_category` |
+
+A rename must be eligible on both sides. The high-risk rules match words such as
+`auth`, `password`, `tenant` and `package` anywhere in a path, so standard
+Laravel files such as `source/lang/*/auth.php` and `passwords.php` are refused.
+That is deliberate.
+
+`integration`, `billing_idempotency` and `cross_tenant` never apply in v1,
+because every category that would need them is denied.
+
+## Reason codes
+
+| Code | Meaning |
+|---|---|
+| `stale_head` | The bundle's head or tree is not the current PR head |
+| `base_mismatch` | The bundle's base ref, base SHA or merge-base is not current |
+| `candidate_identity_unavailable` | The snapshot lacks a full head, base, merge-base or tree SHA |
+| `receipt_tuple_mismatch` | A resolved receipt or artifact is bound to another tuple (for example the B1→B2 replay) |
+| `receipt_unverifiable` | An unknown source, a source that cannot bind base, a read failure, the wrong kind, or another repository, company or task |
+| `staging_sha_mismatch` | The staging branch tip or deploy run is not the candidate |
+| `staging_interval_unproven` | No H-2 contract; served app, assets or workers not the candidate; generation changed; live generation differs; or a staging test ran outside the interval |
+| `isolation_unproven` | No H-3 attestation, incomplete coverage, or another generation |
+| `test_class_missing:<c>` | No receipt for the class from the configured suite, a required case not executed or skipped, zero tests, or a staging class not run against `https://osarh.xyz` |
+| `test_failed:<c>` | A failed case |
+| `ci_not_clean` | GitHub checks not all successful, a required check missing or app-pinned, unresolved threads, or a missing or failed CI receipt |
+| `review_missing:<stage>` | No accepted review from a configured reviewer and provider for the stage |
+| `review_stale_sha` | The review is for another head |
+| `review_revoked` | The review was revoked or dismissed |
+| `review_provider_not_independent` | The reviewer is a contributor; an independent stage shares a provider with any contributor; a provider is unknown; or there is no implementation receipt |
+| `evidence_not_sanitized` | Missing scan receipt, a field outside the allowlist, a finding, an unscanned artifact, a rules-hash change, or a scanner error |
+| `bundle_hash_mismatch` | The bundle bytes changed after hashing |
+| `high_risk:<c>`, `unknown_category` | Classifier refusals |
+| `duplicate_input` | Same identity and same inputs. The stored outcome is returned and no entry is added |
+| `stale_at_use` | From `verifyStagingDecisionAtUse`: anything changed between record and use, or could not be read |
+| `not_applicable_no_runtime_change` | Docs only |
+
+## Decision at use (C-4)
+
+The result is a receipt for one observation. Its `inputsHash` covers the tuple,
+policy version, rules hash, bundle hash, CI and review receipt states, staging
+attestation and generation, and the GitHub checks. A consumer calls
+`verifyStagingDecisionAtUse` with a fresh PR snapshot and the same trusted
+sources. Any difference, or any read failure, returns `stale_at_use`.
+
+GitHub and Paperclip share no transaction. The guarantee rests on this check at
+use, not on an atomic read-and-record.
+
+## Ledger (C-5, W7 partial)
+
+- **Identity:** `gateIdentity = sha256(companyId|repository|prNumber|baseRef|headSha|baseSha|gate)`, full length.
+  `policyVersion` and `inputsHash` are attributes of an attempt, not part of the identity.
+- **State machine:** `none → refused* → granted (once) → invalidated`.
+  - Entries are only appended: a `pending` marker, then the outcome.
+  - Same inputs return the stored outcome.
+  - A second grant on the same identity records `already_granted`, and a grant after invalidation records `invalidated`.
+  - A writer that loses a concurrent grant returns the winner's entry.
+- **Evaluator use:** the evaluator records only `refused` and `would_grant_dry_run`.
+  Nothing in this change writes `granted`. Tests 23 and 24 exercise that path on the ledger interface directly.
+- **Persistence:** there is **no persistent store**. CTO ruling U-2 accepts the
+  issue-document `baseRevisionId` compare-and-set on one designated ledger task,
+  but only after test 23 passes against the real document API. That is later
+  work, together with U-6.
+- **Early refusals:** refusals decided before evidence is read are not recorded.
+  These are scope, classification and candidate tuple refusals.
+
+## Trusted sources and base binding (W4, answers U-3)
+
+These samples were read on 2026-12-13 with `GET` calls only, and are
+sanitized. A source must attest the base SHA of the revision it observed. A
+source that cannot is excluded (`bindsBase: false`), and its receipts refuse
+with `receipt_unverifiable`.
+
+| Source | Resolver | Binds head | Binds base | Disposition |
+|---|---|---|---|---|
+| GitHub check runs (read-only App) | `githubChecksSource` | yes (`head_sha`) | **no** | excluded |
+| Paperclip review stages and run records | `paperclipReviewSource` | **no** | **no** | excluded |
+| Buildfarm runner job status | `runnerJobSource` | **no** | **no** | excluded |
+
+**GitHub check run** (`GET repos/osarh-admin/osarh-pro/commits/<head>/check-runs`, PR #4091):
+
+```json
+{"id":151220190715,"name":"test","head_sha":"26790d9e…","status":"completed","conclusion":"success",
+ "app":"github-actions","pull_requests":[{"number":4091,"head":"26790d9e…","base_ref":"production","base":"6a94d74f…"}]}
+```
+
+- `pull_requests[].base.sha` is the pull request's stored base, not the base CI
+  merged against. At the same read, the `production` tip was `96a7d3c4…`, while
+  the check run still reported `6a94d74f…`.
+- A `pull_request` Actions run tests an ephemeral merge commit whose SHA is not
+  in the check-run record.
+- So a check run proves head and conclusion, but not the base.
+
+**Paperclip stage state** (`GET /api/issues/<id>`, `executionState`):
+
+```json
+{"status":"completed","currentStageId":null,"lastDecisionId":"fc4202bd-…","lastDecisionOutcome":"approved",
+ "completedStageIds":["8ca10e94-…","df00a117-…"],"changesRequestedCount":0}
+```
+
+- There is no SHA field anywhere in stage state.
+- The run record (`GET /api/issues/<id>/runs`) gives `agentId`, `status` and
+  `adapterType` (for example `claude_local`, `codex_local`). It does not give a
+  provider field or a SHA.
+- A reviewed SHA exists only in comment text written by an agent, which is not a
+  trusted receipt.
+
+**Runner job** (`runner-job-status` / `submit-runner-job`):
+
+- A job is bound to `attachmentId` and `packetSha256` (the submitted packet), a
+  task and a profile. It is not bound to a repository, head or base.
+- A read of a non-existent job returned no structured record. No real job
+  sample was available to this run, and none was created.
+
+**Consequence:** with the real sources as they are today, every bundle refuses
+with `receipt_unverifiable`. The positive path is exercised only with a test
+source that declares `bindsBase: true`.
+
+To use a real source, it must record the full tuple
+`{repository, prNumber, headSha, baseSha, mergeBaseSha, treeSha}` at execution
+time. Examples:
+
+- a buildfarm record that names the merge commit it tested and its parents
+- a Paperclip review record that stores the reviewed head and base
+
+Each of these is a separate change for the source's owner.
+
+## Holds (not addressed here)
+
+- **H-1:** authority to put a chosen candidate SHA on osarh.xyz.
+- **H-2:** the served-identity and interval contract. The evaluator only takes it as an input.
+- **H-3:** the synthetic-isolation pre-flight attestation.
+- **U-4:** a served revision marker or generation endpoint. Owner-gated; not added.
+- **U-6:** `internal_record`. Not built.
+- **W10:** demonstrations are held until all of the above clear.
+
+## Tests
+
+```sh
+node --test integrations/github-merge-policy/*.test.mjs
+```

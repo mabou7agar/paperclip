@@ -87,8 +87,15 @@ these requirements or verify a check that is pinned to a specific GitHub App.
 approved PR reports `normal_merge`. Missing or stale evidence produces a
 hold. Both base and head must match current GitHub refs.
 
+## Staging approval dry run
+
+`staging-approval.mjs` adds a separate evaluator for an internal low-risk gate
+that is bound to staging evidence. It has `disabled` and `dry_run` modes only,
+no GitHub write path and no merge path, and never returns an `admin_*` state.
+See [STAGING-APPROVAL.md](STAGING-APPROVAL.md).
+
 Qualification tests use Node's built-in runner:
 
 ```sh
-node --test integrations/github-merge-policy/policy.test.mjs
+node --test integrations/github-merge-policy/*.test.mjs
 ```

@@ -1,0 +1,598 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import {
+  bundleHash, evaluateStagingApproval, validateStagingPolicy, verifyStagingDecisionAtUse,
+} from "./staging-approval.mjs";
+import { classifyStagingChange, isLiteralPhpArray } from "./staging-classify.mjs";
+import { createMemoryLedger, gateIdentity, invalidate, recordAttempt } from "./staging-ledger.mjs";
+import { RULES_HASH, sanitizeEvidence } from "./staging-sanitize.mjs";
+import { githubChecksSource, paperclipReviewSource, resolveReceipt, runnerJobSource } from "./staging-sources.mjs";
+
+// Fail-closed tests 1-28 from the OSA-783 synthesis §3.6, plus unit tests for
+// the classifier, sanitizer, sources and ledger. All fixtures are synthetic.
+const repository = "osarh-admin/osarh-pro";
+const companyId = "company-1";
+const H = "b".repeat(40);
+const J = "c".repeat(40);
+const B1 = "a".repeat(40);
+const B2 = "d".repeat(40);
+const MB = "e".repeat(40);
+const TREE = "f".repeat(40);
+const LANG = "<?php\n\nreturn [\n    // Greeting\n    'welcome' => 'مرحبا :name',\n    'nested' => ['ok' => \"Done\"],\n];\n";
+
+const policy = validateStagingPolicy({
+  mode: "dry_run",
+  policyVersion: "staging-v1",
+  companyId,
+  stagingHost: "osarh.xyz",
+  suites: {
+    unit: { suiteId: "i18n-parity", suiteRevision: "r1", requiredCases: ["key_parity", "placeholder_parity"] },
+    http_browser: { suiteId: "i18n-render", suiteRevision: "r1", requiredCases: ["rtl_dir", "key_rendered"] },
+    negative: { suiteId: "i18n-fallback", suiteRevision: "r1", requiredCases: ["missing_key_fallback"] },
+  },
+  targets: [{
+    repository,
+    baseRef: "production",
+    issueIds: ["issue-1"],
+    requiredChecks: ["test"],
+    reviewStages: [
+      { stage: "independent", reviewerIds: ["security-reviewer"], independent: true, provider: "openai" },
+      { stage: "claude_acp", reviewerIds: ["tech-lead"], independent: false, provider: "anthropic" },
+    ],
+  }],
+});
+
+const tuple = { repository, prNumber: 7, headSha: H, baseSha: B1, mergeBaseSha: MB, treeSha: TREE };
+
+function basePr() {
+  return {
+    repository, number: 7, baseRef: "production", baseSha: B1, headSha: H, mergeBaseSha: MB, treeSha: TREE,
+    state: "OPEN", draft: false, hasUnresolvedThreads: false, filesComplete: true,
+    githubChecks: [{ name: "test", conclusion: "success" }],
+    requiredGithubChecks: [{ name: "test", appPinned: false }],
+    files: [{ path: "source/lang/ar/messages.php", status: "modified", binary: false, headText: LANG }],
+  };
+}
+
+function testReceipt(id, testClass, suite, overrides = {}) {
+  return {
+    kind: "test", class: testClass, suiteId: suite.suiteId, suiteRevision: suite.suiteRevision,
+    executedCases: [...suite.requiredCases], skippedCases: [], failedCases: [], tests: suite.requiredCases.length,
+    targetUrl: testClass === "unit" ? "https://buildfarm.invalid/run" : "https://osarh.xyz/ar",
+    startedAt: "2026-12-13T10:10:00Z", endedAt: "2026-12-13T10:20:00Z", ...overrides, ref: `fixture:${id}`,
+  };
+}
+
+function baseReceipts() {
+  const common = (id) => ({
+    source: "fixture", ref: `fixture:${id}`, scope: { companyId, repository, issueId: "issue-1" },
+    tuple: { ...tuple }, runId: `run-${id}`, environment: "fixture",
+  });
+  const receipts = {
+    impl: { kind: "implementation", contributors: [{ actorId: "platform-engineer", provider: "anthropic" }] },
+    ci: { kind: "ci", name: "test", conclusion: "success" },
+    sec: { kind: "review", stage: "independent", outcome: "accepted", actorId: "security-reviewer", provider: "openai" },
+    acp: { kind: "review", stage: "claude_acp", outcome: "accepted", actorId: "tech-lead", provider: "anthropic" },
+    unit: testReceipt("unit", "unit", policy.suites.unit),
+    browser: testReceipt("browser", "http_browser", policy.suites.http_browser),
+    negative: testReceipt("negative", "negative", policy.suites.negative),
+  };
+  return Object.fromEntries(Object.entries(receipts).map(([id, body]) => [id, { ...common(id), ...body }]));
+}
+
+function sources(receipts, overrides = {}) {
+  return {
+    receipts: {
+      fixture: {
+        bindsBase: true,
+        async resolve(id) {
+          return receipts[id] ? structuredClone(receipts[id]) : null;
+        },
+      },
+    },
+    staging: {
+      async resolve(ref) {
+        return ref === "staging-att-1" ? {
+          ref, host: "osarh.xyz", components: { app: H, assets: H, workers: H },
+          generationBefore: 41, generationAfter: 41,
+          intervalStart: "2026-12-13T10:00:00Z", intervalEnd: "2026-12-13T11:00:00Z",
+        } : null;
+      },
+      async currentGeneration() {
+        return 41;
+      },
+    },
+    isolation: {
+      async resolve(ref) {
+        return ref === "isolation-att-1"
+          ? { ref, generation: 41, coverage: ["outbound", "async", "data", "storage", "cache", "queue", "cleanup"] }
+          : null;
+      },
+    },
+    now: () => "2026-12-13T11:00:00Z",
+    ...overrides,
+  };
+}
+
+function seal(bundle) {
+  return { ...bundle, bundleHash: bundleHash(bundle) };
+}
+
+function baseBundle() {
+  const sanitized = sanitizeEvidence([
+    { type: "counts", headSha: H, tests: 5, failures: 0, errors: 0, skipped: 0, durationMs: 1200 },
+    {
+      type: "test_assertions", class: "http_browser", suiteId: "i18n-render", headSha: H, alias: "syn-tenant01",
+      durationMs: 900, assertions: [{ name: "rtl_dir", result: "passed", status: 200 }, { name: "key_rendered", result: "passed" }],
+    },
+  ]);
+  assert.deepEqual(sanitized.rejected, []);
+  return seal({
+    schema: "osarh.staging-evidence.v1",
+    candidate: { ...tuple, baseRef: "production" },
+    implementation: "fixture:impl",
+    ci: ["fixture:ci"],
+    reviews: ["fixture:sec", "fixture:acp"],
+    tests: ["fixture:unit", "fixture:browser", "fixture:negative"],
+    staging: { branchTipSha: H, deployRun: { runId: "123", headSha: H }, attestationRef: "staging-att-1" },
+    isolation: { attestationRef: "isolation-att-1" },
+    artifacts: sanitized.artifacts,
+    sanitization: sanitized.receipt,
+  });
+}
+
+// Builds a fixture, applies a change and returns the evaluation.
+async function evaluate({ pr = basePr(), bundle = baseBundle(), receipts = baseReceipts(), trusted, ledger, change } = {}) {
+  const fixture = { pr, bundle, receipts };
+  if (change) change(fixture);
+  return evaluateStagingApproval(policy, fixture.pr, fixture.bundle, trusted ?? sources(fixture.receipts), ledger);
+}
+
+async function refusedWith(expected, options) {
+  const outcome = await evaluate(options);
+  assert.equal(outcome.decision, "refused", JSON.stringify(outcome.reasons));
+  assert.deepEqual(outcome.reasons, expected);
+  return outcome;
+}
+
+test("1 stale head refuses with stale_head", async () => {
+  await refusedWith(["stale_head"], { change: (f) => { f.pr.headSha = J; } });
+});
+
+test("2 base moved refuses with base_mismatch", async () => {
+  await refusedWith(["base_mismatch"], { change: (f) => { f.pr.baseSha = B2; } });
+});
+
+test("3 B1 to B2 receipt replay refuses with receipt_tuple_mismatch", async () => {
+  // The candidate is re-bound to base B2 and the bundle rehashed, but the
+  // resolved receipts still carry base B1.
+  // Receipts bound to another tuple are not counted, so the classes and CI
+  // they would have covered are also reported missing.
+  const outcome = await evaluate({
+    change: (f) => {
+      f.pr.baseSha = B2;
+      f.bundle = seal({ ...f.bundle, candidate: { ...f.bundle.candidate, baseSha: B2 }, bundleHash: undefined });
+    },
+  });
+  assert.equal(outcome.decision, "refused");
+  assert.ok(outcome.reasons.includes("receipt_tuple_mismatch"), JSON.stringify(outcome.reasons));
+  assert.ok(!outcome.reasons.includes("base_mismatch"));
+});
+
+test("4 unrelated or older staging SHA refuses with staging_sha_mismatch", async () => {
+  for (const staging of [
+    { branchTipSha: J, deployRun: { runId: "123", headSha: J }, attestationRef: "staging-att-1" },
+    { branchTipSha: H, deployRun: { runId: "99", headSha: J }, attestationRef: "staging-att-1" },
+  ]) {
+    await refusedWith(["staging_sha_mismatch"], { change: (f) => { f.bundle = seal({ ...f.bundle, staging }); } });
+  }
+});
+
+test("5 later deploy or generation change during the interval refuses with staging_interval_unproven", async () => {
+  const receipts = baseReceipts();
+  const changed = sources(receipts);
+  const original = changed.staging.resolve;
+  changed.staging.resolve = async (ref) => ({ ...(await original(ref)), generationAfter: 42 });
+  await refusedWith(["staging_interval_unproven"], { trusted: changed, receipts });
+  // A redeploy after the attested interval, seen by the live generation read.
+  const redeployed = sources(receipts);
+  redeployed.staging.currentGeneration = async () => 42;
+  await refusedWith(["staging_interval_unproven"], { trusted: redeployed, receipts });
+  // A staging test that ran outside the attested interval.
+  await refusedWith(["staging_interval_unproven"], {
+    change: (f) => { f.receipts.browser.startedAt = "2026-12-13T09:59:59Z"; },
+  });
+  // No interval contract at all (H-2 open).
+  await refusedWith(["staging_interval_unproven"], {
+    trusted: { ...sources(baseReceipts()), staging: undefined },
+  });
+});
+
+test("6 Actions run for H that deployed J refuses with staging_interval_unproven", async () => {
+  const receipts = baseReceipts();
+  const changed = sources(receipts);
+  const original = changed.staging.resolve;
+  changed.staging.resolve = async (ref) => ({ ...(await original(ref)), components: { app: J, assets: J, workers: J } });
+  await refusedWith(["staging_interval_unproven"], { trusted: changed, receipts });
+  changed.staging.resolve = async (ref) => ({ ...(await original(ref)), components: { app: H, assets: J, workers: H } });
+  await refusedWith(["staging_interval_unproven"], { trusted: changed, receipts });
+});
+
+test("7 missing class, skipped required case or zero tests refuses with test_class_missing", async () => {
+  await refusedWith(["test_class_missing:negative"], {
+    change: (f) => { f.bundle = seal({ ...f.bundle, tests: ["fixture:unit", "fixture:browser"], bundleHash: undefined }); },
+  });
+  await refusedWith(["test_class_missing:http_browser"], {
+    change: (f) => { f.receipts.browser.skippedCases = ["rtl_dir"]; },
+  });
+  await refusedWith(["test_class_missing:unit"], { change: (f) => { f.receipts.unit.tests = 0; } });
+  await refusedWith(["test_class_missing:unit"], {
+    change: (f) => { f.receipts.unit.executedCases = ["key_parity"]; },
+  });
+  // A browser receipt against a host other than osarh.xyz is not staging evidence.
+  await refusedWith(["test_class_missing:http_browser"], {
+    change: (f) => { f.receipts.browser.targetUrl = "https://localhost/ar"; },
+  });
+});
+
+test("8 mislabelled suiteId refuses with test_class_missing", async () => {
+  await refusedWith(["test_class_missing:negative"], { change: (f) => { f.receipts.negative.suiteId = "smoke"; } });
+});
+
+test("9 failed test refuses with test_failed", async () => {
+  await refusedWith(["test_failed:unit"], { change: (f) => { f.receipts.unit.failedCases = ["placeholder_parity"]; } });
+});
+
+test("10 each high-risk category, including renames into or out of one, refuses with high_risk", () => {
+  const cases = [
+    ["source/app/Http/Middleware/Authenticate.php", "high_risk:auth_permissions"],
+    ["source/database/migrations/2026_01_01_create.php", "high_risk:db_migration"],
+    ["source/Modules/Payment/Services/UrwayGateway.php", "high_risk:billing_payments"],
+    ["source/app/Tenancy/TenantScope.php", "high_risk:tenant_isolation_data"],
+    [".github/workflows/dev.yml", "high_risk:deployment_ci"],
+    ["source/.env.example", "high_risk:credentials_env"],
+    ["source/config/services.php", "high_risk:credentials_env"],
+    ["source/composer.json", "high_risk:dependencies"],
+  ];
+  const lang = { path: "source/lang/ar/messages.php", status: "modified", binary: false, headText: LANG };
+  for (const [path, reason] of cases) {
+    for (const file of [
+      { path, status: "modified", binary: false },
+      { ...lang, status: "renamed", previousPath: path },
+      { path, status: "renamed", previousPath: "source/lang/ar/messages.php", binary: false },
+    ]) {
+      const { refusals } = classifyStagingChange({ filesComplete: true, files: [file] });
+      assert.ok(refusals.includes(reason), `${path} ${file.status} -> ${refusals}`);
+    }
+  }
+});
+
+test("11 executable PHP in a lang file refuses with high_risk:active_content", async () => {
+  for (const headText of [
+    "<?php\nreturn ['a' => env('SECRET')];\n",
+    "<?php\nreturn ['a' => 'x' . $name];\n",
+    "<?php\nsystem('id');\nreturn ['a' => 'b'];\n",
+    "<?php\nreturn ['a' => \"hi $name\"];\n",
+    "<?php\nreturn ['a' => 'b']; ?>\n<script>alert(1)</script>",
+    "<?php\nreturn ['a' => PHP_VERSION];\n",
+    "<?php\nreturn ['a' => fn () => 1];\n",
+  ]) {
+    await refusedWith(["high_risk:active_content"], { change: (f) => { f.pr.files[0].headText = headText; } });
+  }
+  assert.equal(isLiteralPhpArray(LANG), true);
+});
+
+test("12 unknown, binary, deleted or truncated diff refuses with unknown_category", async () => {
+  for (const change of [
+    (f) => { f.pr.filesComplete = false; },
+    (f) => { f.pr.files = [{ path: "source/lang/ar/flag.bin", status: "modified", binary: false }]; },
+    (f) => { f.pr.files[0].binary = true; },
+    (f) => { f.pr.files[0].status = "removed"; },
+    (f) => { delete f.pr.files[0].headText; },
+    (f) => { f.pr.files = []; },
+  ]) {
+    await refusedWith(["unknown_category"], { change });
+  }
+});
+
+test("13 secret, PII, unscanned artifact or scanner error refuses with evidence_not_sanitized", async () => {
+  const withArtifacts = (artifacts, receipt) => (f) => {
+    f.bundle = seal({ ...f.bundle, artifacts, sanitization: receipt ?? f.bundle.sanitization, bundleHash: undefined });
+  };
+  const good = baseBundle();
+  const leaked = (value) => [{ ...good.artifacts[1], alias: value }];
+  for (const [index, change] of [
+    withArtifacts(leaked(["gh", "p_", "abcdefghijklmnopqrstuvwxyz0123"].join(""))),
+    withArtifacts([{ ...good.artifacts[1], assertions: [{ name: "user@example.com", result: "passed" }] }]),
+    withArtifacts([{ ...good.artifacts[0], note: "free text" }]),
+    withArtifacts([...good.artifacts, { type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 1 }]),
+    (f) => { f.bundle = { ...f.bundle, artifacts: [{ ...good.artifacts[0], tests: 10n }] }; },
+    withArtifacts(good.artifacts, { ...good.sanitization, rulesHash: "0".repeat(64) }),
+    (f) => { f.bundle = seal({ ...f.bundle, sanitization: undefined, bundleHash: undefined }); },
+  ].entries()) {
+    const outcome = await evaluate({ change });
+    // A BigInt artifact cannot be scanned or hashed: a scanner error.
+    assert.ok(outcome.reasons.includes("evidence_not_sanitized"), `${index} ${JSON.stringify(outcome.reasons)}`);
+    assert.equal(outcome.decision, "refused");
+  }
+  for (const value of ["+966 55 123 4567", "4111 1111 1111 1111", "محمد", "1234567890", ["AK", "IA", "ABCDEFGHIJKLMNOP"].join("")]) {
+    const result = sanitizeEvidence([{ type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 1, x: value }]);
+    assert.deepEqual(result.artifacts, []);
+  }
+  assert.ok(sanitizeEvidence([{ ...good.artifacts[1], alias: "syn-1234567890" }]).rejected.length > 0);
+});
+
+test("14 changed bundle bytes refuse with bundle_hash_mismatch", async () => {
+  await refusedWith(["bundle_hash_mismatch"], {
+    change: (f) => { f.bundle = { ...f.bundle, staging: { ...f.bundle.staging, deployRun: { runId: "124", headSha: H } } }; },
+  });
+});
+
+test("15 missing isolation attestation refuses with isolation_unproven", async () => {
+  await refusedWith(["isolation_unproven"], { trusted: { ...sources(baseReceipts()), isolation: undefined } });
+  const partial = sources(baseReceipts());
+  partial.isolation = { resolve: async (ref) => ({ ref, generation: 41, coverage: ["outbound", "data"] }) };
+  await refusedWith(["isolation_unproven"], { trusted: partial });
+  const otherGeneration = sources(baseReceipts());
+  const original = otherGeneration.isolation.resolve;
+  otherGeneration.isolation.resolve = async (ref) => ({ ...(await original(ref)), generation: 40 });
+  await refusedWith(["isolation_unproven"], { trusted: otherGeneration });
+});
+
+test("16 CI not clean refuses with ci_not_clean", async () => {
+  for (const change of [
+    (f) => { f.receipts.ci.conclusion = "failure"; },
+    (f) => { f.pr.githubChecks = [{ name: "test", conclusion: "failure" }]; },
+    (f) => { f.pr.requiredGithubChecks = [{ name: "test", appPinned: true }]; },
+    (f) => { f.pr.hasUnresolvedThreads = true; },
+    (f) => { f.bundle = seal({ ...f.bundle, ci: [], bundleHash: undefined }); },
+  ]) {
+    await refusedWith(["ci_not_clean"], { change });
+  }
+});
+
+test("17 missing review refuses with review_missing:<stage>", async () => {
+  await refusedWith(["review_missing:independent"], {
+    change: (f) => { f.bundle = seal({ ...f.bundle, reviews: ["fixture:acp"], bundleHash: undefined }); },
+  });
+  await refusedWith(["review_missing:claude_acp"], { change: (f) => { f.receipts.acp.outcome = "changes_requested"; } });
+  await refusedWith(["review_missing:independent"], { change: (f) => { f.receipts.sec.actorId = "someone-else"; } });
+});
+
+test("18 review on an older SHA after a new commit refuses with review_stale_sha", async () => {
+  await refusedWith(["review_stale_sha"], { change: (f) => { f.receipts.sec.tuple.headSha = J; } });
+});
+
+test("19 reviewer sharing a provider with any contributor refuses with review_provider_not_independent", async () => {
+  await refusedWith(["review_provider_not_independent"], {
+    change: (f) => { f.receipts.impl.contributors.push({ actorId: "codex-worker", provider: "openai" }); },
+  });
+  await refusedWith(["review_provider_not_independent"], {
+    change: (f) => { f.receipts.impl.contributors = [{ actorId: "tech-lead", provider: "openai" }]; },
+  });
+  await refusedWith(["review_provider_not_independent"], {
+    change: (f) => { f.receipts.impl.contributors = [{ actorId: "worker", provider: "claude" }]; },
+  });
+  await refusedWith(["review_provider_not_independent"], {
+    change: (f) => { f.bundle = seal({ ...f.bundle, implementation: undefined, bundleHash: undefined }); },
+  });
+});
+
+test("20 revoked review refuses with review_revoked", async () => {
+  for (const outcome of ["revoked", "dismissed"]) {
+    await refusedWith(["review_revoked"], { change: (f) => { f.receipts.sec.outcome = outcome; } });
+  }
+});
+
+test("21 receipt from another repository, company or task refuses with receipt_unverifiable", async () => {
+  for (const change of [
+    (f) => { f.receipts.unit.scope.repository = "osarh-admin/osarh-app"; },
+    (f) => { f.receipts.unit.scope.companyId = "company-2"; },
+    (f) => { f.receipts.unit.scope.issueId = "issue-9"; },
+    (f) => { f.receipts.unit.ref = "fixture:other"; },
+    (f) => { f.receipts.unit.kind = "review"; },
+    (f) => { f.bundle = seal({ ...f.bundle, tests: [...f.bundle.tests, "fixture:missing"], bundleHash: undefined }); },
+    (f) => { f.bundle = seal({ ...f.bundle, ci: ["unknown:1"], bundleHash: undefined }); },
+  ]) {
+    const outcome = await evaluate({ change });
+    assert.equal(outcome.decision, "refused");
+    assert.ok(outcome.reasons.includes("receipt_unverifiable"), JSON.stringify(outcome.reasons));
+  }
+  // A bundle that embeds a receipt body instead of a reference is never read.
+  const embedded = await evaluate({
+    change: (f) => { f.bundle = seal({ ...f.bundle, ci: [f.receipts.ci], bundleHash: undefined }); },
+  });
+  assert.deepEqual(embedded.reasons, ["ci_not_clean", "receipt_unverifiable"]);
+});
+
+test("22 duplicate input returns the stored outcome and adds no entry", async () => {
+  const ledger = createMemoryLedger();
+  const first = await evaluate({ ledger });
+  assert.equal(first.decision, "would_grant_dry_run");
+  const second = await evaluate({ ledger });
+  assert.equal(second.decision, "duplicate_input");
+  assert.deepEqual(second.reasons, ["duplicate_input"]);
+  assert.equal(second.storedOutcome.status, "would_grant_dry_run");
+  assert.equal(second.storedOutcome.inputsHash, first.inputsHash);
+  // One pending marker and one outcome from the first attempt; nothing more.
+  const { entries } = await ledger.read(first.gateIdentity);
+  assert.deepEqual(entries.map((entry) => entry.status), ["pending", "would_grant_dry_run"]);
+});
+
+test("23 two concurrent grants leave exactly one granted entry; the loser returns the winner", async () => {
+  for (const sameInputs of [true, false]) {
+    const ledger = createMemoryLedger();
+    const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
+    let evaluations = 0;
+    const attempt = (inputsHash) => recordAttempt(ledger, identity, { inputsHash, policyVersion: "v1" }, async () => {
+      evaluations += 1;
+      await new Promise((resolve) => setImmediate(resolve));
+      return { status: "granted", reasons: [] };
+    });
+    const [a, b] = await Promise.all([attempt("in-1"), attempt(sameInputs ? "in-1" : "in-2")]);
+    const { entries } = await ledger.read(identity);
+    assert.equal(entries.filter((entry) => entry.status === "granted").length, 1);
+    const granted = entries.find((entry) => entry.status === "granted");
+    assert.deepEqual([a.entry.status, b.entry.status], ["granted", "granted"]);
+    assert.equal(a.entry.inputsHash, granted.inputsHash);
+    assert.equal(b.entry.inputsHash, granted.inputsHash);
+    assert.ok(evaluations >= 1);
+  }
+});
+
+test("24 a policy-version change on a granted identity never grants twice", async () => {
+  const ledger = createMemoryLedger();
+  const identity = gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" });
+  const grant = (policyVersion, inputsHash) => recordAttempt(ledger, identity, { policyVersion, inputsHash },
+    async () => ({ status: "granted", reasons: [] }));
+  assert.equal((await grant("v1", "in-1")).entry.status, "granted");
+  const second = await grant("v2", "in-2");
+  assert.equal(second.entry.status, "refused");
+  assert.deepEqual(second.entry.reasons, ["already_granted"]);
+  await invalidate(ledger, identity, "head_moved", "2026-12-13T12:00:00Z");
+  const third = await grant("v3", "in-3");
+  assert.deepEqual(third.entry.reasons, ["invalidated"]);
+  const { entries } = await ledger.read(identity);
+  assert.equal(entries.filter((entry) => entry.status === "granted").length, 1);
+  // A policy version is an attribute, not part of the identity.
+  assert.equal(identity, gateIdentity({ companyId, repository, prNumber: 7, baseRef: "production", headSha: H, baseSha: B1, gate: "g" }));
+  assert.equal(identity.length, 64);
+});
+
+test("25 head, base, force-push, revoked review or staging change between record and use refuses with stale_at_use", async () => {
+  const receipts = baseReceipts();
+  const decision = await evaluate({ receipts });
+  assert.equal(decision.decision, "would_grant_dry_run");
+  const bundle = baseBundle();
+  const atUse = (pr, trusted) => verifyStagingDecisionAtUse(policy, decision, pr, bundle, trusted ?? sources(receipts));
+  assert.deepEqual(await atUse(basePr()), { gate: "internal_low_risk_staging", decision: "current", reasons: [] });
+  const stale = { gate: "internal_low_risk_staging", decision: "refused", reasons: ["stale_at_use"] };
+  assert.deepEqual(await atUse({ ...basePr(), headSha: J }), stale);
+  assert.deepEqual(await atUse({ ...basePr(), baseSha: B2 }), stale);
+  // Force-push or rebase to a new head with the same tree.
+  assert.deepEqual(await atUse({ ...basePr(), headSha: J, treeSha: TREE }), stale);
+  const revoked = structuredClone(receipts);
+  revoked.sec.outcome = "revoked";
+  assert.deepEqual(await atUse(basePr(), sources(revoked)), stale);
+  const moved = sources(receipts);
+  moved.staging.currentGeneration = async () => 42;
+  assert.deepEqual(await atUse(basePr(), moved), stale);
+  const unreadable = sources(receipts);
+  unreadable.receipts.fixture.resolve = async () => { throw new Error("read failed"); };
+  assert.deepEqual(await atUse(basePr(), unreadable), stale);
+  assert.deepEqual(await verifyStagingDecisionAtUse({ ...policy, policyVersion: "staging-v2" }, decision, basePr(), bundle, sources(receipts)), stale);
+});
+
+test("26 the staging path never returns any admin_* state", async () => {
+  const outcomes = [
+    await evaluate(),
+    await evaluate({ change: (f) => { f.pr.headSha = J; } }),
+    await evaluate({ change: (f) => { f.pr.files = [{ path: "docs/guide.md", status: "modified", binary: false, documentPatchSafe: true }]; } }),
+    await evaluate({ change: (f) => { f.pr.files[0].path = "source/app/Http/Controllers/HomeController.php"; } }),
+    await evaluateStagingApproval({ ...policy, mode: "disabled" }, basePr(), baseBundle(), sources(baseReceipts())),
+    await evaluate({ change: (f) => { f.pr.baseRef = "osarh-staging"; } }),
+    await evaluate({ ledger: createMemoryLedger() }),
+  ];
+  for (const outcome of outcomes) {
+    assert.ok(!/^admin/i.test(outcome.decision), outcome.decision);
+    assert.ok(!JSON.stringify(outcome).includes("admin_"));
+  }
+  for (const file of ["staging-approval.mjs", "staging-classify.mjs", "staging-ledger.mjs", "staging-sanitize.mjs", "staging-sources.mjs"]) {
+    const source = await readFile(new URL(file, import.meta.url), "utf8");
+    assert.ok(!source.includes("admin_"), `${file} mentions an admin state`);
+    // No write verbs on any GitHub request.
+    assert.ok(!/--method",\s*"(?:POST|PUT|PATCH|DELETE)/.test(source), `${file} has a write call`);
+  }
+});
+
+test("27 a docs-only PR is not_applicable_no_runtime_change, never a grant", async () => {
+  const outcome = await evaluate({
+    change: (f) => {
+      f.pr.files = [{ path: "docs/guide.md", status: "modified", binary: false, documentPatchSafe: true }];
+    },
+  });
+  assert.equal(outcome.decision, "not_applicable_no_runtime_change");
+  assert.deepEqual(outcome.reasons, []);
+  await refusedWith(["high_risk:active_content"], {
+    change: (f) => { f.pr.files = [{ path: "docs/guide.md", status: "modified", binary: false, documentPatchSafe: false }]; },
+  });
+  await refusedWith(["unknown_category"], {
+    change: (f) => { f.pr.files = [{ path: "source/resources/notes.md", status: "modified", binary: false, documentPatchSafe: true }]; },
+  });
+});
+
+test("28 one all-holds fixture yields would_grant_dry_run", async () => {
+  const outcome = await evaluate();
+  assert.equal(outcome.decision, "would_grant_dry_run");
+  assert.deepEqual(outcome.reasons, []);
+  assert.deepEqual(outcome.requiredClasses, ["unit", "http_browser", "negative"]);
+  assert.deepEqual(outcome.tuple, tuple);
+  assert.match(outcome.inputsHash, /^[a-f\d]{64}$/);
+  // JSON lang files are eligible when every value is a string literal.
+  const json = await evaluate({
+    change: (f) => {
+      f.pr.files.push({ path: "source/lang/en.json", status: "modified", binary: false, headText: '{"a":"b","c":{"d":"e"}}' });
+    },
+  });
+  assert.equal(json.decision, "would_grant_dry_run");
+  await refusedWith(["high_risk:active_content"], {
+    change: (f) => { f.pr.files = [{ path: "source/lang/en.json", status: "modified", binary: false, headText: '{"a":1}' }]; },
+  });
+});
+
+test("disabled is the default and internal_record is not implemented", async () => {
+  const { mode: _mode, ...rest } = policy;
+  const disabled = validateStagingPolicy(rest);
+  assert.equal(disabled.mode, "disabled");
+  const outcome = await evaluateStagingApproval(disabled, basePr(), baseBundle(), sources(baseReceipts()));
+  assert.deepEqual([outcome.decision, outcome.reasons], ["disabled", ["policy_disabled"]]);
+  assert.throws(() => validateStagingPolicy({ ...policy, mode: "internal_record" }), /U-6/);
+  assert.throws(() => validateStagingPolicy({ ...policy, targets: [{ ...policy.targets[0], reviewStages: [{ ...policy.targets[0].reviewStages[1] }] }] }));
+});
+
+test("real trusted sources cannot bind base and are excluded (U-3)", async () => {
+  const requests = [];
+  const github = githubChecksSource({
+    repository,
+    request: async (args) => {
+      requests.push(args);
+      return { id: 151220190715, name: "test", head_sha: H, status: "completed", conclusion: "success", app: { slug: "github-actions" },
+        pull_requests: [{ number: 7, head: { sha: H }, base: { sha: B1 } }] };
+    },
+  });
+  const review = paperclipReviewSource({
+    companyId,
+    getJson: async (path) => (path.endsWith("/runs")
+      ? [{ runId: "run-1", agentId: "security-reviewer", usageJson: { provider: "openai" } }]
+      : { id: "issue-1", companyId, executionPolicy: { stages: [{ id: "stage-1" }] }, executionState: { completedStageIds: ["stage-1"] } }),
+  });
+  const runner = runnerJobSource({ companyId, readJob: async (id) => ({ id, companyId, status: "succeeded", packetSha256: "0".repeat(64) }) });
+  for (const source of [github, review, runner]) assert.equal(source.bindsBase, false);
+  const resolved = await github.resolve("151220190715");
+  assert.equal(resolved.tuple.headSha, H);
+  assert.equal(resolved.tuple.baseSha, null);
+  assert.equal((await review.resolve("issue-1:stage-1:run-1")).tuple.headSha, null);
+  assert.equal((await runner.resolve("00000000-0000-4000-8000-000000000000")).tuple.headSha, null);
+  assert.ok(requests.every((args) => args.includes("GET")));
+  const scope = { companyId, repository, issueIds: ["issue-1"] };
+  for (const [name, source, id] of [["github_checks", github, "151220190715"], ["paperclip_review", review, "issue-1:stage-1:run-1"],
+    ["runner_job", runner, "00000000-0000-4000-8000-000000000000"]]) {
+    assert.deepEqual(await resolveReceipt({ [name]: source }, `${name}:${id}`, scope), { reason: "receipt_unverifiable" });
+  }
+  // The evaluator therefore refuses any bundle that relies on them.
+  const realOnly = { ...sources(baseReceipts()), receipts: { github_checks: github } };
+  const outcome = await evaluate({ trusted: realOnly });
+  assert.equal(outcome.decision, "refused");
+  assert.ok(outcome.reasons.includes("receipt_unverifiable"));
+});
+
+test("sanitizer binds the scan receipt to the sanitized bytes", () => {
+  const first = sanitizeEvidence([{ type: "counts", headSha: H, tests: 1, failures: 0, errors: 0, skipped: 0, durationMs: 5 }]);
+  assert.equal(first.receipt.rulesHash, RULES_HASH);
+  assert.equal(first.receipt.findings, 0);
+  assert.equal(first.receipt.inputSha256.length, 1);
+  const rejected = sanitizeEvidence([{ type: "screenshot", png: "..." }, { type: "counts", headSha: H }]);
+  assert.deepEqual(rejected.artifacts, []);
+  assert.deepEqual(rejected.rejected, ["field_not_allowlisted", "field_not_allowlisted"]);
+});
