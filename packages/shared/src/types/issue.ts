@@ -907,6 +907,11 @@ export interface IssueExecutionState {
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
   returnAssignee: IssueExecutionStagePrincipal | null;
+  /**
+   * Earlier authors of this review cycle, replaced as returnAssignee by a
+   * reassignment while changes were requested (H2). Never a reviewer of it.
+   */
+  priorAuthors?: IssueExecutionStagePrincipal[];
   reviewRequest: IssueReviewRequest | null;
   sourceReviewCapture?: IssueSourceReviewCapture | null;
   candidate?: IssueReviewCandidate | null;

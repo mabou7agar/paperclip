@@ -11,6 +11,7 @@ import type {
   IssueMonitorScheduledBy,
   IssueReviewAssessment,
   IssueReviewedCandidate,
+  IssueStageCoverage,
 } from "@paperclipai/shared";
 import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
@@ -583,10 +584,11 @@ function selectStageParticipant(
   stage: IssueExecutionStage,
   opts?: {
     preferred?: IssueExecutionStagePrincipal | null;
-    exclude?: IssueExecutionStagePrincipal | null;
+    exclude?: readonly (IssueExecutionStagePrincipal | null | undefined)[];
   },
 ): IssueExecutionStagePrincipal | null {
-  const participants = stage.participants.filter((participant) => !principalsEqual(participant, opts?.exclude ?? null));
+  const participants = stage.participants.filter((participant) =>
+    !(opts?.exclude ?? []).some((excluded) => principalsEqual(participant, excluded ?? null)));
   if (participants.length === 0) return null;
   if (opts?.preferred) {
     const preferred = participants.find((participant) => principalsEqual(participant, opts.preferred ?? null));
@@ -599,6 +601,33 @@ function selectStageParticipant(
 function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecutionStagePrincipal | null): boolean {
   if (!participant) return false;
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
+}
+
+/** Everyone who authored this review cycle (H2): never a reviewer of it. */
+function cycleAuthors(state: IssueExecutionState | null, author: IssueExecutionStagePrincipal | null = state?.returnAssignee ?? null) {
+  return [author, ...(state?.priorAuthors ?? [])];
+}
+
+/**
+ * H2: an authorized reassignment while changes are requested makes the new
+ * assignee the author. The replaced author stays excluded from review for the
+ * rest of the cycle, and no stage keeps an approval the new author gave.
+ */
+function rebindChangesRequestedAuthor(state: IssueExecutionState, author: IssueExecutionStagePrincipal): IssueExecutionState {
+  const priorAuthors = cycleAuthors(state).filter((prior): prior is IssueExecutionStagePrincipal => Boolean(prior) &&
+    !principalsEqual(prior, author))
+    .filter((prior, index, all) => all.findIndex((other) => principalsEqual(other, prior)) === index);
+  const byAuthor = (coverage: IssueStageCoverage) => author.type === "agent"
+    ? coverage.actorAgentId === author.agentId
+    : coverage.actorUserId === author.userId;
+  return {
+    ...state,
+    returnAssignee: author,
+    priorAuthors,
+    ...(state.stageCoverage
+      ? { stageCoverage: Object.fromEntries(Object.entries(state.stageCoverage).filter(([, coverage]) => !byAuthor(coverage))) }
+      : {}),
+  };
 }
 
 function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
@@ -618,6 +647,7 @@ function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
 function carryTaskScopedReviewState(previous: IssueExecutionState | null) {
   return {
     returnAssignee: previous?.returnAssignee ?? null,
+    ...(previous?.priorAuthors?.length ? { priorAuthors: previous.priorAuthors } : {}),
     changesRequestedCount: previous?.changesRequestedCount ?? 0,
     ...(previous?.candidate !== undefined ? { candidate: previous.candidate } : {}),
     ...(previous?.stageCoverage !== undefined ? { stageCoverage: previous.stageCoverage } : {}),
@@ -816,10 +846,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     const configuredParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
-        exclude: existingState?.returnAssignee ?? null,
+        exclude: cycleAuthors(existingState),
       });
     const activeFallback = configuredParticipant ? null : selectReviewFallbackParticipant({ stage: activeStage,
-      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [existingState?.returnAssignee, actor] });
+      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [...cycleAuthors(existingState), actor] });
     const currentParticipant = configuredParticipant ?? activeFallback;
     if (!currentParticipant) {
       throw noEligibleParticipant(activeStage);
@@ -877,7 +907,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     if (!escalatedHold && !fallbackHeld && !stageHasParticipant(activeStage, currentParticipant)) {
       const participant = selectStageParticipant(activeStage, {
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
-        exclude: existingState?.returnAssignee ?? null,
+        exclude: cycleAuthors(existingState),
       });
       if (!participant) {
         clearExecutionStatePatch({
@@ -942,10 +972,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
 
         const configuredNextParticipant = selectStageParticipant(nextStage, {
           preferred: explicitAssignee,
-          exclude: existingState?.returnAssignee ?? null,
+          exclude: cycleAuthors(existingState),
         });
         const nextFallback = configuredNextParticipant ? null : selectReviewFallbackParticipant({ stage: nextStage,
-          fallbackAgentId: input.fallbackReviewerAgentId, exclude: [existingState?.returnAssignee, actor] });
+          fallbackAgentId: input.fallbackReviewerAgentId, exclude: [...cycleAuthors(existingState), actor] });
         const participant = configuredNextParticipant ?? nextFallback;
         if (!participant) {
           throw noEligibleParticipant(nextStage);
@@ -1027,7 +1057,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             !existingState.reviewEscalationAgentUsed &&
             !stageHasParticipant(activeStage, escalationAgent) &&
             !principalsEqual(escalationAgent, actor) &&
-            !principalsEqual(escalationAgent, existingState.returnAssignee)) {
+            !cycleAuthors(existingState).some((author) => principalsEqual(escalationAgent, author))) {
           // Rounds exhausted: the named agent gets one decision before the human.
           buildPendingStagePatch({
             patch,
@@ -1074,7 +1104,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // An escalation target is not the stage's reviewer. Once it has decided,
         // the next round belongs to a configured reviewer again.
         const nextReviewer = stageHasParticipant(activeStage, currentParticipant) ? undefined
-          : { participant: selectStageParticipant(activeStage, { exclude: existingState.returnAssignee }) };
+          : { participant: selectStageParticipant(activeStage, { exclude: cycleAuthors(existingState) }) };
         patch.executionState = buildChangesRequestedState(
           actorIsHuman && reviewState.reviewEscalationAgentUsed ? { ...reviewState, reviewEscalationAgentUsed: false } : reviewState,
           activeStage, nextRounds, nextReviewer);
@@ -1154,6 +1184,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     requestedStatus === "done" ||
     requestedStatus === "in_review";
 
+  // H2: reassigning a task whose changes were requested hands the work to a
+  // new author, so the submitter check and reviewer exclusion follow it. The
+  // caller authorizes the assignment. With a submit, the assignee names the
+  // preferred reviewer instead, so the author is not rebound there.
+  if (existingState?.status === CHANGES_REQUESTED_STATUS && !shouldStartWorkflow && explicitAssignee &&
+      !principalsEqual(explicitAssignee, existingState.returnAssignee)) {
+    patch.executionState = rebindChangesRequestedAuthor(existingState, explicitAssignee);
+  }
+
   if (!shouldStartWorkflow || input.policy.stages.length === 0) {
     return { patch };
   }
@@ -1172,6 +1211,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   }
 
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
+  const authors = cycleAuthors(existingState, returnAssignee);
   // A declared candidate is a request from the author, never from a reviewer.
   if (submission && !input.allowBoardOverride && !principalsEqual(actor, returnAssignee)) {
     throw unprocessable("Only the author of the work under review can name its candidate.", {
@@ -1226,9 +1266,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       ? explicitAssignee ?? existingState.currentParticipant ?? null
       : explicitAssignee;
   const selectSubmitParticipant = (stage: IssueExecutionStage) => {
-    const configured = selectStageParticipant(stage, { preferred: preferredParticipant(stage), exclude: returnAssignee });
+    const configured = selectStageParticipant(stage, { preferred: preferredParticipant(stage), exclude: authors });
     const fallback = configured ? null : selectReviewFallbackParticipant({ stage,
-      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [returnAssignee, actor] });
+      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [...authors, actor] });
     return { participant: configured ?? fallback, fallback };
   };
   // Q4 and A3 option 1: a stage whose only participant is the author is never

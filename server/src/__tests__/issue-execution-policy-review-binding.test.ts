@@ -546,4 +546,99 @@ describe("R-1 candidate binding and coverage", () => {
       expect(canonicalRepositoryId(value)).toBeNull();
     }
   });
+
+  describe("H2: a reassignment while changes are requested hands the work to the new author", () => {
+    const newCoderAgentId = "66666666-6666-4666-8666-666666666666";
+    const leadUser: Actor = { userId: ownerUserId };
+
+    /** An ordinary assignee-only PATCH by the lead (the route authorizes it). */
+    function reassign(issue: Issue, agentId: string, status?: string) {
+      const result = applyIssueExecutionPolicyTransition({ issue, policy: issue.executionPolicy, previousPolicy: issue.executionPolicy,
+        requestedStatus: status, requestedAssigneePatch: { assigneeAgentId: agentId, assigneeUserId: null }, actor: leadUser });
+      return { result, issue: { ...issue, assigneeAgentId: agentId, assigneeUserId: null, ...(status ? { status } : {}),
+        ...(result.patch.executionState !== undefined ? { executionState: parseIssueExecutionState(result.patch.executionState) } : {}) } };
+    }
+    const submitAs = (issue: Issue, agentId: string, submission: CandidateSubmission | null = declared(SHA2), fallback?: string) =>
+      step(issue, { status: "in_review", actor: { agentId }, submission, fallbackReviewerAgentId: fallback });
+    const changesRequested = (policy = threeStagePolicy()) => requestChangesAs(atApproval(policy), { userId: ctoUserId }).issue;
+
+    it("(a) the reassigned author resubmits a named candidate; the old author's submit is refused", () => {
+      const policy = threeStagePolicy();
+      const { issue: reassigned } = reassign(changesRequested(policy), newCoderAgentId);
+      expect(reassigned.executionState).toMatchObject({ status: "changes_requested",
+        returnAssignee: { type: "agent", agentId: newCoderAgentId }, priorAuthors: [{ type: "agent", agentId: coderAgentId }] });
+
+      expect(thrown(() => submitAs(reassigned, coderAgentId))).toMatchObject({ status: 422, details: { code: "candidate_submitter_invalid" } });
+
+      const { issue: resubmitted } = submitAs(reassigned, newCoderAgentId);
+      expect(resubmitted.executionState).toMatchObject({ status: "pending", currentStageId: policy.stages[0].id,
+        candidate: { generation: 2, sha: SHA2, setByAgentId: newCoderAgentId }, returnAssignee: { agentId: newCoderAgentId } });
+      expect(resubmitted.assigneeAgentId).toBe(qaAgentId);
+    });
+
+    it("(b) without capture, the new author's unnamed submit keeps the existing candidate_required refusal", () => {
+      const { issue: reassigned } = reassign(changesRequested(), newCoderAgentId);
+      expect(thrown(() => submitAs(reassigned, newCoderAgentId, null))).toMatchObject({ status: 422, details: { code: "candidate_required" } });
+    });
+
+    it("the previous author is excluded from every stage and from the fallback for the rest of the cycle", () => {
+      // The old author is also a configured reviewer of A, listed first.
+      const policy = normalizeIssueExecutionPolicy({ stages: [
+        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }, { type: "agent", agentId: qaAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ] })!;
+      const [A, B] = policy.stages;
+      let issue = step(draft(policy), { status: "in_review", actor: { agentId: coderAgentId }, submission: declared(SHA1),
+        fallbackReviewerAgentId: fallbackAgentId }).issue;
+      expect(issue.assigneeAgentId).toBe(qaAgentId);
+      issue = requestChangesAs(issue, { agentId: qaAgentId }).issue;
+      issue = reassign(issue, newCoderAgentId).issue;
+      // Stage B's only participant is the old author: refused without a fallback, and the old author is never one.
+      expect(thrown(() => submitAs(issue, newCoderAgentId))).toMatchObject({ details: { code: "no_eligible_reviewer", stageId: B.id } });
+      expect(thrown(() => submitAs(issue, newCoderAgentId, declared(SHA2), coderAgentId))).toMatchObject({ details: { code: "no_eligible_reviewer", stageId: B.id } });
+      let { issue: next } = submitAs(issue, newCoderAgentId, declared(SHA2), fallbackAgentId);
+      expect(next.executionState).toMatchObject({ currentStageId: A.id, currentParticipant: { agentId: qaAgentId } });
+      next = step(next, { status: "done", actor: { agentId: qaAgentId }, echo: { sha: SHA2 }, fallbackReviewerAgentId: fallbackAgentId }).issue;
+      expect(next.executionState).toMatchObject({ currentStageId: B.id, currentParticipant: { agentId: fallbackAgentId }, reviewFallbackParticipant: true,
+        priorAuthors: [{ agentId: coderAgentId }] });
+    });
+
+    it("the new author loses its approvals of this generation and is excluded from every stage and from the fallback", () => {
+      const policy = threeStagePolicy();
+      const [A, B, C] = policy.stages;
+      // The reviewer of B becomes the author.
+      const { issue: reassigned } = reassign(changesRequested(policy), archAgentId);
+      expect(Object.keys(reassigned.executionState!.stageCoverage!)).toEqual([A.id]);
+      expect(reassigned.executionState!.completedStageIds).toEqual([A.id]);
+      // An unchanged resubmit cannot inherit its own approval of B, or take B as the fallback.
+      expect(thrown(() => submitAs(reassigned, archAgentId, declared(SHA1)))).toMatchObject({ details: { code: "no_eligible_reviewer", stageId: B.id } });
+      expect(thrown(() => submitAs(reassigned, archAgentId, declared(SHA1), archAgentId))).toMatchObject({ details: { code: "no_eligible_reviewer", stageId: B.id } });
+      const { issue: atB } = submitAs(reassigned, archAgentId, declared(SHA1), fallbackAgentId);
+      expect(atB.executionState).toMatchObject({ status: "pending", currentStageId: B.id, currentParticipant: { agentId: fallbackAgentId },
+        candidate: { generation: 1 }, completedStageIds: [A.id] });
+      // A new candidate is a new generation: every stage runs again, none by the new author.
+      let { issue: next } = submitAs(reassigned, archAgentId, declared(SHA2), fallbackAgentId);
+      expect(next.executionState).toMatchObject({ currentStageId: A.id, currentParticipant: { agentId: qaAgentId } });
+      next = step(next, { status: "done", actor: { agentId: qaAgentId }, echo: { sha: SHA2 }, fallbackReviewerAgentId: fallbackAgentId }).issue;
+      expect(next.executionState).toMatchObject({ currentStageId: B.id, currentParticipant: { agentId: fallbackAgentId } });
+      expect(thrown(() => step(next, { status: "done", actor: { agentId: archAgentId }, echo: { sha: SHA2 } })))
+        .toMatchObject({ status: 422 });
+      next = step(next, { status: "done", actor: { agentId: fallbackAgentId }, echo: { sha: SHA2 } }).issue;
+      expect(next.executionState).toMatchObject({ currentStageId: C.id, currentParticipant: { userId: ctoUserId } });
+    });
+
+    it("leaves the author alone when the assignee is unchanged, unassigned, or named on a submit (preferred reviewer)", () => {
+      const issue = changesRequested();
+      expect(reassign(issue, coderAgentId).result.patch.executionState).toBeUndefined();
+      const unassigned = applyIssueExecutionPolicyTransition({ issue, policy: issue.executionPolicy, previousPolicy: issue.executionPolicy,
+        requestedAssigneePatch: { assigneeAgentId: null, assigneeUserId: null }, actor: leadUser });
+      expect(unassigned.patch.executionState).toBeUndefined();
+      const named = applyIssueExecutionPolicyTransition({ issue, policy: issue.executionPolicy, previousPolicy: issue.executionPolicy,
+        requestedStatus: "in_review", requestedAssigneePatch: { assigneeAgentId: archAgentId, assigneeUserId: null },
+        actor: { agentId: coderAgentId }, candidateSubmission: declared(SHA1) });
+      expect(parseIssueExecutionState(named.patch.executionState)).toMatchObject({ returnAssignee: { agentId: coderAgentId } });
+      expect(parseIssueExecutionState(named.patch.executionState)!.priorAuthors).toBeUndefined();
+    });
+  });
 });

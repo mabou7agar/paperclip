@@ -597,6 +597,7 @@ export const issueExecutionStateSchema = z.object({
   currentStageType: z.enum(ISSUE_EXECUTION_STAGE_TYPES).nullable(),
   currentParticipant: issueExecutionStagePrincipalSchema.nullable(),
   returnAssignee: issueExecutionStagePrincipalSchema.nullable(),
+  priorAuthors: z.array(issueExecutionStagePrincipalSchema).optional(),
   reviewRequest: issueReviewRequestSchema.nullable().optional().default(null),
   sourceReviewCapture: z.object({
     schema: z.literal(1), companyId: z.string().guid(), issueId: z.string().guid(),

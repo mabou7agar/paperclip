@@ -67,15 +67,15 @@ function task(executionPolicy: IssueExecutionPolicy, executionState: IssueExecut
  * fallback wrapper (which reads the company default from `db`) and the rebind
  * reuses the fallback it resolved; no fallback is passed in.
  */
-async function submitThroughHandoff(current: ReturnType<typeof task>) {
+async function submitThroughHandoff(current: ReturnType<typeof task>, author = coderAgentId) {
   const input = {
     issue: current, policy: normalizeIssueExecutionPolicy(current.executionPolicy), requestedStatus: "in_review",
-    requestedAssigneePatch: {}, actor: { agentId: coderAgentId, runId: WRITER_RUN_ID }, deferCandidateCapture: true,
+    requestedAssigneePatch: {}, actor: { agentId: author, runId: WRITER_RUN_ID }, deferCandidateCapture: true,
   } as Parameters<typeof applyIssueExecutionPolicyTransition>[0];
   const provisional = await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, current, input);
   expect(provisional.candidateCaptureDeferred).toBe(true);
   return prepareSourceReviewHandoff(db, {
-    task: current, patch: { status: "in_review", ...provisional.patch } as never, agentId: coderAgentId, runId: WRITER_RUN_ID,
+    task: current, patch: { status: "in_review", ...provisional.patch } as never, agentId: author, runId: WRITER_RUN_ID,
     rebindSubmit: (submission: CandidateSubmission, locked) => applyIssueExecutionPolicyTransition({ ...input, issue: locked,
       candidateSubmission: submission, deferCandidateCapture: false,
       fallbackReviewerAgentId: provisional.resolvedFallbackReviewerAgentId ?? input.fallbackReviewerAgentId }).patch,
@@ -467,5 +467,55 @@ describe("R-1 X06: the candidate is captured at the submit boundary, before rout
     const forged = { ...(approve.patch.executionState as IssueExecutionState), stageCoverage: {} };
     await expect(prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch, executionState: forged } as never, agentId: qaAgentId, runId: null }))
       .rejects.toMatchObject({ reason: "frozen_review_receipt_mismatch" });
+  });
+
+  describe("H2: a reassigned author resubmits unnamed on a capture-enabled project", () => {
+    const newCoderAgentId = "66666666-6666-4666-8666-666666666666";
+    const fallbackAgentId = "44444444-4444-4444-8444-444444444444";
+
+    /** The lead reassigns the task while changes are requested (an ordinary PATCH). */
+    function reassign(current: ReturnType<typeof task>, agentId: string) {
+      const executionPolicy = normalizeIssueExecutionPolicy(current.executionPolicy)!;
+      const result = applyIssueExecutionPolicyTransition({ issue: current, policy: executionPolicy,
+        requestedAssigneePatch: { assigneeAgentId: agentId }, actor: { userId: "lead-user" } });
+      return task(executionPolicy, parseIssueExecutionState(result.patch.executionState), { status: "in_progress", assigneeAgentId: agentId });
+    }
+
+    it("the new author's unnamed submit is captured and routed; the old author is refused at the locked rebind", async () => {
+      const executionPolicy = policy();
+      const reassigned = reassign(changesRequestedAtApproval(executionPolicy), newCoderAgentId);
+      expect(parseIssueExecutionState(reassigned.executionState)).toMatchObject({ status: "changes_requested",
+        returnAssignee: { type: "agent", agentId: newCoderAgentId }, priorAuthors: [{ type: "agent", agentId: coderAgentId }] });
+
+      const handoff = await submitThroughHandoff(reassigned, newCoderAgentId);
+      expect(capture.calls).toBe(1);
+      expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+        status: "pending", currentStageId: executionPolicy.stages[0].id,
+        returnAssignee: { type: "agent", agentId: newCoderAgentId }, priorAuthors: [{ type: "agent", agentId: coderAgentId }],
+        candidate: { generation: 2, sha: SHA2, verification: "server_captured", setByAgentId: newCoderAgentId },
+        sourceReviewCapture: { candidateSha: SHA2, participantAgentId: qaAgentId },
+      });
+      expect(handoff!.patch.assigneeAgentId).toBe(qaAgentId);
+
+      await expect(submitThroughHandoff(reassigned, coderAgentId))
+        .rejects.toMatchObject({ status: 422, details: { code: "candidate_submitter_invalid" } });
+    });
+
+    it("a reassigned reviewer loses its approval and never holds a stage: the fallback takes it with the receipt, never the new author", async () => {
+      const executionPolicy = policy();
+      const [A, B] = executionPolicy.stages;
+      // The reviewer of B becomes the author; the same HEAD keeps generation 1.
+      const reassigned = reassign(changesRequestedAtApproval(executionPolicy), archAgentId);
+      expect(Object.keys(parseIssueExecutionState(reassigned.executionState)!.stageCoverage!)).toEqual([A.id]);
+      capture.sha = SHA1;
+      // (The refusal when the new author is itself the fallback is covered in the pure transition suite.)
+      company.fallbackAgentId = fallbackAgentId;
+      const handoff = await submitThroughHandoff(reassigned, archAgentId);
+      expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+        status: "pending", currentStageId: B.id, currentParticipant: { agentId: fallbackAgentId }, reviewFallbackParticipant: true,
+        candidate: { generation: 1, sha: SHA1 }, completedStageIds: [A.id],
+        sourceReviewCapture: { candidateSha: SHA1, stageId: B.id, participantAgentId: fallbackAgentId },
+      });
+    });
   });
 });
