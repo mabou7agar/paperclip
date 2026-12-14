@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyOrphanedActiveWork,
   orphanedActiveWorkFingerprint,
+  upstreamGraphHasCycle,
   type OrphanedActiveWorkFacts,
   type OrphanedActiveWorkParticipant,
 } from "./orphaned-active-work.js";
@@ -169,6 +170,20 @@ describe("T-5 fingerprint", () => {
     expect(fp(facts({ participant: agentParticipant({ agentId: STAGE_AGENT }) }))).not.toBe(fp(base));
     expect(fp(facts({ status: "todo" }))).not.toBe(fp(base));
     expect(fp(facts({ otherExecutionPath: true }))).not.toBe(fp(base));
+  });
+});
+
+describe("F1 upstream cycle detection (blocked issue -> its open blockers)", () => {
+  const graph = (edges: Record<string, string[]>) => new Map(Object.entries(edges));
+  it("finds a cycle that does not pass through the start issue", () => {
+    expect(upstreamGraphHasCycle(graph({ A: ["B"], B: ["C"], C: ["B"] }))).toBe(true);
+    expect(upstreamGraphHasCycle(graph({ A: ["B"], B: ["A"] }))).toBe(true);
+    expect(upstreamGraphHasCycle(graph({ A: ["B"], B: ["C"], C: ["D"], D: ["C"] }))).toBe(true);
+  });
+  it("keeps an acyclic diamond and a chain acyclic", () => {
+    expect(upstreamGraphHasCycle(graph({ A: ["B", "C"], B: ["D"], C: ["D"] }))).toBe(false);
+    expect(upstreamGraphHasCycle(graph({ A: ["B"], B: ["C"] }))).toBe(false);
+    expect(upstreamGraphHasCycle(graph({}))).toBe(false);
   });
 });
 
