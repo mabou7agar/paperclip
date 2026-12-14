@@ -317,6 +317,12 @@ function registerRouteMocks() {
 }
 
 const mockIsFamilyTaskAssignee = vi.hoisted(() => vi.fn(async () => false));
+// R-1: the route resolves a declared candidate's repository from the task's
+// workspaces; this suite mocks the database, so the resolution is a double.
+vi.mock("../services/review-candidate-resolution.js", () => ({
+  resolveReviewCandidateSubmission: async (_db: unknown, _task: unknown, input: { candidateSha?: string | null }) =>
+    input.candidateSha ? { kind: "git_commit", sha: input.candidateSha, repositoryId: "github.com/acme/app", verification: "declared" } : undefined,
+}));
 vi.mock("../services/unblock-owner-wake.js", async () => ({
   ...await vi.importActual<typeof import("../services/unblock-owner-wake.js")>("../services/unblock-owner-wake.js"),
   isFamilyTaskAssignee: mockIsFamilyTaskAssignee,
@@ -2946,6 +2952,8 @@ describe("agent issue mutation checkout ownership", () => {
       id: "88888888-8888-4888-8888-888888888888", type: "review", approvalsNeeded: 1,
       participants: [{ id: "99999999-9999-4999-8999-999999999999", type: "agent", agentId: peerAgentId, userId: null }],
     }] };
+    // R-1: a submit names its candidate.
+    const SUBMIT_REQUEST = { instructions: "Review the change.", candidateSha: "1".repeat(40) };
     const workflowApp = (actor: Record<string, unknown>) => createApp(actor,
       createRunContextDb({}, ownerAgentId, ownerRunId, [], true));
     beforeEach(() => {
@@ -2967,7 +2975,7 @@ describe("agent issue mutation checkout ownership", () => {
         const address = server.address() as { port: number };
         const response = await fetch(`http://127.0.0.1:${address.port}/api/issues/${issueId}`, {
           method: "PATCH", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: "done", comment: "Ready for independent review" }),
+          body: JSON.stringify({ status: "done", comment: "Ready for independent review", reviewRequest: SUBMIT_REQUEST }),
         });
         res = { status: response.status, body: await response.json() as Record<string, unknown> };
       } finally {
@@ -2986,7 +2994,7 @@ describe("agent issue mutation checkout ownership", () => {
     it.each(["edit", "complete", "reclaim"])("fences the outgoing caller's late %s", async kind => {
       const app = workflowApp({ ...ownerActor(), source: "agent_jwt" });
       const submitted = await request(app).patch(`/api/issues/${issueId}`)
-        .send({ status: "done", comment: "Ready for independent review" });
+        .send({ status: "done", comment: "Ready for independent review", reviewRequest: SUBMIT_REQUEST });
       expect(submitted.status, JSON.stringify(submitted.body)).toBe(200);
       mockIssueService.getById.mockResolvedValue(makeIssue(submitted.body));
       mockHeartbeatService.getRun.mockResolvedValue({ ...run, resultJson: { legacyWorkflowHandoffIssueId: issueId } });
@@ -3022,7 +3030,7 @@ describe("agent issue mutation checkout ownership", () => {
           ...(kind === "other_company" ? { companyId: recoveryActionId } : {}),
         });
         const res = await request(workflowApp(actor)).patch(`/api/issues/${issueId}`)
-          .send({ status: "done", comment: "Submit", ...(kind === "explicit_assignee" ? { assigneeAgentId: peerAgentId } : {}) });
+          .send({ status: "done", comment: "Submit", reviewRequest: SUBMIT_REQUEST, ...(kind === "explicit_assignee" ? { assigneeAgentId: peerAgentId } : {}) });
         expect(res.status, JSON.stringify(res.body)).not.toBe(200);
         if (kind === "native") {
           expect(res.status, JSON.stringify(res.body)).toBe(409);

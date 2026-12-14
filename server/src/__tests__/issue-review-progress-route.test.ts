@@ -73,7 +73,10 @@ const support = await getEmbeddedPostgresTestSupport();
       const durable = await issueService(db).getById(issueId);
       expect(durable?.executionState).toEqual(first.body.executionState);
       // The comment producer carries the same fence; it cannot bypass review accounting.
-      const reviewing = await curl({ status: "in_review" }, undefined, "PATCH", `/api/issues/${created.body.id}`);
+      // R-1: the submit names a document revision on this task as its candidate.
+      const document = await curl({ format: "markdown", body: "Reviewed plan" }, undefined, "PUT", `/api/issues/${created.body.id}/documents/plan`);
+      expect(document.status, JSON.stringify(document.body)).toBeLessThan(300);
+      const reviewing = await curl({ status: "in_review", documentRevisionId: document.body.latestRevisionId }, undefined, "PATCH", `/api/issues/${created.body.id}`);
       expect(reviewing.status, JSON.stringify(reviewing.body)).toBe(200);
       const commentApproval = await curl({ body: "## Review: APPROVED\n\nIsolated snapshot contract fixture." }, undefined, "POST", `/api/issues/${created.body.id}/comments`);
       expect(commentApproval.status, JSON.stringify(commentApproval.body)).toBe(201);

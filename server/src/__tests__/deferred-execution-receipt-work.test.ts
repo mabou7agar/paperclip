@@ -168,7 +168,10 @@ describe("deferred receipt durable dispatch", () => {
       executionState: { status: "pending", currentStageId: stageId, currentStageType: type,
         currentStageIndex: 0, currentParticipant: { type: "agent", agentId: f.agent.id, userId: null },
         returnAssignee: null, completedStageIds: [], changesRequestedCount: 0,
-        lastDecisionId: null, lastDecisionOutcome: null, monitor: null, reviewRequest: null },
+        // R-1: the stage reviews a bound candidate.
+        candidate: { generation: 1, kind: "git_commit", sha: "1".repeat(40), repositoryId: "github.com/acme/app", documentRevisionId: null,
+          verification: "declared", captureRef: null, setByAgentId: null, setByUserId: null, setByRunId: null, setAt: "2026-12-01T00:00:00.000Z" },
+        stageCoverage: {}, lastDecisionId: null, lastDecisionOutcome: null, monitor: null, reviewRequest: null },
     }).where(eq(issues.id, f.issue.id));
     const payload = (id: string) => ({ issueId: f.issue.id, executionStage: { stageId: id, stageType: type,
       wakeRole: type === "review" ? "reviewer" : "approver", currentParticipant: { type: "agent", agentId: f.agent.id, userId: null },
@@ -197,7 +200,7 @@ describe("deferred receipt durable dispatch", () => {
     const execute = vi.fn(async (ctx: Parameters<typeof adapter.execute>[0]) => {
       const [issue] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
       const transition = applyIssueExecutionPolicyTransition({ issue, policy: normalizeIssueExecutionPolicy(issue.executionPolicy),
-        requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: f.agent.id }, commentBody: "Accept frozen fixture" });
+        requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: f.agent.id }, reviewedCandidate: { sha: "1".repeat(40) }, commentBody: "Accept frozen fixture" });
       expect(transition.decision?.outcome).toBe("approved");
       await issueService(db).update(issue.id, { status: "done", ...transition.patch,
         actorAgentId: f.agent.id, actorRunId: ctx.runId, companyGuard: f.companyId });

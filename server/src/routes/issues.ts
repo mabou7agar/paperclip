@@ -2122,6 +2122,23 @@ function actorMatchesExecutionParticipant(
 const APPROVAL_NEGATION_REGEX =
   /\b(?:NOT|REJECT(?:ED|ING|S)?|DENY|DENIED|DENYING|BLOCK(?:ED|ING|S)?|CHANGES?\s+REQUESTED)\b/i;
 
+/**
+ * R-1: an approval comment is an echo only when it names the bound candidate
+ * exactly (its full SHA or document revision id). Whole scope only; a delta
+ * review needs the PATCH `reviewedCandidate` field.
+ */
+function reviewedCandidateNamedInComment(state: ParsedExecutionState | null, body: string) {
+  const candidate = state?.candidate;
+  if (!candidate) return null;
+  if (candidate.kind === "git_commit" && candidate.sha && new RegExp(`(^|[^a-f0-9])${candidate.sha}([^a-f0-9]|$)`).test(body)) {
+    return { sha: candidate.sha };
+  }
+  if (candidate.kind === "document_revision" && candidate.documentRevisionId && body.includes(candidate.documentRevisionId)) {
+    return { documentRevisionId: candidate.documentRevisionId };
+  }
+  return null;
+}
+
 function isApprovalReviewComment(body: string) {
   const normalized = body.replace(/\r\n?/g, "\n");
   const headingMatch = normalized.match(/(?:^|\n)##\s*Review:\s*([^\n]*)/i);
@@ -19941,6 +19958,7 @@ export function issueRoutes(
               runId: actor.agentId ? actor.runId ?? null : null,
             },
             commentBody: req.body.body,
+            reviewedCandidate: reviewedCandidateNamedInComment(currentExecutionState, req.body.body),
           });
         } catch (error) {
           const code = error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : null;

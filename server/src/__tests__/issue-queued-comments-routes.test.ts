@@ -432,7 +432,9 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       })();
     }, { once: true });
     const response = await request(app(f.companyId, "queue-owner", { agentId: f.agentId, runId: f.runId }))
-      .patch(`/api/issues/${f.issueId}`).send({ status: "in_review", comment: "Both authorized receipts are saved; CTO acceptance is pending." });
+      .patch(`/api/issues/${f.issueId}`).send({ status: "in_review", comment: "Both authorized receipts are saved; CTO acceptance is pending.",
+        // R-1: a resubmit names its candidate.
+        reviewRequest: { instructions: "Accept the saved receipts.", candidateSha: "1".repeat(40) } });
     expect(response.body).not.toHaveProperty("error");
     expect(response.status).toBe(200);
     const [updated] = await db.select().from(issues).where(eq(issues.id, f.issueId));

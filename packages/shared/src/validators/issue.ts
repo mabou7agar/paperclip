@@ -548,7 +548,7 @@ export const issueReviewCandidateSchema = z.object({
   }).strict().nullable(),
   setByAgentId: z.string().guid().nullable(),
   setByUserId: z.string().min(1).nullable(),
-  setByRunId: z.string().guid().nullable(),
+  setByRunId: z.string().min(1).max(200).nullable(),
   setAt: z.string().datetime(),
   authorProviders: z.array(z.string().min(1).max(120)).max(20).optional(),
 }).strict();
@@ -574,7 +574,7 @@ export const issueStageCoverageSchema = z.object({
   decisionId: z.string().guid(),
   actorAgentId: z.string().guid().nullable(),
   actorUserId: z.string().min(1).nullable(),
-  runId: z.string().guid().nullable(),
+  runId: z.string().min(1).max(200).nullable(),
   at: z.string().datetime(),
 }).strict();
 
