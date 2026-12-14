@@ -50,10 +50,25 @@ export function registerRunDispatchWork(
     },
     next: async () => null,
   });
+  // Use a distinct topic: PostgreSQL notifications omit local hint payloads.
+  // A capacity hold must never signal immediate re-dispatch on another server.
+  let due: number | null = null;
+  const capacity = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunCapacity, {
+    canRun,
+    retryMs: 30_000,
+    onSettled: () => { due ??= Date.now() + 5000; },
+    run: async signal => {
+      if (signal.aborted || due === null || Date.now() < due) return;
+      due = null;
+      scopes.add("*");
+      queue.wake();
+    },
+    next: async () => due,
+  });
   return {
     retries,
-    ready: Promise.all([retries.ready, queue.ready]),
+    ready: Promise.all([retries.ready, queue.ready, capacity.ready]),
     wake() { scopes.add("*"); retries.wake(); queue.wake(); },
-    async stop() { await Promise.all([retries.stop(), queue.stop()]); },
+    async stop() { await Promise.all([retries.stop(), queue.stop(), capacity.stop()]); },
   };
 }

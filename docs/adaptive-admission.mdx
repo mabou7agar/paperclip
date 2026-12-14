@@ -1,0 +1,23 @@
+# Adaptive run admission
+
+Set `PAPERCLIP_ADAPTIVE_ADMISSION=true` on a Linux controller with cgroup v2 and readable procfs. Leave it unset for the existing queue behavior. Use a single controller resource pool per database. Run the same setting on every dispatcher. Drain active work before changing the policy.
+
+Paperclip counts running rows across the pool under a transaction lock. A start needs one CPU and 1 GiB of estimated available memory after reserving two host CPUs, 2 GiB of host memory and 2 GiB within the controller memory limit. Keep existing container limits and per-agent caps. These estimates control starts and cannot cap memory growth after launch. A controller with less than one usable CPU or 1 GiB after reserves cannot admit work.
+
+Missing metrics or unavailable capacity leave the original row queued. A coalesced deadline rechecks outstanding demand without creating a retry run. No new deadline is required after the queue drains. Provider quotas and authorization remain independent.
+
+## Checkout scope
+
+For legacy Claude and Codex local agents on Git-backed projects, new issues get a task-specific Git worktree. A previously bound shared checkout keeps its path and runs exclusively while occupied. New work cannot silently fall back to that checkout. Resolve incompatible branch pins or missing ownership through the existing workspace settings. This protects managed checkout selection. It does not sandbox arbitrary filesystem commands. External providers, native runner environments, explicit fresh recovery, and non-Git tasks retain their existing provisioning rules.
+
+Watch disk usage as worktrees accumulate. Keep normal cleanup and review gates. To roll back, drain work, unset the flag and restart the controller. Keep persisted workspace and session records.
+
+New local Git checkouts use the branch template `task-{{issue.id}}` instead of a configured branch template. Shared legacy bindings require canonical absolute paths so filesystem aliases cannot evade database serialization.
+
+Before enabling, check active Git issues with saved task sessions for a matching execution workspace. A session without an issue binding fails with `task_checkout_unverified` before provider launch. Preserve the existing checkout and uncommitted edits. Verify the original company, issue, repository, branch and path, then use the issue workspace settings to reuse the original execution workspace. If ownership cannot be proven, leave the task held for explicit recovery. Draining the queue alone cannot restore a missing binding. Do not clear sessions or repeat wakes to work around the hold.
+
+## Operating constraints
+
+Use one dispatcher process per controller pool. The capacity budget includes every driver, including remote and native runs, because dispatch and supervision share the controller. The checkout policy alone is driver-specific. Starts less than ten seconds old count against free capacity even if the latest CPU and memory samples still show idle resources. After that, admission uses measured availability plus absolute host and cgroup ceilings. A slow startup can outlast the reservation.
+
+Protected Git issues using `operator_branch` or `agent_default` are held for configuration. Select an isolated workspace before starting a new issue. Preserve existing bindings for ongoing work. A recorded run path is an additional conflict signal only. The authoritative shared checkout must have a canonical persisted binding throughout execution.

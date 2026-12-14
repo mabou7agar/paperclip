@@ -29,6 +29,7 @@ export const DELIVERY_QUEUES = {
   taskWatchdogs: "task-watchdogs",
   staleIssueLocks: "stale-issue-locks",
   scheduledRetryDispatch: "scheduled-retry-dispatch",
+  queuedRunCapacity: "queued-run-capacity",
   queuedRunDispatch: "queued-run-dispatch",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",

@@ -460,3 +460,6 @@ export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
   validateManagedCloudBootstrapPrerequisites({ databaseUrl: url }, process.env);
   return { databaseMode: "postgres", databaseUrl: url, databaseMigrationUrl: migrationUrl };
 }
+
+/** Optional Linux controller policy. The default keeps existing installations unchanged. */
+export const adaptiveAdmissionEnabled = () => process.env.PAPERCLIP_ADAPTIVE_ADMISSION === "true";

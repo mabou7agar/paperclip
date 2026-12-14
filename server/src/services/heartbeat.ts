@@ -1,3 +1,5 @@
+import { adaptiveAdmissionEnabled } from "./heartbeat/admission-capacity.js";
+import { applyCheckoutPolicy, checkoutIssue, verifyTaskCheckout } from "./heartbeat/admission-workspace.js";
 import { phaseRoutingAppliesTo } from "./restricted-agents.js";
 import { NativeCompletionValidationError } from "./native-runtime/completion-validation.js";
 import { taskCompletionReceiptInstruction } from "./task-completion-receipts.js";
@@ -2789,7 +2791,7 @@ export function heartbeatService(
         legacyUseProjectWorkspace:
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
       });
-      const requestedExecutionWorkspaceMode = freshWorkspace?.mode === "fresh_isolated_workspace"
+      const initialMode = freshWorkspace?.mode === "fresh_isolated_workspace"
         ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
         resolvedExecutionWorkspaceMode === "shared_workspace"
           ? "isolated_workspace"
@@ -2828,11 +2830,11 @@ export function heartbeatService(
           executionRoute: phaseRoute?.profile ? { responsibility: phaseRoute.phase, provider: phaseRoute.profile.binding.provider, model: phaseRoute.profile.model } : null },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
-      const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+      const initialWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
         agentConfig: config,
         projectPolicy: projectExecutionWorkspacePolicy,
         issueSettings: issueExecutionWorkspaceSettings,
-        mode: requestedExecutionWorkspaceMode,
+        mode: initialMode,
         legacyUseProjectWorkspace:
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
         adapterConfigOverrides: {
@@ -2853,7 +2855,7 @@ export function heartbeatService(
         localEnvironment,
         resolvedInstanceSettings,
         environmentResolution,
-        effectiveExecutionWorkspaceMode,
+        effectiveExecutionWorkspaceMode: selectedMode,
         executionPolicy,
         selectedEnvironmentId,
         selectedEnvironmentForConfig,
@@ -2867,13 +2869,23 @@ export function heartbeatService(
         task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
           freshWorkspace, hasSelectedWorkspaceSource: Boolean(selectedWorkspaceSource), taskWorkspaceIntent: taskWorkspaceIntentRow?.intent ?? null, responsibleUserId },
         policy: {
-          trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
+          trustPreset, requestedExecutionWorkspaceMode: initialMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
           projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
         },
-        config: { config, sourceWorkspaceConfig, issueAssigneeOverrides },
+        config: { config, sourceWorkspaceConfig: initialWorkspaceConfig, issueAssigneeOverrides },
         services: { executionWorkspacesSvc, environmentsSvc, instanceSettings, findSharedWorkspaceHolder, findExecutionWorkspaceHolder },
       }));
       let nativeChatExpectedCwd = selectedNativeChatExpectedCwd;
+      const protectCheckout = checkoutIssue({
+        enabled: adaptiveAdmissionEnabled(), runtime: run.runtimeMode, adapter: agent.adapterType,
+        driver: selectedEnvironmentForConfig?.driver, git: workspaceProjectContext?.hasGitSource,
+        external: Boolean(externalProvider), fresh: Boolean(freshWorkspace), issueId,
+      });
+      const { config: sourceWorkspaceConfig, mode: effectiveExecutionWorkspaceMode } = protectCheckout
+        ? applyCheckoutPolicy(protectCheckout, agent.companyId, issueContext?.executionWorkspaceId ?? null,
+          boundSourceWorkspace, selectedMode, initialWorkspaceConfig, Boolean(taskSession || explicitResumeSessionDisplayId))
+        : { config: initialWorkspaceConfig, mode: selectedMode };
+      const requestedExecutionWorkspaceMode = protectCheckout ? effectiveExecutionWorkspaceMode : initialMode;
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest },
@@ -2949,7 +2961,7 @@ export function heartbeatService(
         },
         policy: {
           trustPreset,
-          isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
+          isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled || Boolean(protectCheckout),
           effectiveExecutionWorkspaceMode,
           requestedExecutionWorkspaceMode,
           useIsolatedTaskDirectory,
@@ -2992,6 +3004,10 @@ export function heartbeatService(
           appendRunEvent,
         },
       }));
+      if (protectCheckout) {
+        await verifyTaskCheckout(protectCheckout, agent.companyId, issueContext?.executionWorkspaceId ?? null,
+          persistedExecutionWorkspace, executionWorkspace);
+      }
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,
