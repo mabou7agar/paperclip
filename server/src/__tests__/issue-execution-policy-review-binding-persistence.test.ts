@@ -334,6 +334,53 @@ const support = await getEmbeddedPostgresTestSupport();
         expect(await decisionsOf(f.issueId)).toHaveLength(0);
         expect((await read(f.issueId)).executionState).toEqual(snapshot.executionState);
       });
+
+      describe(`SR-834-1: reassignments while changes are requested (${label})`, () => {
+        /** A approved by qa, then B (arch) requested changes: author coder, qa's approval of A on the row. */
+        async function changesRequested() {
+          const f = await pendingReview(guarded);
+          await decide(await read(f.issueId), f.qaId, "done")();
+          await decide(await read(f.issueId), f.archId, "in_progress")();
+          const snapshot = await read(f.issueId);
+          expect(snapshot.executionState).toMatchObject({ status: "changes_requested", returnAssignee: { agentId: f.coderId },
+            stageCoverage: { [f.policy.stages[0].id]: { actorAgentId: f.qaId } } });
+          return { ...f, snapshot };
+        }
+        /** What the PATCH route does for an assignee-only change by the lead. */
+        function reassign(snapshot: Awaited<ReturnType<typeof read>>, agentId: string) {
+          const policy = normalizeIssueExecutionPolicy(snapshot.executionPolicy) as IssueExecutionPolicy;
+          const transition = applyIssueExecutionPolicyTransition({ issue: snapshot, policy, previousPolicy: policy,
+            requestedAssigneePatch: { assigneeAgentId: agentId, assigneeUserId: null }, actor: { userId: "owner-user" } });
+          expect(transition.patch.executionState).toBeDefined();
+          return () => issueService(db).update(snapshot.id, { ...transition.patch, assigneeAgentId: agentId,
+            expectedReviewSnapshot: transition.expectedReviewSnapshot, expectedExecutionFence: transition.executionFence });
+        }
+
+        it("two reassignments computed from the same snapshot: the second conflicts and the first's author history and dropped approval stay", async () => {
+          const f = await changesRequested();
+          const toQa = reassign(f.snapshot, f.qaId);
+          const toExtra = reassign(f.snapshot, f.extraId);
+          await toQa();
+          const afterFirst = await read(f.issueId);
+          expect(afterFirst.executionState).toMatchObject({ returnAssignee: { agentId: f.qaId }, priorAuthors: [{ agentId: f.coderId }], stageCoverage: {} });
+          await expect(toExtra()).rejects.toMatchObject({ status: 409,
+            details: { code: "execution_state_changed", changed: expect.arrayContaining(["authorsKey", "coverageKey"]) } });
+          const after = await read(f.issueId);
+          expect({ assigneeAgentId: after.assigneeAgentId, executionState: after.executionState })
+            .toEqual({ assigneeAgentId: f.qaId, executionState: afterFirst.executionState });
+        });
+
+        it("A→B→A: a reassignment computed before the round trip still conflicts", async () => {
+          const f = await changesRequested();
+          const stale = reassign(f.snapshot, f.extraId);
+          await reassign(f.snapshot, f.qaId)();
+          await reassign(await read(f.issueId), f.coderId)();
+          const roundTrip = await read(f.issueId);
+          expect(roundTrip.executionState).toMatchObject({ returnAssignee: { agentId: f.coderId }, priorAuthors: [{ agentId: f.qaId }], stageCoverage: {} });
+          await expect(stale()).rejects.toMatchObject({ status: 409, details: { code: "execution_state_changed", changed: expect.arrayContaining(["authorsKey"]) } });
+          expect((await read(f.issueId)).executionState).toEqual(roundTrip.executionState);
+        });
+      });
     }
   });
 });

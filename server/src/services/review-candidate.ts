@@ -352,6 +352,13 @@ export type ExecutionFence = {
   lastDecisionId: string | null;
   /** New on every submit, so a cleared and resubmitted review is a different attempt. */
   reviewAttemptId: string | null;
+  /**
+   * SR-834-1: the author and the earlier authors of the cycle, in order. A
+   * reassignment changes them without a decision, so A→B→A is still stale.
+   */
+  authorsKey: string | null;
+  /** The current-generation approvals by stage, which a reassignment can drop without a decision. */
+  coverageKey: string | null;
 };
 
 /** The whole required-stage policy, in order. */
@@ -381,6 +388,10 @@ export function executionFence(input: {
     policyKey: policyStagesKey(input.policy),
     lastDecisionId: input.state?.lastDecisionId ?? null,
     reviewAttemptId: input.state?.reviewAttemptId ?? null,
+    authorsKey: input.state ? JSON.stringify([input.state.returnAssignee, ...(input.state.priorAuthors ?? [])]
+      .map((principal) => principal ? principalKey(principal) : null)) : null,
+    coverageKey: input.state?.stageCoverage ? JSON.stringify(Object.entries(input.state.stageCoverage)
+      .map(([stageId, coverage]) => `${stageId}:${coverage.decisionId}`).sort()) : null,
   };
 }
 
