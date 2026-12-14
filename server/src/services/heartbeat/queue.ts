@@ -1237,6 +1237,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
+        status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
@@ -1297,7 +1298,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return { ownsIssue, blocked: true };
         }
       }
-      return { ownsIssue, blocked: false };
+      const staleParent = context.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON &&
+        context.source === "workspace.finalize" && typeof context.parentCompletionStatusVersion === "number" &&
+        (!ownsIssue || owner?.status !== "in_progress" || owner.statusVersion !== context.parentCompletionStatusVersion);
+      return { ownsIssue, blocked: false, staleParent };
     }
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
       if (!claimedRun || !issueId || !ownsIssue) return;
@@ -1696,6 +1700,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
+            if (issueClaim.staleParent && !lockedRun.startedAt) {
+              const error = "Parent changed before child completion was claimed";
+              const [cancelled] = await claimTx.update(heartbeatRuns).set({
+                status: "cancelled", error, errorCode: "stale_parent_completion", finishedAt: claimedAt, updatedAt: claimedAt,
+              }).where(eq(heartbeatRuns.id, run.id)).returning();
+              if (lockedRun.wakeupRequestId) await claimTx.update(agentWakeupRequests).set({
+                status: "skipped", error, finishedAt: claimedAt,
+              }).where(and(eq(agentWakeupRequests.id, lockedRun.wakeupRequestId),
+                eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId)));
+              return cancelled;
+            }
             if (!await claimRunnerPolicyRecovery(claimTx, lockedRun, loadRunnerPolicyTrust)) return null;
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, () => assertNoExternalOverlap(claimTx, run.companyId, run.agentId));
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
@@ -1707,6 +1722,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
         });
     if (!claimed) return null;
+    if (claimed.status === "cancelled" && claimed.errorCode === "stale_parent_completion") {
+      await releaseIssueExecutionAndPromote(claimed, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      await appendRunEvent(claimed, { eventType: "lifecycle", stream: "system", level: "info", message: claimed.error ?? "Stale parent completion" });
+      return null;
+    }
 
     publishLiveEvent({
       companyId: claimed.companyId,
@@ -3193,8 +3213,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A concrete child-terminal event is consumed once, including after
           // its follow-up finishes. The issue lock fences concurrent delivery.
           // Skipped admission remains eligible when its real blocker changes.
-          if (reason === "issue_children_completed" && opts.idempotencyKey &&
-              readNonEmptyString(enrichedContextSnapshot.completedChildIssueId)) {
+          if (opts.idempotencyKey && (
+            (reason === "issue_children_completed" && readNonEmptyString(enrichedContextSnapshot.completedChildIssueId)) ||
+            (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && enrichedContextSnapshot.source === "workspace.finalize" &&
+              typeof enrichedContextSnapshot.parentCompletionStatusVersion === "number")
+          )) {
             const [delivered] = await tx.select({ id: agentWakeupRequests.id })
               .from(agentWakeupRequests).where(and(
                 eq(agentWakeupRequests.companyId, agent.companyId),
