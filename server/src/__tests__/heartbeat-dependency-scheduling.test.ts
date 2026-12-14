@@ -1008,9 +1008,9 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     return seeded;
   }
 
-  it("keeps deferred board evidence independent of a queued answer", async () => {
+  it.each(["in_progress", "todo"])("keeps deferred board evidence independent of a queued answer on %s", async (status) => {
     const s = await seedQuestionWait();
-    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, s.issueId));
+    await db.update(issues).set({ status }).where(eq(issues.id, s.issueId));
     const commentId = randomUUID();
     await db.insert(issueComments).values({
       id: commentId, companyId: s.companyId, issueId: s.issueId, authorUserId: "responsible-user", body: "New test evidence",
@@ -1038,12 +1038,20 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     await heartbeat.drainActiveRunExecutions();
     expect(answer?.contextSnapshot?.interactionId).toBe(s.interactionId);
     expect(answer?.contextSnapshot?.wakeCommentIds ?? []).not.toContain(commentId);
+    await waitForCondition(async () => {
+      const [row] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id));
+      return row?.status !== "deferred_issue_execution";
+    }, 5000);
+    await heartbeat.drainActiveRunExecutions();
     const [after] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id));
     expect(after?.runId).not.toBe(answer!.id);
-    expect(after?.runId).toBeTruthy();
+    expect(after).toMatchObject({ runId: expect.any(String), status: "completed" });
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, s.companyId));
-    expect(runs.filter(r => r.wakeupRequestId).map(r => [r.status, r.contextSnapshot?.wakeReason])).toHaveLength(2);
-    expect(mockAdapterExecute).toHaveBeenCalledTimes(2);
+    expect(runs.filter(r => r.wakeupRequestId)).toHaveLength(2);
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(status === "todo" ? 1 : 2);
+    expect(runs.find(r => r.id === answer!.id)).toMatchObject(status === "todo"
+      ? { status: "cancelled", errorCode: "issue_not_in_progress", startedAt: null }
+      : { status: "succeeded" });
     expect(runs.find(r => r.id === after?.runId)?.contextSnapshot?.wakeCommentIds).toEqual([commentId]);
   });
 

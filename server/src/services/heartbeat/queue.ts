@@ -1171,13 +1171,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (staleness.outcome === "cancelled" || staleness.outcome === "deferred") {
         applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+        const staleAnswer = staleness.outcome === "cancelled" && staleness.errorCode === "issue_not_in_progress" &&
+          hasInteractionContinuationWakeContext(parseObject(run.contextSnapshot));
         if (staleness.outcome === "cancelled" &&
-            (staleness.errorCode === "issue_assignee_changed" || staleness.errorCode === "issue_interaction_changed")) {
+            (staleAnswer || staleness.errorCode === "issue_assignee_changed" || staleness.errorCode === "issue_interaction_changed")) {
           // This run never entered the executor's cleanup/finally path. Its
           // obsolete owner or review identity can have a saved successor.
           // Promotion still rechecks every current execution gate.
           await releaseIssueExecutionAndPromote(run, {
             suppressImmediateRecovery: true,
+            ...(staleAnswer ? { resumeStrandedQueue: true } : {}),
             deferredPostCommitEffects,
           }).catch(err => {
             // The cancellation transaction retained/notified the durable
