@@ -3,6 +3,8 @@ import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/sha
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { applyIssueExecutionPolicyTransitionWithReviewerFallback } from "../services/review-escalation-agent.ts";
 import {
+  CANDIDATE_REFUSAL_CODES,
+  REVIEW_CANDIDATE_CODES,
   canonicalRepositoryId,
   candidateGenerationFor,
   captureEventKey,
@@ -270,6 +272,21 @@ describe("R-1.1 follow-ups", () => {
     expect(captureEventKey(taskId, third, SHA1)).not.toBe(captureEventKey(taskId, 1, SHA1));
     expect(captureEventKey(taskId, 1, SHA1)).toBe(captureEventKey(taskId, candidateGenerationFor(first, captured(SHA1)), SHA1));
     expect(captureEventKey(taskId, 1, SHA1)).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("R12-3: the candidate-refusal set excludes no_eligible_reviewer and execution_state_changed, and keeps every candidate code", () => {
+    expect(CANDIDATE_REFUSAL_CODES.has("no_eligible_reviewer")).toBe(false);
+    expect(CANDIDATE_REFUSAL_CODES.has("execution_state_changed")).toBe(false);
+    for (const code of ["candidate_required", "candidate_echo_required", "candidate_echo_mismatch", "candidate_frozen", "candidate_submitter_invalid",
+      "candidate_ambiguous", "candidate_repository_unbound", "candidate_repository_required", "candidate_document_invalid", "delta_base_uncovered"]) {
+      expect(CANDIDATE_REFUSAL_CODES.has(code)).toBe(true);
+    }
+    expect(CANDIDATE_REFUSAL_CODES.size).toBe(Object.keys(REVIEW_CANDIDATE_CODES).length - 2);
+    // The one source of no_eligible_reviewer is the submit (A3), which a comment approval and the recovery route reach only through a refusal it now keeps.
+    const policy = normalizeIssueExecutionPolicy({ stages: [{ type: "review", participants: [{ type: "agent", agentId: coderAgentId }] }] })!;
+    const code = thrown(() => submit(draft(policy))).details?.code;
+    expect(code).toBe("no_eligible_reviewer");
+    expect(CANDIDATE_REFUSAL_CODES.has(code)).toBe(false);
   });
 
   it("OP-F10: canonical repository ids agree with the source-memory id for every https URL it accepts, and across URL forms", () => {

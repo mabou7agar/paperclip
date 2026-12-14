@@ -2,7 +2,7 @@ import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import { prepareSourceReviewHandoff, type ReviewSubmitRebind } from "./source-review-handoff.js";
 import { assertExecutionFence, executionFence, type ExecutionFence } from "./review-candidate.js";
-import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
+import { sourceReviewCaptureHold, type NativeSourceReviewOwner } from "./workspace-source-inspection.js";
 import { assertCanCreateProgressReview, assertReviewProgressOwner, assertCanChangeProgressReview, assertReviewProgressStateWrite, assertReviewProgressStateShape, reconcileReviewProgressSnapshot, type ReviewProgressSnapshot } from "./issue-review-progress.js";
 import { recordTaskCompletionReceipt, completionReceiptForRun } from "./task-completion-receipts.js";
 import { completionAcknowledgement, acknowledgeCompletionReceipt } from "../repositories/task-completion-receipts.js";
@@ -11284,6 +11284,12 @@ export function issueService(db: Db) {
         expectedExecutionFence?: ExecutionFence;
         /** R-1 X06: re-route a submit with the candidate captured under the row lock. */
         rebindReviewSubmit?: ReviewSubmitRebind;
+        /**
+         * R12-1: the submit was routed without a candidate because the locked
+         * write captures one. If no capture happens under the lock, the write is
+         * refused instead of persisting a pending stage with no (or a stale) candidate.
+         */
+        candidateCaptureRequired?: boolean;
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
         /**
@@ -11381,6 +11387,7 @@ export function issueService(db: Db) {
         expectedReviewSnapshot,
         expectedExecutionFence,
         rebindReviewSubmit,
+        candidateCaptureRequired,
         allowProgressReviewConfiguration,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -11670,6 +11677,9 @@ export function issueService(db: Db) {
           nativeOwner: sourceReviewHandoffOwner, requestedCandidate: sourceReviewRequestedCandidate,
           rebindSubmit: rebindReviewSubmit,
         });
+        // R12-1: capture was turned off (or became unverifiable) between the
+        // route's pre-check and this lock. Nothing is written.
+        if (candidateCaptureRequired && !sourceHandoff?.captured) sourceReviewCaptureHold("capture_unavailable_at_lock");
         if (sourceHandoff) {
           Object.assign(patch, sourceHandoff.patch);
           Object.assign(issueData, sourceHandoff.patch);

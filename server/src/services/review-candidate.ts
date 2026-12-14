@@ -33,6 +33,15 @@ export const REVIEW_CANDIDATE_CODES = {
   stateChanged: "execution_state_changed",
 } as const;
 
+/**
+ * The refusals a candidate (or its echo) fixes. R12-3: `no_eligible_reviewer`
+ * (no eligible participant) and `execution_state_changed` (a fence conflict)
+ * are not about the candidate, so callers that turn candidate refusals into
+ * a hint (comment approval, recovery) leave them as they are.
+ */
+export const CANDIDATE_REFUSAL_CODES: ReadonlySet<unknown> = new Set<string>(Object.values(REVIEW_CANDIDATE_CODES)
+  .filter((code) => code !== REVIEW_CANDIDATE_CODES.noEligibleReviewer && code !== REVIEW_CANDIDATE_CODES.stateChanged));
+
 export type CandidateSubmission =
   | {
     kind: "git_commit";

@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
@@ -128,6 +131,78 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     await expect(resolveReviewCandidateSubmission(db, task, { documentRevisionId: own, candidateSha: SHA1 }))
       .rejects.toMatchObject({ status: 422, details: { code: "candidate_ambiguous" } });
+  });
+
+  describe("R12-1. a submit deferred to the locked capture is refused when no capture happens under the lock", () => {
+    async function deferredSubmit(previous: "none" | "changes_requested") {
+      const companyId = await company();
+      const projectId = await project(companyId, ["https://github.com/acme/app"]);
+      const [coderId, qaId] = [randomUUID(), randomUUID()];
+      await db.insert(agents).values([coderId, qaId].map((id) => ({
+        id, companyId, name: `Agent ${id.slice(0, 4)}`, role: "engineer", status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      })));
+      const policy = normalizeIssueExecutionPolicy({ stages: [{ type: "review", participants: [{ type: "agent", agentId: qaId }] }] })!;
+      const draft = { status: "in_progress", assigneeAgentId: coderId, assigneeUserId: null, responsibleUserId: "owner-user",
+        executionPolicy: policy, executionState: null as Record<string, unknown> | null };
+      if (previous === "changes_requested") {
+        // Reviewed once at SHA1, then sent back: a stale candidate is on the row.
+        const submitted = applyIssueExecutionPolicyTransition({ issue: draft, policy, requestedStatus: "in_review", requestedAssigneePatch: {},
+          actor: { agentId: coderId }, candidateSubmission: { kind: "git_commit", sha: SHA1, repositoryId: "github.com/acme/app", verification: "declared" } });
+        const pending = { ...draft, status: "in_review", assigneeAgentId: qaId, executionState: submitted.patch.executionState as Record<string, unknown> };
+        const rejected = applyIssueExecutionPolicyTransition({ issue: pending, policy, requestedStatus: "in_progress", requestedAssigneePatch: {},
+          actor: { agentId: qaId }, commentBody: "Needs work" });
+        draft.executionState = rejected.patch.executionState as Record<string, unknown>;
+      }
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Deferred capture", status: "in_progress", assigneeAgentId: coderId,
+        createdByUserId: "owner-user", responsibleUserId: "owner-user",
+        executionPolicy: policy as unknown as Record<string, unknown>, executionState: draft.executionState });
+      // The route's provisional transition when its pre-check saw capture enabled.
+      const transition = applyIssueExecutionPolicyTransition({ issue: draft, policy, requestedStatus: "in_review", requestedAssigneePatch: {},
+        actor: { agentId: coderId }, deferCandidateCapture: true });
+      expect(transition.candidateCaptureDeferred).toBe(true);
+      const before = (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      const write = (candidateCaptureRequired: boolean) => issueService(db).update(issueId, { ...transition.patch, status: "in_review",
+        expectedExecutionFence: transition.executionFence, actorAgentId: coderId, candidateCaptureRequired } as never);
+      return { issueId, before, write };
+    }
+
+    const saved = process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG;
+    afterAll(() => { if (saved === undefined) delete process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG; else process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG = saved; });
+
+    for (const previous of ["none", "changes_requested"] as const) {
+      it(`capture configuration removed before the lock (previous state: ${previous}): 409, nothing written`, async () => {
+        delete process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG;
+        const f = await deferredSubmit(previous);
+        await expect(f.write(true)).rejects.toMatchObject({ status: 409, details: { code: "review_candidate_capture_unavailable", reason: "capture_unavailable_at_lock" } });
+        const after = (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!;
+        expect({ status: after.status, assigneeAgentId: after.assigneeAgentId, executionState: after.executionState })
+          .toEqual({ status: f.before.status, assigneeAgentId: f.before.assigneeAgentId, executionState: f.before.executionState });
+      });
+    }
+
+    it("project binding removed from the capture configuration before the lock: 409, nothing written", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "r12-capture-"));
+      try {
+        const config = join(dir, "source-memory.json");
+        await writeFile(config, JSON.stringify({ version: 1, bindings: [] }));
+        process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG = config;
+        const f = await deferredSubmit("none");
+        await expect(f.write(true)).rejects.toMatchObject({ status: 409, details: { reason: "capture_unavailable_at_lock" } });
+        expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.executionState).toEqual(f.before.executionState);
+      } finally {
+        delete process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG;
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("control: without the R12-1 flag the same write persists a pending stage with no candidate (the defect)", async () => {
+      delete process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG;
+      const f = await deferredSubmit("none");
+      const written = await f.write(false);
+      expect(written!.executionState).toMatchObject({ status: "pending" });
+      expect((written!.executionState as Record<string, unknown>).candidate ?? null).toBeNull();
+    });
   });
 
   describe("11. X03 fence under the row lock: a stale transition is a 409 with no decision row and no state change", () => {

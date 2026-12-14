@@ -208,6 +208,10 @@ function issueUpdateWithReceipt(issue: ReturnType<typeof makeIssue>, patch: Reco
     expectedExecutionPolicy: _expectedExecutionPolicy,
     expectedStatusVersion: _expectedStatusVersion,
     expectedReviewSnapshot: _expectedReviewSnapshot,
+    // R-1/R12-1 control fields; the service strips them before the receipt.
+    expectedExecutionFence: _expectedExecutionFence,
+    rebindReviewSubmit: _rebindReviewSubmit,
+    candidateCaptureRequired: _candidateCaptureRequired,
     allowProgressReviewConfiguration: _allowProgressReviewConfiguration,
     parentDepthPolicy: _parentDepthPolicy,
     expectedParentId: _expectedParentId,

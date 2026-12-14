@@ -97,14 +97,14 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
     const participant = state?.currentParticipant;
     // Only a pending review stage gets the reviewer-workspace receipt; any
     // other outcome keeps the candidate (with its captureRef) alone.
-    if (state?.status !== "pending" || stage?.type !== "review") return { patch: nextPatch, event: null };
+    if (state?.status !== "pending" || stage?.type !== "review") return { patch: nextPatch, event: null, captured: true };
     if (participant?.type !== "agent" || !participant.agentId || !stage.participants.some(p => p.agentId === participant.agentId)) {
       sourceReviewCaptureHold("stage_participant_mismatch");
     }
     const capture: Capture = { schema: 1, companyId: task.companyId, issueId: task.id, ...captured,
       stageId: stage.id, participantAgentId: participant.agentId, eventKey };
     return { patch: { ...nextPatch, executionState: { ...state, sourceReviewCapture: capture,
-      reviewRequest: { instructions: state.reviewRequest?.instructions ?? "Review the frozen source candidate.", candidateSha: captured.candidateSha } } }, event: capture };
+      reviewRequest: { instructions: state.reviewRequest?.instructions ?? "Review the frozen source candidate.", candidateSha: captured.candidateSha } } }, event: capture, captured: true };
   }
   // Review runs never recapture: they carry the frozen receipt to the next review stage.
   const stage = policy?.stages.find(stage => stage.id === state!.currentStageId && stage.type === "review");

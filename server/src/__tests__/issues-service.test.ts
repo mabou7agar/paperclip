@@ -4305,6 +4305,7 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
       // Control fields the PATCH route always sends; they must never reach the receipt.
       allowProgressReviewConfiguration: true,
       sourceReviewRequestedCandidate: null,
+      candidateCaptureRequired: false,
     });
     expect(fieldUpdate?.changes).toEqual({
       priority: { from: "medium", to: "high" },

@@ -334,7 +334,7 @@ import {
 } from "../services/review-escalation-agent.js";
 import { sourceReviewCaptureConfigured, type ReviewSubmitRebind } from "../services/source-review-handoff.js";
 import { resolveReviewCandidateSubmission } from "../services/review-candidate-resolution.js";
-import { REVIEW_CANDIDATE_CODES } from "../services/review-candidate.js";
+import { CANDIDATE_REFUSAL_CODES, REVIEW_CANDIDATE_CODES } from "../services/review-candidate.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import {
   executionWorkspaceService as executionWorkspaceServiceDirect,
@@ -2149,7 +2149,7 @@ function withReviewCandidateRetryHint<T>(issueId: string, apply: () => T): T {
     return apply();
   } catch (error) {
     const details = error instanceof HttpError ? (error.details ?? {}) as Record<string, unknown> : null;
-    if (!details || !(Object.values(REVIEW_CANDIDATE_CODES) as unknown[]).includes(details.code)) throw error;
+    if (!details || !CANDIDATE_REFUSAL_CODES.has(details.code)) throw error;
     throw unprocessable(`${(error as HttpError).message} A recovery resolution cannot name a candidate or reviewedCandidate: submit or decide the review with PATCH /api/issues/${issueId} first, then resolve this recovery with the task's resulting status.`, {
       ...details,
       retryWith: `PATCH /api/issues/${issueId}`,
@@ -15613,6 +15613,7 @@ export function issueRoutes(
         expectedReviewSnapshot: transition.expectedReviewSnapshot,
         expectedExecutionFence: transition.executionFence,
         rebindReviewSubmit,
+        ...(transition.candidateCaptureDeferred ? { candidateCaptureRequired: true } : {}),
         sourceReviewRequestedCandidate: reviewRequest?.candidateSha ?? null,
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
@@ -19970,6 +19971,17 @@ export function issueRoutes(
       let reviewApprovalRefusal: { applied: false; code: string; reason: string | null; message: string; expected: unknown } | null = null;
       if (autoApprovalCandidate) {
         try {
+          const commentEcho = reviewedCandidateNamedInComment(currentExecutionState, req.body.body);
+          // R12-2: whoever the actor is, an approval comment applies only if it
+          // names the bound candidate. (A human PATCH may still omit the echo
+          // for a server-captured or document candidate, OP-F9.)
+          const boundCandidate = currentExecutionState?.candidate;
+          if (boundCandidate && !commentEcho) {
+            throw unprocessable("An approval comment applies only if it names the bound full SHA or document revision ID.", {
+              code: REVIEW_CANDIDATE_CODES.echoRequired,
+              expected: boundCandidate.kind === "git_commit" ? { sha: boundCandidate.sha } : { documentRevisionId: boundCandidate.documentRevisionId },
+            });
+          }
           autoApprovalTransition = applyIssueExecutionPolicyTransition({
             issue: currentIssue,
             policy: currentExecutionPolicy,
@@ -19981,11 +19993,11 @@ export function issueRoutes(
               runId: actor.agentId ? actor.runId ?? null : null,
             },
             commentBody: req.body.body,
-            reviewedCandidate: reviewedCandidateNamedInComment(currentExecutionState, req.body.body),
+            reviewedCandidate: commentEcho,
           });
         } catch (error) {
           const details = error instanceof HttpError ? (error.details ?? {}) as { code?: unknown; reason?: unknown; expected?: unknown } : null;
-          if (!details || !(Object.values(REVIEW_CANDIDATE_CODES) as unknown[]).includes(details.code)) throw error;
+          if (!details || !CANDIDATE_REFUSAL_CODES.has(details.code)) throw error;
           reviewApprovalRefusal = {
             applied: false,
             code: details.code as string,
