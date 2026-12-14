@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "./issue-execution-policy.js";
 import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
-import type { CandidateSubmission } from "./review-candidate.js";
+import { captureEventKey, type CandidateSubmission } from "./review-candidate.js";
 
 // R-1 X06 on the capture path, with the capture and the source-memory opt-in
 // replaced by synthetic doubles. The real capture is covered by the opt-in
@@ -105,6 +105,9 @@ describe("R-1 X06: the candidate is captured at the submit boundary, before rout
     });
     expect(handoff!.patch.assigneeAgentId).toBe(qaAgentId);
     expect(handoff!.event).toMatchObject({ candidateSha: SHA2 });
+    // TL-R1-D4: the event and the candidate's captureRef share one per-generation key.
+    expect(handoff!.event!.eventKey).toBe(captureEventKey(ISSUE_ID, 2, SHA2));
+    expect(state.candidate!.captureRef!.eventKey).toBe(handoff!.event!.eventKey);
   });
 
   it("20. the same HEAD captured again keeps the generation and resumes at the requesting approval stage", async () => {
@@ -221,6 +224,89 @@ describe("R-1 X06: the candidate is captured at the submit boundary, before rout
       actor: { agentId: qaAgentId }, commentBody: "Approved", reviewedCandidate: { sha: SHA2 } });
     await expect(prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch } as never, agentId: qaAgentId, runId: null }))
       .rejects.toMatchObject({ reason: "frozen_review_receipt_mismatch" });
+  });
+
+  const DOCUMENT_REVISION = "c0000000-0000-4000-8000-0000000000dd";
+  const documentSubmission: CandidateSubmission = { kind: "document_revision", documentRevisionId: DOCUMENT_REVISION, verification: "server_verified_document" };
+  const at = (executionPolicy: IssueExecutionPolicy, patch: Record<string, unknown>) => task(executionPolicy, parseIssueExecutionState(patch.executionState),
+    { status: patch.status ?? "in_review", assigneeAgentId: patch.assigneeAgentId ?? null, assigneeUserId: patch.assigneeUserId ?? null });
+
+  it("TL-R1-D1: a document task advancing review → review on a capture-enabled project needs no capture and no receipt", async () => {
+    const executionPolicy = policy();
+    const submitted = applyIssueExecutionPolicyTransition({ issue: task(executionPolicy, null), policy: executionPolicy, requestedStatus: "in_review",
+      requestedAssigneePatch: {}, actor: { agentId: coderAgentId }, candidateSubmission: documentSubmission });
+    const atA = at(executionPolicy, submitted.patch);
+    const approve = applyIssueExecutionPolicyTransition({ issue: atA, policy: executionPolicy, requestedStatus: "done", requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId }, commentBody: "Approved", reviewedCandidate: { documentRevisionId: DOCUMENT_REVISION } });
+    expect(parseIssueExecutionState(approve.patch.executionState)).toMatchObject({ currentStageId: executionPolicy.stages[1].id, currentStageType: "review" });
+    // R-1 held this advance with frozen_review_receipt_mismatch.
+    await expect(prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch } as never, agentId: qaAgentId, runId: null }))
+      .resolves.toBeNull();
+    expect(capture.calls).toBe(0);
+  });
+
+  it("TL-R1-D1: a document task routed approval → review (first stage an approval) needs no capture and no receipt", async () => {
+    const approvalFirst = normalizeIssueExecutionPolicy({ stages: [
+      { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+    ] })!;
+    const submitted = applyIssueExecutionPolicyTransition({ issue: task(approvalFirst, null), policy: approvalFirst, requestedStatus: "in_review",
+      requestedAssigneePatch: {}, actor: { agentId: coderAgentId }, candidateSubmission: documentSubmission });
+    const atApproval = at(approvalFirst, submitted.patch);
+    // A human approver of a server-verified document may omit the echo.
+    const approve = applyIssueExecutionPolicyTransition({ issue: atApproval, policy: approvalFirst, requestedStatus: "done",
+      requestedAssigneePatch: {}, actor: { userId: ctoUserId }, commentBody: "Approved" });
+    expect(parseIssueExecutionState(approve.patch.executionState)).toMatchObject({ currentStageId: approvalFirst.stages[1].id });
+    await expect(prepareSourceReviewHandoff(db, { task: atApproval, patch: { status: "in_review", ...approve.patch } as never, agentId: null, runId: null }))
+      .resolves.toBeNull();
+    expect(capture.calls).toBe(0);
+  });
+
+  it("TL-R1-D1: a named document revision after a captured code generation drops the stale code receipt", async () => {
+    const executionPolicy = policy();
+    const entered = await submitThroughHandoff(task(executionPolicy, null));
+    const atA = at(executionPolicy, entered!.patch);
+    expect(parseIssueExecutionState(atA.executionState)!.sourceReviewCapture).toMatchObject({ candidateSha: SHA2 });
+    const rejected = applyIssueExecutionPolicyTransition({ issue: atA, policy: executionPolicy, requestedStatus: "in_progress", requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId }, commentBody: "Needs changes" });
+    const returned = at(executionPolicy, rejected.patch);
+    capture.calls = 0;
+    const handoff = await submitNamedThroughHandoff(returned, documentSubmission, null);
+    expect(capture.calls).toBe(0);
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      status: "pending", candidate: { kind: "document_revision", documentRevisionId: DOCUMENT_REVISION, generation: 2 }, sourceReviewCapture: null,
+    });
+  });
+
+  it("TL-R1-D1: an unnamed resubmit after a document generation is captured (the exemption needs a named revision)", async () => {
+    const executionPolicy = policy();
+    const submitted = applyIssueExecutionPolicyTransition({ issue: task(executionPolicy, null), policy: executionPolicy, requestedStatus: "in_review",
+      requestedAssigneePatch: {}, actor: { agentId: coderAgentId }, candidateSubmission: documentSubmission });
+    const rejected = applyIssueExecutionPolicyTransition({ issue: at(executionPolicy, submitted.patch), policy: executionPolicy, requestedStatus: "in_progress",
+      requestedAssigneePatch: {}, actor: { agentId: qaAgentId }, commentBody: "Needs changes" });
+    const handoff = await submitThroughHandoff(at(executionPolicy, rejected.patch));
+    expect(capture.calls).toBe(1);
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      candidate: { kind: "git_commit", sha: SHA2, generation: 2, verification: "server_captured" }, sourceReviewCapture: { candidateSha: SHA2 },
+    });
+  });
+
+  it("OP-F9: a human approval-first approve without an echo advances to the first review with the receipt derived from the capture", async () => {
+    const approvalFirst = normalizeIssueExecutionPolicy({ stages: [
+      { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+    ] })!;
+    const entered = await submitThroughHandoff(task(approvalFirst, null));
+    const atApproval = at(approvalFirst, entered!.patch);
+    const approve = applyIssueExecutionPolicyTransition({ issue: atApproval, policy: approvalFirst, requestedStatus: "done",
+      requestedAssigneePatch: {}, actor: { userId: ctoUserId }, commentBody: "Approved" });
+    // The server, not the submitter, attested the captured SHA; the decision receipt still names it.
+    expect(approve.decision!.body).toContain(SHA2);
+    const handoff = await prepareSourceReviewHandoff(db, { task: atApproval, patch: { status: "in_review", ...approve.patch } as never, agentId: null, runId: null });
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      currentStageId: approvalFirst.stages[1].id,
+      sourceReviewCapture: { candidateSha: SHA2, participantAgentId: qaAgentId, eventKey: captureEventKey(ISSUE_ID, 1, SHA2) },
+    });
   });
 
   it("28. the advancing-review mirror follows coverage, not completedStageIds", async () => {

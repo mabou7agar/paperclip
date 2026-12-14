@@ -90,7 +90,7 @@ type TransitionInput = {
    * The candidate a submit names, already resolved and verified by the caller
    * (repository binding, document ownership). Undefined: a bare
    * `reviewRequest.candidateSha` is taken as declared with no repository,
-   * which never produces coverage.
+   * which a submit refuses with `candidate_repository_unbound` (OP-F1).
    */
   candidateSubmission?: CandidateSubmission | null;
   /** Approve only: what the approver reviewed. */
@@ -113,6 +113,12 @@ type TransitionResult = {
   executionFence?: ExecutionFence;
   /** The submit routed without a candidate because the locked write captures one. */
   candidateCaptureDeferred?: boolean;
+  /**
+   * OP-F5: the fallback reviewer the transition was computed with, set by the
+   * fallback wrapper even when only a later stage needed it, so the locked
+   * re-route (X06) is computed with the same reviewers.
+   */
+  resolvedFallbackReviewerAgentId?: string;
   /** Set when the stage went to the fallback reviewer because none of its participants was eligible. */
   reviewerFallback?: { stageId: string; agentId: string };
 };
@@ -1170,6 +1176,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   if (submission && !input.allowBoardOverride && !principalsEqual(actor, returnAssignee)) {
     throw unprocessable("Only the author of the work under review can name its candidate.", {
       code: REVIEW_CANDIDATE_CODES.submitter,
+    });
+  }
+  // OP-F1/TL-R1-D3: a commit with no repository the server accepted can never
+  // be covered. Refuse it here, before the generation moves, so no review
+  // round is spent on it and an unchanged candidate keeps its identity.
+  if (submission?.kind === "git_commit" && !submission.repositoryId) {
+    throw unprocessable("The submitted commit has no repository bound to this task. Name it with candidateRepository, or bind the repository to the task's project or workspace.", {
+      code: REVIEW_CANDIDATE_CODES.repositoryUnbound,
     });
   }
   // X06: resolve the candidate before routing. A new identity starts a new

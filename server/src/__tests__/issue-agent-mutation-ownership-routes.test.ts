@@ -2112,6 +2112,29 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
+  it("OP-F2: a recovery that would submit a review is refused with the candidate code and the request that can carry one", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ownerAgentId,
+      executionPolicy: {
+        mode: "normal", commentRequired: true,
+        stages: [{ id: "88888888-8888-4888-8888-888888888888", type: "review", participants: [{ type: "agent", agentId: peerAgentId }] }],
+      },
+      executionState: null,
+    }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({ id: recoveryActionId, ownerAgentId });
+
+    const res = await request(await createApp(ownerActor()))
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: "in_review" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ code: "candidate_required", retryWith: `PATCH /api/issues/${issueId}` });
+    expect(res.body.error).toContain("A recovery resolution cannot name a candidate");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
+  });
+
   it("allows a recovery owner to record a receipt without mutating a board-owned source", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue({
       status: "in_review",

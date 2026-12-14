@@ -159,18 +159,23 @@ describe("R-1 candidate binding and coverage", () => {
       expect(thrown(() => approveAs(issue, { agentId: qaAgentId }, { sha: SHA2 }))).toMatchObject({ status: 422, details: { code: "candidate_echo_mismatch" } });
     });
 
-    it("refuses to cover a declared SHA whose repository could not be derived (candidate_unverifiable)", () => {
-      const issue = submit(draft(), declared(SHA1, null)).issue;
-      expect(issue.executionState?.candidate).toMatchObject({ sha: SHA1, repositoryId: null });
-      expect(thrown(() => approveAs(issue, { agentId: qaAgentId }))).toMatchObject({ status: 422, details: { code: "candidate_required", reason: "candidate_unverifiable" } });
+    it("OP-F1: a declared SHA whose repository could not be derived is refused at submit, before any state is written", () => {
+      const before = draft();
+      expect(thrown(() => submit(before, declared(SHA1, null)))).toMatchObject({ status: 422, details: { code: "candidate_repository_unbound" } });
+      expect(before.executionState).toBeNull();
     });
 
-    it("treats a bare reviewRequest.candidateSha with no resolved repository as unverifiable", () => {
-      const result = applyIssueExecutionPolicyTransition({
+    it("refuses to cover an already-persisted candidate with no repository (candidate_unverifiable)", () => {
+      const pending = submit(draft()).issue;
+      const legacy = { ...pending, executionState: { ...pending.executionState!, candidate: { ...pending.executionState!.candidate!, repositoryId: null } } };
+      expect(thrown(() => approveAs(legacy, { agentId: qaAgentId }))).toMatchObject({ status: 422, details: { code: "candidate_required", reason: "candidate_unverifiable" } });
+    });
+
+    it("OP-F1: a bare reviewRequest.candidateSha with no resolved repository is refused at submit", () => {
+      expect(thrown(() => applyIssueExecutionPolicyTransition({
         issue: draft(), policy: threeStagePolicy(), requestedStatus: "in_review", requestedAssigneePatch: {},
         actor: { agentId: coderAgentId }, reviewRequest: { instructions: "Review", candidateSha: SHA1 },
-      });
-      expect(result.patch.executionState).toMatchObject({ candidate: { sha: SHA1, repositoryId: null, verification: "declared" } });
+      }))).toMatchObject({ status: 422, details: { code: "candidate_repository_unbound" } });
     });
   });
 
@@ -534,7 +539,7 @@ describe("R-1 candidate binding and coverage", () => {
   });
 
   it("canonical repository ids accept URLs, scp form and host/owner/name, and reject everything else", () => {
-    for (const value of ["https://github.com/Acme/app.git", "git@github.com:Acme/app.git", "github.com/Acme/app", "HTTPS://GitHub.com/Acme/app/"]) {
+    for (const value of ["https://github.com/Acme/app.git", "git@github.com:Acme/app.git", "ssh://git@github.com/Acme/app.git", "github.com/Acme/app", "HTTPS://GitHub.com/Acme/app/"]) {
       expect(canonicalRepositoryId(value)).toBe("github.com/Acme/app");
     }
     for (const value of ["", "app", "acme/app", "https://github.com/acme", "https://github.com/a/b?x=1", null]) {

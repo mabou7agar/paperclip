@@ -46,8 +46,11 @@ export async function boundRepositoryIds(db: Db, task: CandidateTask): Promise<S
  * request names nothing, so the transition decides (capture or 422).
  * - A document revision must belong to a document of this task in this company.
  * - A declared SHA gets the named repository only if it is bound to the task
- *   (else 422); with no name, the only bound repository; with several, null,
- *   which can never be covered (A1).
+ *   (else 422); with no name, the only bound repository (A1).
+ * - OP-F1/TL-R1-D3: a SHA that cannot get a repository is refused here, before
+ *   anything is persisted, instead of binding a candidate no review can cover:
+ *   no bound repository → `candidate_repository_unbound`; several and none
+ *   named → `candidate_repository_required` with the bound ids.
  */
 export async function resolveReviewCandidateSubmission(db: Db, task: CandidateTask, input: {
   candidateSha?: string | null;
@@ -90,5 +93,17 @@ export async function resolveReviewCandidateSubmission(db: Db, task: CandidateTa
     }
     return { kind: "git_commit", sha, repositoryId: named, verification: "declared" };
   }
-  return { kind: "git_commit", sha, repositoryId: bound.size === 1 ? [...bound][0]! : null, verification: "declared" };
+  if (bound.size === 0) {
+    throw unprocessable("This task has no repository bound to its workspace or project, so a commit cannot be reviewed here. Bind the repository to the task's project or workspace, or submit a documentRevisionId.", {
+      code: REVIEW_CANDIDATE_CODES.repositoryUnbound,
+      boundRepositories: [],
+    });
+  }
+  if (bound.size > 1) {
+    throw unprocessable("This task has several repositories. Name the one the commit is in with candidateRepository.", {
+      code: REVIEW_CANDIDATE_CODES.repositoryRequired,
+      boundRepositories: [...bound].sort(),
+    });
+  }
+  return { kind: "git_commit", sha, repositoryId: [...bound][0]!, verification: "declared" };
 }

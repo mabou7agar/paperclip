@@ -3782,6 +3782,38 @@ describe("issue comment reopen routes", () => {
     expect(res.status).toBe(201);
     expect(mockIssueService.update).not.toHaveBeenCalled();
     expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+    // TL-R1-D2/OP-F4: not a silent no-op. The response and the activity log say why.
+    expect(res.body.reviewApproval).toMatchObject({ applied: false, code: "candidate_echo_required", expected: { sha: REVIEW_SHA } });
+    expect(res.body.reviewApproval.message).toMatch(/review stage is still pending/);
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "issue.review_approval_not_applied",
+      details: expect.objectContaining({ commentId: "comment-review-unbound", code: "candidate_echo_required", expected: { sha: REVIEW_SHA } }),
+    }));
+  });
+
+  it("OP-F7: an APPROVED comment on a legacy review with no candidate is saved and answered with candidate_required", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const policy = await createAgentReviewPolicy(reviewerAgentId)!;
+    const base = createReviewIssue(policy, reviewerAgentId);
+    const { candidate: _candidate, stageCoverage: _coverage, ...legacyState } = base.executionState;
+    const issue = { ...base, executionState: legacyState };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-review-legacy", issueId: issue.id, companyId: issue.companyId, body: "## Review: APPROVED",
+      createdAt: new Date(), updatedAt: new Date(), authorAgentId: reviewerAgentId, authorUserId: null,
+    });
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent", agentId: reviewerAgentId, companyId: "company-1", source: "agent_key", runId: "run-review-legacy",
+      }),
+    )
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: `## Review: APPROVED\n\nReviewed ${REVIEW_SHA}` });
+
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(res.body.reviewApproval).toMatchObject({ applied: false, code: "candidate_required" });
+    expect(res.body.reviewApproval.message).toMatch(/Request changes so the author resubmits/);
   });
 
   it("rolls back the comment when the auto-approval status transition fails", async () => {

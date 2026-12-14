@@ -2139,6 +2139,24 @@ function reviewedCandidateNamedInComment(state: ParsedExecutionState | null, bod
   return null;
 }
 
+/**
+ * OP-F2: the recovery resolution carries no candidate and no reviewed-candidate
+ * echo, so a submit or approve through it is refused. Keep the refusal, and say
+ * which request can carry them, so the caller is not left at a dead end.
+ */
+function withReviewCandidateRetryHint<T>(issueId: string, apply: () => T): T {
+  try {
+    return apply();
+  } catch (error) {
+    const details = error instanceof HttpError ? (error.details ?? {}) as Record<string, unknown> : null;
+    if (!details || !(Object.values(REVIEW_CANDIDATE_CODES) as unknown[]).includes(details.code)) throw error;
+    throw unprocessable(`${(error as HttpError).message} A recovery resolution cannot name a candidate or reviewedCandidate: submit or decide the review with PATCH /api/issues/${issueId} first, then resolve this recovery with the task's resulting status.`, {
+      ...details,
+      retryWith: `PATCH /api/issues/${issueId}`,
+    });
+  }
+}
+
 function isApprovalReviewComment(body: string) {
   const normalized = body.replace(/\r\n?/g, "\n");
   const headingMatch = normalized.match(/(?:^|\n)##\s*Review:\s*([^\n]*)/i);
@@ -10832,14 +10850,15 @@ export function issueRoutes(
             const executionPolicy = normalizeIssueExecutionPolicy(
               lockedIssue.executionPolicy ?? null,
             );
-            const transition = applyIssueExecutionPolicyTransition({
+            const escalationAgentId = lockedIssue.status === "in_review" && executionPolicy?.stages.length
+              ? await resolveReviewEscalationAgentId(db, lockedIssue.companyId, executionPolicy)
+                .catch((err) => { logger.warn({ err, issueId: lockedIssue.id }, "failed to resolve the review escalation agent"); return null; })
+              : null;
+            const transition = withReviewCandidateRetryHint(lockedIssue.id, () => applyIssueExecutionPolicyTransition({
               issue: lockedIssue,
               policy: executionPolicy,
               previousPolicy: executionPolicy,
-              reviewEscalationAgentId: lockedIssue.status === "in_review" && executionPolicy?.stages.length
-                ? await resolveReviewEscalationAgentId(db, lockedIssue.companyId, executionPolicy)
-                  .catch((err) => { logger.warn({ err, issueId: lockedIssue.id }, "failed to resolve the review escalation agent"); return null; })
-                : null,
+              reviewEscalationAgentId: escalationAgentId,
               requestedStatus: sourceIssueStatus,
               requestedAssigneePatch: {},
               actor: {
@@ -10848,7 +10867,7 @@ export function issueRoutes(
               },
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
-            });
+            }));
             Object.assign(updateFields, transition.patch);
             sourceReviewSnapshot = transition.expectedReviewSnapshot;
             sourceExecutionFence = transition.executionFence;
@@ -15172,7 +15191,7 @@ export function issueRoutes(
       const rebindReviewSubmit: ReviewSubmitRebind | undefined = expectedStatusVersion === undefined
         ? (submission, locked) => applyIssueExecutionPolicyTransition({ ...transitionInput, issue: locked,
           candidateSubmission: submission, deferCandidateCapture: false,
-          fallbackReviewerAgentId: transition.reviewerFallback?.agentId ?? transitionInput.fallbackReviewerAgentId }).patch
+          fallbackReviewerAgentId: transition.resolvedFallbackReviewerAgentId ?? transitionInput.fallbackReviewerAgentId }).patch
         : undefined;
 
       const decisionId = transition.decision?.id ?? null;
@@ -19942,10 +19961,13 @@ export function issueRoutes(
           currentExecutionState.currentParticipant ?? null,
         ) &&
         isApprovalReviewComment(req.body.body);
-      // R-1: a comment cannot carry the reviewed-candidate echo. When the
-      // approval needs one, or the review has no coverable candidate, the
-      // comment is saved as a comment and the stage stays pending.
+      // R-1: an approval comment is an echo only when it names the bound
+      // candidate. When it does not, or the review has no coverable candidate,
+      // the comment is saved as a comment and the stage stays pending; the
+      // response and the activity log say why (TL-R1-D2/OP-F4), so the
+      // reviewer is never left with a silent no-op.
       let autoApprovalTransition: ReturnType<typeof applyIssueExecutionPolicyTransition> | null = null;
+      let reviewApprovalRefusal: { applied: false; code: string; reason: string | null; message: string; expected: unknown } | null = null;
       if (autoApprovalCandidate) {
         try {
           autoApprovalTransition = applyIssueExecutionPolicyTransition({
@@ -19962,8 +19984,15 @@ export function issueRoutes(
             reviewedCandidate: reviewedCandidateNamedInComment(currentExecutionState, req.body.body),
           });
         } catch (error) {
-          const code = error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : null;
-          if (!(Object.values(REVIEW_CANDIDATE_CODES) as unknown[]).includes(code)) throw error;
+          const details = error instanceof HttpError ? (error.details ?? {}) as { code?: unknown; reason?: unknown; expected?: unknown } : null;
+          if (!details || !(Object.values(REVIEW_CANDIDATE_CODES) as unknown[]).includes(details.code)) throw error;
+          reviewApprovalRefusal = {
+            applied: false,
+            code: details.code as string,
+            reason: typeof details.reason === "string" ? details.reason : null,
+            message: `${(error as HttpError).message} The comment was saved; the review stage is still pending.`,
+            expected: details.expected ?? null,
+          };
         }
       }
       const shouldAutoApproveReviewComment = autoApprovalTransition !== null;
@@ -20664,6 +20693,24 @@ export function issueRoutes(
 
 
       await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
+      if (reviewApprovalRefusal) {
+        await logActivity(db, {
+          companyId: currentIssue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.review_approval_not_applied",
+          entityType: "issue",
+          entityId: currentIssue.id,
+          issueId: currentIssue.id,
+          details: { commentId: comment.id, stageId: currentExecutionState?.currentStageId ?? null,
+            code: reviewApprovalRefusal.code, reason: reviewApprovalRefusal.reason, expected: reviewApprovalRefusal.expected },
+        }).catch((err) => logger.warn({ err, issueId: currentIssue.id }, "failed to record a refused comment approval"));
+        res.status(201).json({ ...comment, reviewApproval: reviewApprovalRefusal });
+        return;
+      }
       res.status(201).json(comment);
     },
   );

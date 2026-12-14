@@ -25,6 +25,8 @@ export const REVIEW_CANDIDATE_CODES = {
   submitter: "candidate_submitter_invalid",
   ambiguous: "candidate_ambiguous",
   repositoryUnbound: "candidate_repository_unbound",
+  /** Several repositories are bound to the task and the submit named none (OP-F1). */
+  repositoryRequired: "candidate_repository_required",
   documentInvalid: "candidate_document_invalid",
   deltaBaseUncovered: "delta_base_uncovered",
   noEligibleReviewer: "no_eligible_reviewer",
@@ -46,7 +48,12 @@ type CandidateIdentity = Pick<IssueReviewCandidate, "kind" | "sha" | "repository
 
 const FULL_SHA = /^[a-f0-9]{40}$/;
 
-/** `host/owner/name`, lower-cased host, no scheme, credentials or `.git`; null when not a repository reference. */
+/**
+ * `host/owner/name`, lower-cased host, no scheme, credentials or `.git`; null when not a repository reference.
+ * OP-F10: for every https URL `sourceMemoryRepositoryId` accepts, this returns the same id (the `.git`
+ * suffix is stripped case-sensitively there too). The owner and name keep their case: path case is
+ * host-specific, so two spellings of one repository stay distinct and fail closed (unbound, never covered).
+ */
 export function canonicalRepositoryId(value: string | null | undefined): string | null {
   const raw = value?.trim();
   if (!raw) return null;
@@ -68,7 +75,7 @@ export function canonicalRepositoryId(value: string | null | undefined): string 
     host = raw.slice(0, slash);
     path = raw.slice(slash + 1);
   }
-  const name = path.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  const name = path.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
   if (!/^[\w.-]+\.[\w.-]+$/.test(host) || !/^[\w.-]+\/[\w.-]+$/.test(name)) return null;
   return `${host.toLowerCase()}/${name}`;
 }
@@ -140,6 +147,20 @@ export function firstUncoveredStage(policy: IssueExecutionPolicy, state: IssueEx
   return policy.stages.find((stage) => !stageCovered(stage, state)) ?? null;
 }
 
+/** The generation a submission gets: the same identity keeps it, any other identity starts the next one. */
+export function candidateGenerationFor(previous: IssueReviewCandidate | null | undefined, submission: CandidateSubmission): number {
+  return sameCandidateIdentity(previous, submissionIdentity(submission)) ? previous!.generation : (previous?.generation ?? 0) + 1;
+}
+
+/**
+ * TL-R1-D4: the capture event and its dedupe key are per candidate generation.
+ * A retried or unchanged same-SHA submit is one capture; a later generation at
+ * an earlier SHA (SHA1 → SHA2 → SHA1) is a new capture with its own event.
+ */
+export function captureEventKey(taskId: string, generation: number, sha: string): string {
+  return createHash("sha256").update(JSON.stringify([taskId, generation, sha])).digest("hex");
+}
+
 /**
  * Resolve the candidate at the submit boundary. The same identity keeps its
  * generation, so all coverage stays; a different identity starts a new
@@ -156,7 +177,7 @@ export function applyCandidateSubmission(input: {
   const previousCandidate = input.previous?.candidate ?? null;
   const identity = submissionIdentity(input.submission);
   const unchanged = sameCandidateIdentity(previousCandidate, identity);
-  const generation = unchanged ? previousCandidate!.generation : (previousCandidate?.generation ?? 0) + 1;
+  const generation = candidateGenerationFor(previousCandidate, input.submission);
   const stronger = !unchanged || input.submission.verification !== "declared";
   const candidate: IssueReviewCandidate = unchanged && !stronger ? previousCandidate! : {
     generation,

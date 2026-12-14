@@ -51,7 +51,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   describe("A1. the candidate repository is named by the submitter and accepted only if bound to the task", () => {
-    it("multi-repository project: unnamed → no repository (never covered); a bound name → accepted; an execution-workspace repository → accepted", async () => {
+    it("multi-repository project: unnamed → refused with the bound ids (OP-F1); a bound name → accepted; an execution-workspace repository → accepted", async () => {
       const companyId = await company();
       const projectId = await project(companyId, ["https://github.com/acme/x.git", "git@github.com:acme/y.git"]);
       const issueId = randomUUID(), workspaceId = randomUUID();
@@ -63,8 +63,9 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, issueId));
       const task = { id: issueId, companyId, projectId, executionWorkspaceId: workspaceId };
 
-      expect(await resolveReviewCandidateSubmission(db, task, { candidateSha: SHA1 }))
-        .toEqual({ kind: "git_commit", sha: SHA1, repositoryId: null, verification: "declared" });
+      await expect(resolveReviewCandidateSubmission(db, task, { candidateSha: SHA1 })).rejects.toMatchObject({
+        status: 422, details: { code: "candidate_repository_required", boundRepositories: ["github.com/acme/w", "github.com/acme/x", "github.com/acme/y"] },
+      });
       for (const [named, repositoryId] of [["github.com/acme/y", "github.com/acme/y"], ["https://github.com/acme/x", "github.com/acme/x"], ["git@github.com:acme/w.git", "github.com/acme/w"]]) {
         expect(await resolveReviewCandidateSubmission(db, task, { candidateSha: SHA1, candidateRepository: named }))
           .toMatchObject({ repositoryId, verification: "declared" });
@@ -88,6 +89,17 @@ const support = await getEmbeddedPostgresTestSupport();
           .rejects.toMatchObject({ status: 422, details: { code: "candidate_repository_unbound" } });
       }
     });
+  });
+
+  it("OP-F1: a SHA on a task with no bound repository is refused with candidate_repository_unbound", async () => {
+    const companyId = await company();
+    const projectId = await project(companyId, []);
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Repository-less task" });
+    for (const task of [{ id: issueId, companyId, projectId, executionWorkspaceId: null }, { id: issueId, companyId, projectId: null, executionWorkspaceId: null }]) {
+      await expect(resolveReviewCandidateSubmission(db, task, { candidateSha: SHA1 }))
+        .rejects.toMatchObject({ status: 422, details: { code: "candidate_repository_unbound", boundRepositories: [] } });
+    }
   });
 
   it("4. a document revision must belong to a document on this task in this company", async () => {

@@ -1,11 +1,10 @@
-import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import type { IssueExecutionState } from "@paperclipai/shared";
 import { sourceMemoryRepositoryId, sourceMemoryBindingEnabled, sourceMemoryProjectBindingEnabled } from "./source-memory.js";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "./issue-execution-policy.js";
-import { firstUncoveredStage, stageCovered, type CandidateSubmission } from "./review-candidate.js";
+import { candidateGenerationFor, captureEventKey, firstUncoveredStage, stageCovered, type CandidateSubmission } from "./review-candidate.js";
 
 import { captureWorkspaceReviewCandidate, sourceReviewCaptureHold, type NativeSourceReviewOwner } from "./workspace-source-inspection.js";
 
@@ -63,12 +62,21 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
   // first stage is, and the submit is routed again with that candidate.
   const submit = previous?.status !== "pending" && state?.status === "pending";
   if (state?.status !== "pending" || (!submit && state.currentStageType !== "review")) return null;
+  // TL-R1-D1: a document revision is verified natively, on the submit that
+  // names it and on every later advance (review → review, approval → review):
+  // there is no code HEAD to capture or carry. A code receipt left from an
+  // earlier generation is dropped. An unnamed submit keeps the previous record
+  // unchanged (a named one is always a new record), so it is captured below.
+  const namedHere = !submit || !previous?.candidate || JSON.stringify(previous.candidate) !== JSON.stringify(state.candidate);
+  if (state.candidate?.kind === "document_revision" && namedHere) {
+    return state.sourceReviewCapture && nextPatch.executionState !== undefined
+      ? { patch: { ...nextPatch, executionState: { ...state, sourceReviewCapture: null } }, event: null }
+      : null;
+  }
   const policy = normalizeIssueExecutionPolicy(nextPatch.executionPolicy ?? task.executionPolicy);
   const constraint = input.nativeOwner ? input.requestedCandidate ?? null
     : input.requestedCandidate === undefined ? state.reviewRequest?.candidateSha : input.requestedCandidate;
   if (submit) {
-    // A document revision is verified natively; there is no code HEAD to capture.
-    if (state.candidate?.kind === "document_revision") return null;
     if (!workspace?.repoUrl || !await sourceMemoryBindingEnabled({ companyId: task.companyId, projectId: task.projectId,
       repoUrl: workspace.repoUrl }).catch(() => sourceReviewCaptureHold("configuration_unverifiable"))) sourceReviewCaptureHold("workspace_unbound");
     if (!input.agentId || !input.runId) sourceReviewCaptureHold("writer_missing");
@@ -76,9 +84,12 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
     if (!rebind) sourceReviewCaptureHold("candidate_rebind_unavailable");
     const captured = await captureWorkspaceReviewCandidate(db, task, { agentId: input.agentId, runId: input.runId, native: input.nativeOwner });
     if (constraint && constraint !== captured.candidateSha) sourceReviewCaptureHold("explicit_candidate_mismatch");
-    const eventKey = createHash("sha256").update(JSON.stringify([task.id, captured.candidateSha])).digest("hex");
-    const rebound = rebind({ kind: "git_commit", sha: captured.candidateSha, repositoryId: captured.repositoryId,
-      verification: "server_captured", captureRef: { bindingRevision: captured.bindingRevision, writerRunId: captured.writerRunId, eventKey } }, task);
+    const submission: CandidateSubmission = { kind: "git_commit", sha: captured.candidateSha, repositoryId: captured.repositoryId,
+      verification: "server_captured", captureRef: { bindingRevision: captured.bindingRevision, writerRunId: captured.writerRunId, eventKey: "" } };
+    // TL-R1-D4: one capture event per candidate generation (see captureEventKey).
+    const eventKey = captureEventKey(task.id, candidateGenerationFor(previous?.candidate, submission), captured.candidateSha);
+    submission.captureRef!.eventKey = eventKey;
+    const rebound = rebind(submission, task);
     if (!rebound) sourceReviewCaptureHold("candidate_rebind_unavailable");
     nextPatch = { ...nextPatch, ...rebound };
     state = parseIssueExecutionState(nextPatch.executionState);

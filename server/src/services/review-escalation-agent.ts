@@ -105,7 +105,8 @@ export async function applyIssueExecutionPolicyTransitionWithReviewerFallback(db
     });
     if (fallbackReviewerAgentId) {
       try {
-        return applyIssueExecutionPolicyTransition({ ...input, fallbackReviewerAgentId });
+        // OP-F5: report the fallback even when only a later uncovered stage used it.
+        return { ...applyIssueExecutionPolicyTransition({ ...input, fallbackReviewerAgentId }), resolvedFallbackReviewerAgentId: fallbackReviewerAgentId };
       } catch (retryError) {
         if (!noEligibleStageParticipant(retryError)) throw retryError;
       }
