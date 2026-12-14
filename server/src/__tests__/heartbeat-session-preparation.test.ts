@@ -1,11 +1,13 @@
+import { execFileSync } from "node:child_process";
+import * as capacity from "../services/heartbeat/admission-capacity.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRuns, issues, plugins, projects } from "@paperclipai/db";
-import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRuns, issues, plugins, projects, projectWorkspaces } from "@paperclipai/db";
+import { requireServerAdapter, registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -72,6 +74,57 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     expect(captured.has(run!.id)).toBe(true);
     return { input: captured.get(run!.id)!, finished };
   }
+
+  it("resumes a legacy local Git task on its isolated checkout and original session", async () => {
+    const f = await seed();
+    const root = await mkdtemp(join(tmpdir(), "legacy-repo-"));
+    const repo = join(root, "repo");
+    const adapter = vi.spyOn(requireServerAdapter("claude_local"), "execute")
+      .mockImplementation(requireServerAdapter(adapterType).execute);
+    const sample = vi.spyOn(capacity, "sampleAdmission").mockResolvedValue(() => true);
+    vi.stubEnv("PAPERCLIP_ADAPTIVE_ADMISSION", "true");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main", repo]);
+      execFileSync("git", ["-C", repo, "remote", "add", "origin", repo]);
+      execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base", "--allow-empty"]);
+      const companyId = f.companyId;
+      const [project] = await db.insert(projects).values({ companyId, name: "Test" }).returning();
+      const [source] = await db.insert(projectWorkspaces).values({ companyId, projectId: project.id,
+        name: "repo", cwd: repo, repoUrl: repo, repoRef: "main", isPrimary: true }).returning();
+      await db.update(issues).set({ projectId: project.id, projectWorkspaceId: source.id }).where(eq(issues.id, f.issueId));
+      await db.update(agents).set({ adapterType: "claude_local", adapterConfig: {
+        workspaceStrategy: { type: "git_worktree", worktreeParentDir: join(root, "tasks") },
+      } }).where(eq(agents.id, f.agentId));
+      const first = await execute(f);
+      const [bound] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(bound.executionWorkspaceId).toBeTruthy();
+      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, bound.executionWorkspaceId!));
+      expect(workspace).toMatchObject({ strategyType: "git_worktree", branchName: "task-" + f.issueId, sourceIssueId: f.issueId });
+      expect(workspace.cwd).not.toBe(repo);
+      const resumed = await execute(f);
+      expect(resumed.input.config.cwd).toEqual(first.input.config.cwd);
+      expect(resumed.input.runtime).toMatchObject({ sessionId: "saved-session", taskKey: f.issueId });
+      expect(resumed.finished.sessionIdBefore).toBe("saved-session");
+      // Simulate an older installation with a saved session and no issue binding.
+      await db.update(issues).set({ status: "todo", executionWorkspaceId: null,
+        executionWorkspacePreference: null, executionWorkspaceSettings: null }).where(eq(issues.id, f.issueId));
+      const held = await heartbeat.wakeup(f.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: "manual",
+        payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId },
+      });
+      await heartbeat.drainActiveRunExecutions();
+      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held!.id));
+      expect(stopped).toMatchObject({ status: "failed", resultJson: {
+        configurationIncomplete: { reason: "task_checkout_unverified" },
+      } });
+      expect(adapter).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllEnvs();
+      sample.mockRestore();
+      adapter.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30000);
 
   it("reuses unchanged task sessions and strips host freshness metadata before dispatch", async () => {
     const f = await seed();

@@ -1,3 +1,4 @@
+import { prepareAdmission } from "./admission.js";
 import { phaseRoutingAppliesTo } from "../restricted-agents.js";
 import { ordinaryChatConversation } from "../owner-card-push.js";
 import { claimRunnerPolicyRecovery } from "../recovery/runner-policy-claim.js";
@@ -835,6 +836,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
+    onFull?: () => void,
   ) {
     if (run.status !== "queued") return run;
     const monitoringContext = parseObject(run.contextSnapshot);
@@ -1327,10 +1329,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
         stage: "claim",
       });
+    const admit = await prepareAdmission(run.id, parseHeartbeatPolicy(agent).maxConcurrentRuns, onFull);
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
+              if (admit && !await admit(tx as unknown as Db)) return { kind: "deferred" as const, run: null };
               // Match the queue-edit lock order: issue, wake, then run. Once the
               // run becomes running, a concurrent discard must observe the
               // claimed wake and return an explicit conflict; if discard wins,
@@ -1673,12 +1677,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               const predecessor = await lockIssueExecutionClaim(tx);
               if (predecessor.blocked) return null;
             }
-            return claimQueuedNativeReviewRun(tx, {
+            const claimReview = (connection: Db) => claimQueuedNativeReviewRun(connection, {
               run, claimedAt, claimValues,
               agentNameKey: normalizeAgentNameKey(agent.name),
             });
+            if (!admit) return claimReview(tx);
+            return tx.transaction(async inner => await admit(inner as unknown as Db)
+              ? claimReview(inner as unknown as Db) : null);
           }
           return tx.transaction(async (claimTx) => {
+            if (admit && !await admit(claimTx as unknown as Db)) return null;
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
             if (issueClaim.blocked) return null;
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -2338,11 +2346,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+      let full = false;
       for (const queuedRun of prioritizedRuns) {
-        if (claimedRuns.length >= availableSlots) break;
+        if (full || claimedRuns.length >= availableSlots) break;
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
+          claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, () => { full = true; });
         } catch (err) {
           if (isPermanentClaimRejection(err)) {
             rejectedClaims.push({ run: queuedRun, err });
