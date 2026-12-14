@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, stripMonitorFromExecutionPolicy } from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { buildExecutionPolicy } from "../../../ui/src/lib/issue-execution-policy.ts";
+import { stagePolicyKey } from "../services/review-candidate.ts";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
 const qaAgentId = "22222222-2222-4222-8222-222222222222";
@@ -54,6 +55,41 @@ function approvalOnlyPolicy() {
   return makePolicy([
     { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
   ]);
+}
+
+// R-1: every submit names a candidate and every approve covers it.
+const SHA1 = "1".repeat(40);
+const REPO = "github.com/acme/app";
+const SUBMIT = { kind: "git_commit", sha: SHA1, repositoryId: REPO, verification: "declared" } as const;
+const ECHO = { sha: SHA1 } as const;
+
+function boundCandidate(generation = 1, sha = SHA1): NonNullable<IssueExecutionState["candidate"]> {
+  return {
+    generation, kind: "git_commit", sha, repositoryId: REPO, documentRevisionId: null, verification: "declared",
+    captureRef: null, setByAgentId: coderAgentId, setByUserId: null, setByRunId: null, setAt: "2026-12-01T00:00:00.000Z",
+  };
+}
+
+/** A candidate at generation 1 with the given stages covered, as an approve would have written them. */
+function bound(policy: IssueExecutionPolicy, coveredIds: string[] = [], generation = 1, sha = SHA1) {
+  return {
+    candidate: boundCandidate(generation, sha),
+    stageCoverage: Object.fromEntries(coveredIds.map((id) => [id, coverageFor(policy.stages.find((stage) => stage.id === id)!, generation, sha)])),
+  };
+}
+
+function thrown(fn: () => unknown): { status?: number; details?: Record<string, unknown> } {
+  try { fn(); } catch (error) { return error as { status?: number; details?: Record<string, unknown> }; }
+  throw new Error("expected the transition to throw");
+}
+
+function coverageFor(stage: IssueExecutionPolicy["stages"][number], generation = 1, sha = SHA1): NonNullable<IssueExecutionState["stageCoverage"]>[string] {
+  return {
+    candidateGeneration: generation, candidateKind: "git_commit", sha, repositoryId: REPO, documentRevisionId: null,
+    trust: "reviewer_attested", scope: { type: "whole" }, stagePolicyKey: stagePolicyKey(stage), disposition: "accepted",
+    decisionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", actorAgentId: qaAgentId, actorUserId: null, runId: null,
+    at: "2026-12-01T00:00:00.000Z",
+  };
 }
 
 describe("normalizeIssueExecutionPolicy", () => {
@@ -217,6 +253,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Implemented the feature",
       });
@@ -250,6 +288,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Implemented the migration",
         reviewRequest: { instructions: reviewInstructions },
@@ -309,6 +349,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, []),
             status: "pending",
             currentStageId: reviewStageId,
             currentStageIndex: 0,
@@ -323,6 +364,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: qaAgentId },
         commentBody: "QA signoff complete",
       });
@@ -353,6 +396,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, []),
             status: "pending",
             currentStageId: reviewStageId,
             currentStageIndex: 0,
@@ -368,6 +412,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: qaAgentId },
         commentBody: "QA signoff complete",
         reviewRequest: { instructions: approvalInstructions },
@@ -391,6 +437,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: ctoUserId,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, [reviewStageId]),
             status: "pending",
             currentStageId: approvalStageId,
             currentStageIndex: 1,
@@ -405,6 +452,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { userId: ctoUserId },
         commentBody: "Approved, ship it",
       });
@@ -477,6 +526,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, []),
             status: "changes_requested",
             currentStageId: reviewStageId,
             currentStageIndex: 0,
@@ -491,6 +541,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Fixed edge cases",
       });
@@ -518,6 +570,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, []),
             status: "pending",
             currentStageId: reviewStageId,
             currentStageIndex: 0,
@@ -532,6 +585,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: qaAgentId },
         commentBody: "LGTM",
       });
@@ -563,6 +618,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Done",
       });
@@ -1037,6 +1094,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "in_review",
         requestedAssigneePatch: { assigneeUserId: boardUserId },
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
       });
 
@@ -1049,6 +1108,7 @@ describe("issue execution policy transitions", () => {
           currentStageType: "review",
           currentParticipant: { type: "agent", agentId: qaAgentId },
           returnAssignee: { type: "agent", agentId: coderAgentId },
+          candidate: { generation: 1, sha: SHA1, repositoryId: REPO, verification: "declared" },
         },
       });
     });
@@ -1152,6 +1212,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: { assigneeAgentId: ctoAgentId },
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Ready for review",
       });
@@ -1181,6 +1243,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Ready for review",
       });
@@ -1210,6 +1274,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Done",
       });
@@ -1218,7 +1284,9 @@ describe("issue execution policy transitions", () => {
       expect(result.patch.assigneeAgentId).toBe(qaAgentId);
     });
 
-    it("skips a self-review-only stage and completes the workflow", () => {
+    // R-1 Q4 / A3 option 1: a stage whose only participant is the author is
+    // never skipped and never counts; the submit is refused, nothing persists.
+    it("refuses a submit when the only stage is self-review-only (no_eligible_reviewer, X05)", () => {
       const policy = makePolicy([
         {
           type: "review",
@@ -1226,7 +1294,7 @@ describe("issue execution policy transitions", () => {
         },
       ]);
 
-      const result = applyIssueExecutionPolicyTransition({
+      expect(thrown(() => applyIssueExecutionPolicyTransition({
         issue: {
           status: "in_progress",
           assigneeAgentId: coderAgentId,
@@ -1237,24 +1305,13 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
         actor: { agentId: coderAgentId },
         commentBody: "Done",
-      });
-
-      expect(result.patch).toMatchObject({
-        executionState: {
-          status: "completed",
-          currentStageType: null,
-          currentParticipant: null,
-          returnAssignee: { type: "agent", agentId: coderAgentId },
-          completedStageIds: [policy.stages[0].id],
-        },
-      });
-      expect(result.patch.status).toBeUndefined();
-      expect(result.patch.assigneeAgentId).toBeUndefined();
+      }))).toMatchObject({ status: 422, details: { code: "no_eligible_reviewer", stageId: policy.stages[0].id } });
     });
 
-    it("skips a self-review-only review stage and advances to approval", () => {
+    it("refuses a submit when one of mixed stages is self-review-only; the self-only stage never counts", () => {
       const policy = makePolicy([
         {
           type: "review",
@@ -1266,7 +1323,7 @@ describe("issue execution policy transitions", () => {
         },
       ]);
 
-      const result = applyIssueExecutionPolicyTransition({
+      expect(thrown(() => applyIssueExecutionPolicyTransition({
         issue: {
           status: "in_progress",
           assigneeAgentId: coderAgentId,
@@ -1277,22 +1334,10 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
         actor: { agentId: coderAgentId },
         commentBody: "Done",
-      });
-
-      expect(result.patch).toMatchObject({
-        status: "in_review",
-        assigneeAgentId: null,
-        assigneeUserId: ctoUserId,
-        executionState: {
-          status: "pending",
-          currentStageType: "approval",
-          currentParticipant: { type: "user", userId: ctoUserId },
-          returnAssignee: { type: "agent", agentId: coderAgentId },
-          completedStageIds: [policy.stages[0].id],
-        },
-      });
+      }))).toMatchObject({ status: 422, details: { code: "no_eligible_reviewer", stageId: policy.stages[0].id } });
     });
   });
 
@@ -1305,54 +1350,47 @@ describe("issue execution policy transitions", () => {
       ]);
     }
 
-    it("final-stage approval completes even when earlier completedStageIds are stale", () => {
+    // R-1 test 14 (#7893 replay): stale completedStageIds are never trusted.
+    // The earlier stages are uncovered, so the final approval routes to the
+    // first of them once; after each is reviewed once the workflow completes.
+    it("final-stage approval with stale earlier completedStageIds re-routes once, then completes with no second loop", () => {
       const policy = threeStagePolicy();
-      const approvalStageId = policy.stages[2].id;
-      // completedStageIds reference stage ids from a previous version of the
-      // embedded policy (stage ids regenerate when the policy is re-sent or
-      // edited mid-flow); only the active final stage id still matches.
+      const [firstStage, secondStage, approvalStage] = policy.stages;
       const staleStageIds = [
         "99999999-9999-4999-8999-999999999991",
         "99999999-9999-4999-8999-999999999992",
       ];
-      const result = applyIssueExecutionPolicyTransition({
-        issue: {
-          status: "in_review",
-          assigneeAgentId: null,
-          assigneeUserId: ctoUserId,
-          executionPolicy: policy,
-          executionState: {
-            status: "pending",
-            currentStageId: approvalStageId,
-            currentStageIndex: 2,
-            currentStageType: "approval",
-            currentParticipant: { type: "user", userId: ctoUserId },
-            returnAssignee: { type: "agent", agentId: coderAgentId },
-            completedStageIds: staleStageIds,
-            lastDecisionId: null,
-            lastDecisionOutcome: "approved",
-          },
-        },
-        policy,
-        requestedStatus: "done",
-        requestedAssigneePatch: {},
-        actor: { userId: ctoUserId },
-        commentBody: "Approved, ship it",
-      });
+      const approve = (state: IssueExecutionState, actor: { agentId?: string; userId?: string }, assignee: { assigneeAgentId?: string | null; assigneeUserId?: string | null }) =>
+        applyIssueExecutionPolicyTransition({
+          issue: { status: "in_review", assigneeAgentId: null, assigneeUserId: null, ...assignee, executionPolicy: policy, executionState: state },
+          policy, requestedStatus: "done", requestedAssigneePatch: {}, actor, commentBody: "Approved", reviewedCandidate: ECHO,
+        });
+      const first = approve({
+        ...bound(policy, [approvalStage.id].slice(0, 0)),
+        status: "pending",
+        currentStageId: approvalStage.id,
+        currentStageIndex: 2,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: ctoUserId },
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        reviewRequest: null,
+        completedStageIds: staleStageIds,
+        lastDecisionId: null,
+        lastDecisionOutcome: "approved",
+      }, { userId: ctoUserId }, { assigneeUserId: ctoUserId });
+      expect(first.patch.executionState).toMatchObject({ status: "pending", currentStageId: firstStage.id, completedStageIds: [approvalStage.id] });
+      expect(first.decision!.body).toContain('"route":"uncovered_required_stage"');
 
-      // Must terminate the policy, not wrap around to the first stage.
-      expect(result.patch.executionState).toMatchObject({
+      const second = approve(first.patch.executionState as IssueExecutionState, { agentId: qaAgentId }, { assigneeAgentId: qaAgentId });
+      expect(second.patch.executionState).toMatchObject({ status: "pending", currentStageId: secondStage.id });
+      const third = approve(second.patch.executionState as IssueExecutionState, { agentId: ctoAgentId }, { assigneeAgentId: ctoAgentId });
+      // The final approval was covered on the first pass, so the chain completes here.
+      expect(third.patch.executionState).toMatchObject({
         status: "completed",
-        completedStageIds: expect.arrayContaining([...staleStageIds, approvalStageId]),
+        completedStageIds: [firstStage.id, secondStage.id, approvalStage.id],
         lastDecisionOutcome: "approved",
       });
-      expect(result.patch.status).toBeUndefined();
-      expect(result.patch.assigneeAgentId).toBeUndefined();
-      expect(result.decision).toMatchObject({
-        stageId: approvalStageId,
-        stageType: "approval",
-        outcome: "approved",
-      });
+      expect(third.patch.status).toBeUndefined();
     });
 
     it("non-final stage approval still advances forward to the next stage", () => {
@@ -1365,6 +1403,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, []),
             status: "pending",
             currentStageId: firstStageId,
             currentStageIndex: 0,
@@ -1379,6 +1418,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: qaAgentId },
         commentBody: "QA pass",
       });
@@ -1430,41 +1471,69 @@ describe("issue execution policy transitions", () => {
       });
     });
 
-    it("a completed execution state does not restart the workflow on done", () => {
-      const policy = threeStagePolicy();
-      // Completed state whose stage ids no longer match the current policy
-      // (e.g. policy re-sent with regenerated ids after the chain finished).
-      const result = applyIssueExecutionPolicyTransition({
-        issue: {
-          status: "in_review",
-          assigneeAgentId: null,
-          assigneeUserId: ctoUserId,
-          executionPolicy: policy,
-          executionState: {
-            status: "completed",
-            currentStageId: null,
-            currentStageIndex: null,
-            currentStageType: null,
-            currentParticipant: null,
-            returnAssignee: { type: "agent", agentId: coderAgentId },
-            completedStageIds: [
-              "99999999-9999-4999-8999-999999999991",
-              "99999999-9999-4999-8999-999999999992",
-              "99999999-9999-4999-8999-999999999993",
-            ],
-            lastDecisionId: null,
-            lastDecisionOutcome: "approved",
-          },
-        },
-        policy,
-        requestedStatus: "done",
-        requestedAssigneePatch: {},
-        actor: { userId: ctoUserId },
-        commentBody: "Closing out",
+    // R-1 test 15 with the A6 invariant: the done shortcut on a completed
+    // workflow is a no-op only while the issue is already done, or the
+    // candidate is unchanged and still covered. It never closes at a new SHA.
+    describe("completed workflow + done (A6)", () => {
+      const SHA2 = "2".repeat(40);
+      const completedState = (policy: IssueExecutionPolicy, coveredIds: string[]): IssueExecutionState => ({
+        ...bound(policy, coveredIds),
+        status: "completed",
+        currentStageId: null,
+        currentStageIndex: null,
+        currentStageType: null,
+        currentParticipant: null,
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        reviewRequest: null,
+        completedStageIds: coveredIds,
+        lastDecisionId: null,
+        lastDecisionOutcome: "approved",
       });
 
-      // No rewind to the first stage — the caller's done is allowed through.
-      expect(result.patch).toEqual({});
+      it("is a no-op on an issue that is already done", () => {
+        const policy = threeStagePolicy();
+        const result = applyIssueExecutionPolicyTransition({
+          issue: { status: "done", assigneeAgentId: coderAgentId, executionPolicy: policy, executionState: completedState(policy, policy.stages.map((stage) => stage.id)) },
+          policy, requestedStatus: "done", requestedAssigneePatch: {}, actor: { userId: ctoUserId }, commentBody: "Closing out",
+        });
+        expect(result.patch).toEqual({});
+      });
+
+      it("is a no-op when the candidate is unchanged and every stage is covered", () => {
+        const policy = threeStagePolicy();
+        const result = applyIssueExecutionPolicyTransition({
+          issue: { status: "in_review", assigneeAgentId: coderAgentId, executionPolicy: policy, executionState: completedState(policy, policy.stages.map((stage) => stage.id)) },
+          policy, requestedStatus: "done", requestedAssigneePatch: {}, candidateSubmission: SUBMIT, actor: { agentId: coderAgentId },
+        });
+        expect(result.patch).toEqual({});
+      });
+
+      it("re-reviews from the first stage at a new SHA instead of closing", () => {
+        const policy = threeStagePolicy();
+        const result = applyIssueExecutionPolicyTransition({
+          issue: { status: "in_review", assigneeAgentId: coderAgentId, executionPolicy: policy, executionState: completedState(policy, policy.stages.map((stage) => stage.id)) },
+          policy, requestedStatus: "done", requestedAssigneePatch: {},
+          candidateSubmission: { ...SUBMIT, sha: SHA2 }, actor: { agentId: coderAgentId },
+        });
+        expect(result.patch.status).toBe("in_review");
+        expect(result.patch.executionState).toMatchObject({
+          status: "pending", currentStageId: policy.stages[0].id, completedStageIds: [],
+          candidate: { generation: 2, sha: SHA2 },
+        });
+      });
+
+      it("does not close past stages that are no longer covered (regenerated ids)", () => {
+        const policy = threeStagePolicy();
+        const state = { ...completedState(policy, []), completedStageIds: [
+          "99999999-9999-4999-8999-999999999991",
+          "99999999-9999-4999-8999-999999999992",
+          "99999999-9999-4999-8999-999999999993",
+        ] };
+        expect(thrown(() => applyIssueExecutionPolicyTransition({
+          issue: { status: "in_review", assigneeAgentId: null, assigneeUserId: ctoUserId, executionPolicy: policy, executionState: state },
+          policy, requestedStatus: "done", requestedAssigneePatch: {}, actor: { userId: ctoUserId }, commentBody: "Closing out",
+        }))).toMatchObject({ status: 422, details: { code: "candidate_required" } });
+      });
     });
   });
 
@@ -1568,6 +1637,7 @@ describe("issue execution policy transitions", () => {
 
     function changesRequestedAt(policy: IssueExecutionPolicy, completedStageIds: string[]): IssueExecutionState {
       return {
+        ...bound(policy, completedStageIds),
         status: "changes_requested",
         currentStageId: policy.stages[2].id,
         currentStageIndex: 2,
@@ -1594,6 +1664,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus,
         requestedAssigneePatch: {},
+        // The same candidate: generation and coverage are kept (target 3).
+        candidateSubmission: SUBMIT,
         actor: { agentId: coderAgentId },
         commentBody: "Addressed the requested changes",
       });
@@ -1635,6 +1707,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: ctoAgentId },
         commentBody: "Inserted review approved",
       });
@@ -1663,6 +1737,7 @@ describe("issue execution policy transitions", () => {
         },
       ]);
       const result = resubmit(policy, {
+        ...bound(policy, [policy.stages[0].id]),
         status: "changes_requested",
         currentStageId: policy.stages[1].id,
         currentStageIndex: 1,
@@ -1733,6 +1808,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "in_review",
         requestedAssigneePatch: { assigneeUserId: ctoUserId },
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Addressed the requested changes",
       });
@@ -1778,35 +1855,20 @@ describe("issue execution policy transitions", () => {
       };
     }
 
-    it("keeps saved review state when a done resubmit auto-skips the earlier stage back to the requesting stage", () => {
+    // Q4 / A3 option 1: the self-only stage is no longer auto-skipped.
+    it("refuses a done resubmit when an uncovered earlier stage is self-review-only", () => {
       const policy = makePolicy([
         { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
         { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
         { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
       ]);
-      const saved = savedReviewState(policy);
-      const result = resubmit(policy, saved, "done");
-
-      expect(result.patch.status).toBe("in_review");
-      expect(result.patch.assigneeUserId).toBe(ctoUserId);
-      expect(result.patch.executionState).toMatchObject({
-        status: "pending",
-        currentStageId: policy.stages[2].id,
-        currentParticipant: { type: "user", userId: ctoUserId },
-        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
-        changesRequestedCount: 2,
-        lastDecisionId: decisionId,
-        lastDecisionOutcome: "changes_requested",
-        sourceReviewCapture: saved.sourceReviewCapture,
-        reviewProgress: saved.reviewProgress,
-        reviewEscalationAgentUsed: true,
-      });
+      expect(thrown(() => resubmit(policy, savedReviewState(policy), "done")))
+        .toMatchObject({ status: 422, details: { code: "no_eligible_reviewer", stageId: policy.stages[1].id } });
     });
 
-    it("keeps counters but not stage-scoped flags when the auto-skip lands on a different stage", () => {
+    it("keeps counters and the candidate but not stage-scoped flags when the resubmit lands on a different stage", () => {
       const policy = makePolicy([
         { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
-        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
         { type: "review", participants: [{ type: "agent", agentId: ctoAgentId }] },
         { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
       ]);
@@ -1817,10 +1879,12 @@ describe("issue execution policy transitions", () => {
       expect(result.patch.assigneeAgentId).toBe(ctoAgentId);
       expect(state).toMatchObject({
         status: "pending",
-        currentStageId: policy.stages[2].id,
-        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+        currentStageId: policy.stages[1].id,
+        completedStageIds: [policy.stages[0].id],
         changesRequestedCount: 2,
         sourceReviewCapture: saved.sourceReviewCapture,
+        candidate: saved.candidate,
+        stageCoverage: saved.stageCoverage,
       });
       expect(state.reviewProgress).toBeUndefined();
       expect(state.reviewEscalationAgentUsed).toBeUndefined();
@@ -1844,6 +1908,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Done",
       });
@@ -2088,6 +2154,7 @@ describe("issue execution policy transitions", () => {
           assigneeUserId: null,
           executionPolicy: policy,
           executionState: {
+            ...bound(policy, []),
             status: "changes_requested",
             currentStageId: policy.stages[0].id,
             currentStageIndex: 0,
@@ -2102,6 +2169,8 @@ describe("issue execution policy transitions", () => {
         policy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
       });
 
@@ -2325,6 +2394,7 @@ describe("review round circuit breaker", () => {
       responsibleUserId: boardUserId,
       executionPolicy: policy,
       executionState: {
+        ...bound(policy, []),
         status: "pending",
         currentStageId: reviewStageId,
         currentStageIndex: 0,
@@ -2367,6 +2437,7 @@ describe("review round circuit breaker", () => {
         responsibleUserId: boardUserId,
         executionPolicy: policy,
         executionState: {
+          ...bound(policy, []),
           status: "changes_requested",
           currentStageId: reviewStageId,
           currentStageIndex: 0,
@@ -2382,6 +2453,8 @@ describe("review round circuit breaker", () => {
       policy,
       requestedStatus: "done",
       requestedAssigneePatch: {},
+      candidateSubmission: SUBMIT,
+      reviewedCandidate: ECHO,
       actor: { agentId: coderAgentId },
       commentBody: "Addressed round two",
     });
@@ -2533,14 +2606,16 @@ describe("review round circuit breaker", () => {
       policy,
       requestedStatus: "done",
       requestedAssigneePatch: {},
+      reviewedCandidate: ECHO,
       actor: { userId: boardUserId },
       commentBody: "Good enough — shipping",
     });
 
     expect(result.decision).toMatchObject({ outcome: "approved" });
+    // R-1 §2.7: an approval no longer resets the round count.
     expect(result.patch.executionState).toMatchObject({
       status: "completed",
-      changesRequestedCount: 0,
+      changesRequestedCount: 3,
     });
   });
 
@@ -2637,6 +2712,8 @@ describe("review round circuit breaker", () => {
         policy,
         requestedStatus: "in_review",
         requestedAssigneePatch: {},
+        candidateSubmission: SUBMIT,
+        reviewedCandidate: ECHO,
         actor: { agentId: coderAgentId },
         commentBody: "Did X",
       });
@@ -2671,15 +2748,14 @@ describe("review round circuit breaker", () => {
       const submit = (executionState: Record<string, unknown> | null, requestedStatus: string) => () => applyIssueExecutionPolicyTransition({
         issue: { status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null, responsibleUserId: boardUserId,
           executionPolicy: soloPolicy, executionState },
-        policy: soloPolicy, requestedStatus, requestedAssigneePatch: {},
+        policy: soloPolicy, requestedStatus, requestedAssigneePatch: {}, candidateSubmission: SUBMIT,
         actor: { agentId: coderAgentId }, commentBody: "Did X",
       });
       const afterHuman = decided.patch.executionState as Record<string, unknown>;
-      expect(submit(afterHuman, "in_review")).toThrow("No eligible review participant is configured for this issue");
-      expect(submit(null, "in_review")).toThrow("No eligible review participant is configured for this issue");
-      const closed = submit(afterHuman, "done")();
-      expect(closed.patch.assigneeUserId ?? null).toBeNull();
-      expect(closed.patch.status).not.toBe("in_review");
+      // R-1 Q4 / A3 option 1: refused for either status; a done no longer self-skips to completion.
+      for (const [state, status] of [[afterHuman, "in_review"], [null, "in_review"], [afterHuman, "done"]] as const) {
+        expect(thrown(submit(state, status))).toMatchObject({ status: 422, details: { code: "no_eligible_reviewer" } });
+      }
     });
 
     it("does not park the next unrelated update on the human again", () => {
@@ -2776,6 +2852,7 @@ describe("review round circuit breaker", () => {
         policy: escalationPolicy,
         requestedStatus: "done",
         requestedAssigneePatch: {},
+        reviewedCandidate: ECHO,
         actor: { agentId: ctoAgentId },
         commentBody: "Settled: good enough",
       });
@@ -2808,6 +2885,7 @@ describe("review round circuit breaker", () => {
         const result = applyIssueExecutionPolicyTransition({
           issue: issue as never, policy: escalationPolicy, reviewEscalationAgentId: ctoAgentId,
           requestedStatus, requestedAssigneePatch: {}, actor: { agentId: actorAgentId }, commentBody,
+          ...(actorAgentId === coderAgentId ? { candidateSubmission: SUBMIT } : {}),
         });
         return { result, issue: { ...issue, ...result.patch } };
       };

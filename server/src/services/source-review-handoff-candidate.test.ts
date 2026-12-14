@@ -1,0 +1,168 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
+import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "./issue-execution-policy.js";
+import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
+import type { CandidateSubmission } from "./review-candidate.js";
+
+// R-1 X06 on the capture path, with the capture and the source-memory opt-in
+// replaced by synthetic doubles. The real capture is covered by the opt-in
+// source-review-handoff.test.ts suite (operator artifacts required).
+const capture = vi.hoisted(() => ({ sha: "2".repeat(40), calls: 0 }));
+vi.mock("./source-memory.js", () => ({
+  sourceMemoryProjectBindingEnabled: async () => true,
+  sourceMemoryBindingEnabled: async () => true,
+  sourceMemoryRepositoryId: () => "github.com/acme/app",
+}));
+vi.mock("./workspace-source-inspection.js", () => ({
+  sourceReviewCaptureHold: (reason: string) => { throw Object.assign(new Error(reason), { reason }); },
+  captureWorkspaceReviewCandidate: async () => {
+    capture.calls += 1;
+    return { candidateSha: capture.sha, workspaceId: WORKSPACE_ID, projectId: PROJECT_ID, repositoryId: "github.com/acme/app",
+      writerRunId: WRITER_RUN_ID, bindingRevision: 1 };
+  },
+}));
+
+const COMPANY_ID = "c0000000-0000-4000-8000-000000000001";
+const ISSUE_ID = "c0000000-0000-4000-8000-000000000002";
+const PROJECT_ID = "c0000000-0000-4000-8000-000000000003";
+const WORKSPACE_ID = "c0000000-0000-4000-8000-000000000004";
+const WRITER_RUN_ID = "c0000000-0000-4000-8000-000000000005";
+const coderAgentId = "11111111-1111-4111-8111-111111111111";
+const qaAgentId = "22222222-2222-4222-8222-222222222222";
+const archAgentId = "33333333-3333-4333-8333-333333333333";
+const ctoUserId = "cto-user";
+const SHA1 = "1".repeat(40);
+const SHA2 = "2".repeat(40);
+
+const db = { select: () => ({ from: () => ({ where: async () => [{ id: WORKSPACE_ID, repoUrl: "https://github.com/acme/app" }] }) }) } as never;
+
+function policy(): IssueExecutionPolicy {
+  return normalizeIssueExecutionPolicy({ stages: [
+    { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+    { type: "review", participants: [{ type: "agent", agentId: archAgentId }] },
+    { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+  ] })!;
+}
+
+function task(executionPolicy: IssueExecutionPolicy, executionState: IssueExecutionState | null, overrides: Record<string, unknown> = {}) {
+  return {
+    id: ISSUE_ID, companyId: COMPANY_ID, projectId: PROJECT_ID, executionWorkspaceId: WORKSPACE_ID, workspaceBindingRevision: 1,
+    status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null, executionPolicy, executionState, ...overrides,
+  } as never as Parameters<typeof prepareSourceReviewHandoff>[1]["task"];
+}
+
+/** The route's submit: no named candidate, deferred to the locked capture, with a rebind closure. */
+async function submitThroughHandoff(current: ReturnType<typeof task>) {
+  const input = {
+    issue: current, policy: normalizeIssueExecutionPolicy(current.executionPolicy), requestedStatus: "in_review",
+    requestedAssigneePatch: {}, actor: { agentId: coderAgentId, runId: WRITER_RUN_ID },
+  } as Parameters<typeof applyIssueExecutionPolicyTransition>[0];
+  const provisional = applyIssueExecutionPolicyTransition({ ...input, deferCandidateCapture: true });
+  expect(provisional.candidateCaptureDeferred).toBe(true);
+  return prepareSourceReviewHandoff(db, {
+    task: current, patch: { status: "in_review", ...provisional.patch } as never, agentId: coderAgentId, runId: WRITER_RUN_ID,
+    rebindSubmit: (submission: CandidateSubmission, locked) => applyIssueExecutionPolicyTransition({ ...input, issue: locked, candidateSubmission: submission }).patch,
+  });
+}
+
+describe("R-1 X06: the candidate is captured at the submit boundary, before routing", () => {
+  const savedConfig = process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG;
+  beforeAll(() => { process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG = "/synthetic/source-memory.json"; });
+  afterAll(() => { if (savedConfig === undefined) delete process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG; else process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG = savedConfig; });
+  beforeEach(() => { capture.calls = 0; capture.sha = SHA2; });
+
+  /** Reviews A and B covered at SHA1 (captured); approval C requested changes. */
+  function changesRequestedAtApproval(executionPolicy: IssueExecutionPolicy) {
+    let state: IssueExecutionState | null = null;
+    let current = task(executionPolicy, null);
+    const apply = (input: Partial<Parameters<typeof applyIssueExecutionPolicyTransition>[0]>, status: string) => {
+      const result = applyIssueExecutionPolicyTransition({ issue: current, policy: executionPolicy, requestedAssigneePatch: {}, commentBody: "Decision",
+        actor: {}, ...input, requestedStatus: status } as Parameters<typeof applyIssueExecutionPolicyTransition>[0]);
+      state = parseIssueExecutionState(result.patch.executionState);
+      current = task(executionPolicy, state, { status: result.patch.status ?? status,
+        assigneeAgentId: result.patch.assigneeAgentId ?? null, assigneeUserId: result.patch.assigneeUserId ?? null });
+    };
+    apply({ actor: { agentId: coderAgentId }, candidateSubmission: { kind: "git_commit", sha: SHA1, repositoryId: "github.com/acme/app",
+      verification: "server_captured", captureRef: { bindingRevision: 1, writerRunId: WRITER_RUN_ID, eventKey: "a".repeat(64) } } }, "in_review");
+    apply({ actor: { agentId: qaAgentId }, reviewedCandidate: { sha: SHA1 } }, "done");
+    apply({ actor: { agentId: archAgentId }, reviewedCandidate: { sha: SHA1 } }, "done");
+    apply({ actor: { userId: ctoUserId } }, "in_progress");
+    return current;
+  }
+
+  it("20. a resubmit with no explicit SHA captures B first, starts generation 2 and routes to the first review", async () => {
+    const executionPolicy = policy();
+    const current = changesRequestedAtApproval(executionPolicy);
+    expect(parseIssueExecutionState(current.executionState)).toMatchObject({ status: "changes_requested", currentStageId: executionPolicy.stages[2].id });
+    const handoff = await submitThroughHandoff(current);
+    expect(capture.calls).toBe(1);
+    const state = parseIssueExecutionState(handoff!.patch.executionState)!;
+    expect(state).toMatchObject({
+      status: "pending", currentStageId: executionPolicy.stages[0].id, completedStageIds: [],
+      candidate: { generation: 2, sha: SHA2, verification: "server_captured", captureRef: { writerRunId: WRITER_RUN_ID } },
+      sourceReviewCapture: { candidateSha: SHA2, stageId: executionPolicy.stages[0].id, participantAgentId: qaAgentId },
+      reviewRequest: { candidateSha: SHA2 },
+    });
+    expect(handoff!.patch.assigneeAgentId).toBe(qaAgentId);
+    expect(handoff!.event).toMatchObject({ candidateSha: SHA2 });
+  });
+
+  it("20. the same HEAD captured again keeps the generation and resumes at the requesting approval stage", async () => {
+    const executionPolicy = policy();
+    capture.sha = SHA1;
+    const handoff = await submitThroughHandoff(changesRequestedAtApproval(executionPolicy));
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      status: "pending", currentStageId: executionPolicy.stages[2].id, candidate: { generation: 1, sha: SHA1 },
+    });
+    expect(handoff!.patch.assigneeUserId).toBe(ctoUserId);
+  });
+
+  it("20. a submit whose first stage is an approval is captured too (no longer review-only)", async () => {
+    const approvalOnly = normalizeIssueExecutionPolicy({ stages: [{ type: "approval", participants: [{ type: "user", userId: ctoUserId }] }] })!;
+    const handoff = await submitThroughHandoff(task(approvalOnly, null));
+    expect(capture.calls).toBe(1);
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      status: "pending", currentStageType: "approval", candidate: { sha: SHA2, verification: "server_captured" },
+    });
+  });
+
+  it("21. review → review carries the frozen receipt and never recaptures", async () => {
+    const executionPolicy = policy();
+    const entered = await submitThroughHandoff(task(executionPolicy, null));
+    const atA = task(executionPolicy, parseIssueExecutionState(entered!.patch.executionState), { status: "in_review", assigneeAgentId: qaAgentId });
+    capture.calls = 0;
+    capture.sha = "f".repeat(40);
+    const approve = applyIssueExecutionPolicyTransition({ issue: atA, policy: executionPolicy, requestedStatus: "done", requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId }, commentBody: "Approved", reviewedCandidate: { sha: SHA2 } });
+    const handoff = await prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch } as never, agentId: qaAgentId, runId: null });
+    expect(capture.calls).toBe(0);
+    expect(handoff!.event).toBeNull();
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      currentStageId: executionPolicy.stages[1].id, candidate: { generation: 1, sha: SHA2 },
+      sourceReviewCapture: { candidateSha: SHA2, stageId: executionPolicy.stages[1].id, participantAgentId: archAgentId },
+    });
+  });
+
+  it("22. a binding-revision change keeps the existing fail-closed capture hold", async () => {
+    const executionPolicy = policy();
+    const entered = await submitThroughHandoff(task(executionPolicy, null));
+    const atA = task(executionPolicy, parseIssueExecutionState(entered!.patch.executionState),
+      { status: "in_review", assigneeAgentId: qaAgentId, workspaceBindingRevision: 2 });
+    const approve = applyIssueExecutionPolicyTransition({ issue: atA, policy: executionPolicy, requestedStatus: "done", requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId }, commentBody: "Approved", reviewedCandidate: { sha: SHA2 } });
+    await expect(prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch } as never, agentId: qaAgentId, runId: null }))
+      .rejects.toMatchObject({ reason: "frozen_review_receipt_mismatch" });
+  });
+
+  it("28. the advancing-review mirror follows coverage, not completedStageIds", async () => {
+    const executionPolicy = policy();
+    const entered = await submitThroughHandoff(task(executionPolicy, null));
+    const atA = task(executionPolicy, parseIssueExecutionState(entered!.patch.executionState), { status: "in_review", assigneeAgentId: qaAgentId });
+    const approve = applyIssueExecutionPolicyTransition({ issue: atA, policy: executionPolicy, requestedStatus: "done", requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId }, commentBody: "Approved", reviewedCandidate: { sha: SHA2 } });
+    // Forge the read model: A "completed" by id, but without its coverage receipt.
+    const forged = { ...(approve.patch.executionState as IssueExecutionState), stageCoverage: {} };
+    await expect(prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch, executionState: forged } as never, agentId: qaAgentId, runId: null }))
+      .rejects.toMatchObject({ reason: "frozen_review_receipt_mismatch" });
+  });
+});

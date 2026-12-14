@@ -4,6 +4,7 @@ import type { IssueExecutionPolicy } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { applyIssueExecutionPolicyTransition, NO_ELIGIBLE_STAGE_PARTICIPANT_CODE, parseIssueExecutionState } from "./issue-execution-policy.js";
+import { REVIEW_CANDIDATE_CODES } from "./review-candidate.js";
 
 /** An agent in one of these states cannot take a review handed to it. */
 const NON_INVOKABLE_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
@@ -73,8 +74,9 @@ export async function resolveFallbackReviewerAgentId(db: Db, companyId: string):
 type TransitionInput = Parameters<typeof applyIssueExecutionPolicyTransition>[0];
 
 function noEligibleStageParticipant(error: unknown): error is HttpError {
-  return error instanceof HttpError && error.status === 422 &&
-    (error.details as { code?: unknown } | undefined)?.code === NO_ELIGIBLE_STAGE_PARTICIPANT_CODE;
+  const code = error instanceof HttpError && error.status === 422 ? (error.details as { code?: unknown } | undefined)?.code : null;
+  // A submit refused for a stage with no eligible reviewer (R-1, A3) gets the same fallback.
+  return code === NO_ELIGIBLE_STAGE_PARTICIPANT_CODE || code === REVIEW_CANDIDATE_CODES.noEligibleReviewer;
 }
 
 export const REVIEW_WITHOUT_ELIGIBLE_PARTICIPANT_INSTRUCTION =

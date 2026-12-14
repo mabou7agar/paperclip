@@ -5416,6 +5416,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               ...(requestedStatus ? { status: requestedStatus } : {}),
               ...transition.patch,
               expectedReviewSnapshot: transition.expectedReviewSnapshot,
+              expectedExecutionFence: transition.executionFence,
               actorAgentId: input.actor.agentId ?? null,
               actorUserId: input.actor.actorType === "user" ? input.actor.actorId : null,
             },

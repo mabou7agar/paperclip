@@ -1,6 +1,7 @@
 import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
-import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
+import { prepareSourceReviewHandoff, type ReviewSubmitRebind } from "./source-review-handoff.js";
+import { assertExecutionFence, executionFence, type ExecutionFence } from "./review-candidate.js";
 import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
 import { assertCanCreateProgressReview, assertReviewProgressOwner, assertCanChangeProgressReview, assertReviewProgressStateWrite, assertReviewProgressStateShape, reconcileReviewProgressSnapshot, type ReviewProgressSnapshot } from "./issue-review-progress.js";
 import { recordTaskCompletionReceipt, completionReceiptForRun } from "./task-completion-receipts.js";
@@ -11279,6 +11280,10 @@ export function issueService(db: Db) {
         allowProgressReviewConfiguration?: boolean;
         /** Server-owned optimistic fence for reviewer progress computed from a snapshot. */
         expectedReviewSnapshot?: ReviewProgressSnapshot;
+        /** R-1 fence: the review state the transition was computed from, rechecked under the row lock. */
+        expectedExecutionFence?: ExecutionFence;
+        /** R-1 X06: re-route a submit with the candidate captured under the row lock. */
+        rebindReviewSubmit?: ReviewSubmitRebind;
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
         /**
@@ -11374,6 +11379,8 @@ export function issueService(db: Db) {
         expectedExecutionPolicy,
         expectedStatusVersion,
         expectedReviewSnapshot,
+        expectedExecutionFence,
+        rebindReviewSubmit,
         allowProgressReviewConfiguration,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -11650,10 +11657,18 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (expectedExecutionFence && (issueData.executionState !== undefined || issueData.executionPolicy !== undefined)) {
+          // A stale review transition (a racing decision, submit, candidate or
+          // policy change) is refused before anything is written.
+          assertExecutionFence(expectedExecutionFence, executionFence({ status: receiptExisting.status,
+            state: parseIssueExecutionState(receiptExisting.executionState),
+            policy: normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null) }));
+        }
         const sourceHandoff = await prepareSourceReviewHandoff(tx as Db, {
           task: receiptExisting, patch, agentId: sourceReviewHandoffOwner?.agentId ?? actorAgentId,
           runId: sourceReviewHandoffOwner?.runId ?? actorRunId,
           nativeOwner: sourceReviewHandoffOwner, requestedCandidate: sourceReviewRequestedCandidate,
+          rebindSubmit: rebindReviewSubmit,
         });
         if (sourceHandoff) {
           Object.assign(patch, sourceHandoff.patch);

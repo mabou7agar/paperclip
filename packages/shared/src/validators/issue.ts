@@ -532,6 +532,64 @@ export const issueReviewRequestSchema = z
   })
   .strict();
 
+const fullShaSchema = z.string().regex(/^[a-f0-9]{40}$/);
+
+export const issueReviewCandidateSchema = z.object({
+  generation: z.number().int().positive(),
+  kind: z.enum(["git_commit", "document_revision"]),
+  sha: fullShaSchema.nullable(),
+  repositoryId: z.string().min(1).max(512).nullable(),
+  documentRevisionId: z.string().guid().nullable(),
+  verification: z.enum(["server_captured", "server_verified_document", "declared"]),
+  captureRef: z.object({
+    bindingRevision: z.number().int().nonnegative(),
+    writerRunId: z.string().guid(),
+    eventKey: z.string().regex(/^[a-f0-9]{64}$/),
+  }).strict().nullable(),
+  setByAgentId: z.string().guid().nullable(),
+  setByUserId: z.string().min(1).nullable(),
+  setByRunId: z.string().guid().nullable(),
+  setAt: z.string().datetime(),
+  authorProviders: z.array(z.string().min(1).max(120)).max(20).optional(),
+}).strict();
+
+export const issueStageCoverageSchema = z.object({
+  candidateGeneration: z.number().int().positive(),
+  candidateKind: z.enum(["git_commit", "document_revision"]),
+  sha: fullShaSchema.nullable(),
+  repositoryId: z.string().min(1).max(512).nullable(),
+  documentRevisionId: z.string().guid().nullable(),
+  trust: z.enum(["server_captured", "server_verified_document", "reviewer_attested"]),
+  scope: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("whole") }).strict(),
+    z.object({
+      type: z.literal("delta"),
+      baseSha: fullShaSchema,
+      headSha: fullShaSchema,
+      priorCoverageDecisionId: z.string().guid().nullable(),
+    }).strict(),
+  ]),
+  stagePolicyKey: z.string().regex(/^[a-f0-9]{64}$/),
+  disposition: z.literal("accepted"),
+  decisionId: z.string().guid(),
+  actorAgentId: z.string().guid().nullable(),
+  actorUserId: z.string().min(1).nullable(),
+  runId: z.string().guid().nullable(),
+  at: z.string().datetime(),
+}).strict();
+
+/** The approver's echo of the candidate it reviewed (R-1). */
+export const issueReviewedCandidateSchema = z.object({
+  sha: fullShaSchema.optional(),
+  documentRevisionId: z.string().guid().optional(),
+  scope: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("whole") }).strict(),
+    z.object({ type: z.literal("delta"), baseSha: fullShaSchema }).strict(),
+  ]).optional(),
+}).strict().refine(value => Boolean(value.sha) !== Boolean(value.documentRevisionId), {
+  message: "Echo exactly one of sha or documentRevisionId",
+});
+
 export const issueExecutionStateSchema = z.object({
   status: z.enum(ISSUE_EXECUTION_STATE_STATUSES),
   currentStageId: z.string().guid().nullable(),
@@ -547,6 +605,9 @@ export const issueExecutionStateSchema = z.object({
     writerRunId: z.string().guid(), stageId: z.string().guid(), participantAgentId: z.string().guid(),
     candidateSha: z.string().regex(/^[a-f0-9]{40}$/), eventKey: z.string().regex(/^[a-f0-9]{64}$/),
   }).strict().nullable().optional(),
+  candidate: issueReviewCandidateSchema.nullable().optional(),
+  stageCoverage: z.record(z.string().guid(), issueStageCoverageSchema).optional(),
+  priorCoverage: z.record(z.string().guid(), issueStageCoverageSchema).optional(),
   completedStageIds: z.array(z.string().guid()).default([]),
   lastDecisionId: z.string().guid().nullable(),
   lastDecisionOutcome: z.enum(ISSUE_EXECUTION_DECISION_OUTCOMES).nullable(),
@@ -999,6 +1060,12 @@ export const updateIssueSchema = objectWithoutDefaults(
     onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
     reviewInteractionId: z.string().guid().optional(),
     reviewRequest: issueReviewRequestSchema.optional().nullable(),
+    /** Submit only: the repository of `reviewRequest.candidateSha`, as `host/owner/name` or its URL. */
+    candidateRepository: z.string().trim().min(1).max(512).optional(),
+    /** Submit only: a revision of a document on this task as the candidate under review. */
+    documentRevisionId: z.string().guid().optional(),
+    /** Approve only: what the approver reviewed; must match the candidate. */
+    reviewedCandidate: issueReviewedCandidateSchema.optional(),
     reviewAssessment: issueReviewAssessmentSchema.optional(),
     reopen: z.boolean().optional(),
     resume: z.boolean().optional(),

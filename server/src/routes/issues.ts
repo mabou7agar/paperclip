@@ -332,6 +332,9 @@ import { isFamilyTaskAssignee } from "../services/unblock-owner-wake.js";
 import {
   applyIssueExecutionPolicyTransitionWithReviewerFallback, assertReviewEscalationAgent, resolveReviewEscalationAgentId,
 } from "../services/review-escalation-agent.js";
+import { sourceReviewCaptureConfigured, type ReviewSubmitRebind } from "../services/source-review-handoff.js";
+import { resolveReviewCandidateSubmission } from "../services/review-candidate-resolution.js";
+import { REVIEW_CANDIDATE_CODES } from "../services/review-candidate.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import {
   executionWorkspaceService as executionWorkspaceServiceDirect,
@@ -10795,6 +10798,7 @@ export function issueRoutes(
           }
 
           let sourceReviewSnapshot: ReturnType<typeof applyIssueExecutionPolicyTransition>["expectedReviewSnapshot"];
+          let sourceExecutionFence: ReturnType<typeof applyIssueExecutionPolicyTransition>["executionFence"];
           const updateFields: Record<string, unknown> = {
             status: sourceIssueStatus,
             ...(repairedWorkspaceSettings ? { executionWorkspaceSettings: repairedWorkspaceSettings } : {}),
@@ -10830,8 +10834,9 @@ export function issueRoutes(
             });
             Object.assign(updateFields, transition.patch);
             sourceReviewSnapshot = transition.expectedReviewSnapshot;
+            sourceExecutionFence = transition.executionFence;
             if (transition.decision) {
-              const decisionId = randomUUID();
+              const decisionId = transition.decision.id;
               const nextExecutionState = updateFields.executionState;
               if (
                 !nextExecutionState ||
@@ -10863,6 +10868,7 @@ export function issueRoutes(
           const issueUpdate = {
             ...updateFields,
             expectedReviewSnapshot: sourceReviewSnapshot,
+            expectedExecutionFence: sourceExecutionFence,
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
           };
@@ -14661,6 +14667,9 @@ export function issueRoutes(
         reviewInteractionId: requestedReviewInteractionId,
         reviewRequest,
         reviewAssessment,
+        candidateRepository,
+        documentRevisionId: candidateDocumentRevisionId,
+        reviewedCandidate,
         reopen: reopenRequested,
         resume: resumeRequested,
         interrupt: interruptRequested,
@@ -15090,9 +15099,19 @@ export function issueRoutes(
         req.body.executionPolicy !== undefined && monitorChanged,
       );
 
-      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
-        ? { patch: {} }
-        : await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, existing, {
+      // R-1: what a submit names as its candidate, resolved against this task's
+      // repositories and documents before routing.
+      const requestedTransitionStatus = typeof updateFields.status === "string" ? updateFields.status : undefined;
+      const candidateSubmission = expectedStatusVersion !== undefined ? undefined
+        : await resolveReviewCandidateSubmission(db, existing, {
+          candidateSha: reviewRequest?.candidateSha ?? null,
+          candidateRepository: candidateRepository ?? null,
+          documentRevisionId: candidateDocumentRevisionId ?? null,
+        });
+      const deferCandidateCapture = expectedStatusVersion === undefined && candidateSubmission === undefined &&
+        (requestedTransitionStatus === "in_review" || requestedTransitionStatus === "done") &&
+        Boolean(nextExecutionPolicy?.stages.length) && await sourceReviewCaptureConfigured(db, existing);
+      const transitionInput: Parameters<typeof applyIssueExecutionPolicyTransition>[0] = {
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
@@ -15110,9 +15129,13 @@ export function issueRoutes(
         actor: {
           agentId: actor.agentId ?? null,
           userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.agentId ? actor.runId ?? null : null,
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
+        ...(candidateSubmission !== undefined ? { candidateSubmission } : {}),
+        reviewedCandidate: reviewedCandidate ?? null,
+        deferCandidateCapture,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         reviewAssessment,
         // Resolved now, not only when saved: a paused or removed agent must not receive a capped review.
@@ -15123,8 +15146,18 @@ export function issueRoutes(
           : null,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
-      });
-      const decisionId = transition.decision ? randomUUID() : null;
+      };
+      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
+        ? { patch: {} }
+        : await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, existing, transitionInput);
+      // X06: the locked write captures the writer's HEAD and routes this submit again with it.
+      const rebindReviewSubmit: ReviewSubmitRebind | undefined = transition.candidateCaptureDeferred
+        ? (submission, locked) => applyIssueExecutionPolicyTransition({ ...transitionInput, issue: locked,
+          candidateSubmission: submission, deferCandidateCapture: false,
+          fallbackReviewerAgentId: transition.reviewerFallback?.agentId ?? transitionInput.fallbackReviewerAgentId }).patch
+        : undefined;
+
+      const decisionId = transition.decision?.id ?? null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;
         if (!nextExecutionState || typeof nextExecutionState !== "object") {
@@ -15541,6 +15574,8 @@ export function issueRoutes(
         expectedExecutionPolicy,
         expectedStatusVersion,
         expectedReviewSnapshot: transition.expectedReviewSnapshot,
+        expectedExecutionFence: transition.executionFence,
+        rebindReviewSubmit,
         sourceReviewRequestedCandidate: reviewRequest?.candidateSha ?? null,
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
@@ -19881,7 +19916,7 @@ export function issueRoutes(
       const currentExecutionPolicy = normalizeIssueExecutionPolicy(
         currentIssue.executionPolicy ?? null,
       );
-      const shouldAutoApproveReviewComment =
+      const autoApprovalCandidate =
         currentIssue.status === "in_review" &&
         currentExecutionState?.status === "pending" &&
         actorMatchesExecutionParticipant(
@@ -19889,6 +19924,30 @@ export function issueRoutes(
           currentExecutionState.currentParticipant ?? null,
         ) &&
         isApprovalReviewComment(req.body.body);
+      // R-1: a comment cannot carry the reviewed-candidate echo. When the
+      // approval needs one, or the review has no coverable candidate, the
+      // comment is saved as a comment and the stage stays pending.
+      let autoApprovalTransition: ReturnType<typeof applyIssueExecutionPolicyTransition> | null = null;
+      if (autoApprovalCandidate) {
+        try {
+          autoApprovalTransition = applyIssueExecutionPolicyTransition({
+            issue: currentIssue,
+            policy: currentExecutionPolicy,
+            requestedStatus: "done",
+            requestedAssigneePatch: {},
+            actor: {
+              agentId: actor.agentId ?? null,
+              userId: actor.actorType === "user" ? actor.actorId : null,
+              runId: actor.agentId ? actor.runId ?? null : null,
+            },
+            commentBody: req.body.body,
+          });
+        } catch (error) {
+          const code = error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : null;
+          if (!(Object.values(REVIEW_CANDIDATE_CODES) as unknown[]).includes(code)) throw error;
+        }
+      }
+      const shouldAutoApproveReviewComment = autoApprovalTransition !== null;
 
       // Persist the comment and the auto-approval state transition atomically when both apply.
       // Without a single transaction, a 422 (or any error) thrown by the status update after the
@@ -19896,19 +19955,9 @@ export function issueRoutes(
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let goalCommentSteered = false;
       let fastResponseEnqueued = false;
-      if (shouldAutoApproveReviewComment) {
-        const transition = applyIssueExecutionPolicyTransition({
-          issue: currentIssue,
-          policy: currentExecutionPolicy,
-          requestedStatus: "done",
-          requestedAssigneePatch: {},
-          actor: {
-            agentId: actor.agentId ?? null,
-            userId: actor.actorType === "user" ? actor.actorId : null,
-          },
-          commentBody: req.body.body,
-        });
-        const decisionId = transition.decision ? randomUUID() : null;
+      if (autoApprovalTransition) {
+        const transition = autoApprovalTransition;
+        const decisionId = transition.decision?.id ?? null;
         if (decisionId) {
           const nextExecutionState = transition.patch.executionState;
           if (!nextExecutionState || typeof nextExecutionState !== "object") {
@@ -19926,6 +19975,7 @@ export function issueRoutes(
         const updatePatch = {
           ...transition.patch,
           expectedReviewSnapshot: transition.expectedReviewSnapshot,
+          expectedExecutionFence: transition.executionFence,
           status:
             typeof transition.patch.status === "string"
               ? transition.patch.status
