@@ -1,4 +1,5 @@
 import { providerQuotaProbeService } from "./services/provider-quota-probes.js";
+import { installOrphanedActiveWorkDetector } from "./services/recovery/orphaned-active-work.js";
 import { providerQuotaHealthSchedule } from "./services/provider-quota-health-schedule.js";
 import { registerProviderQuotaHealthWork } from "./services/provider-quota-health-work.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -943,6 +944,9 @@ async function startServerWithDatabaseTeardown(
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
   const accountingHeartbeat = heartbeat ?? heartbeatService(db as any, { pluginWorkerManager });
+  // OSA-817 R-2: evaluates orphaned active work after the commits of this
+  // process's own state changes. A subscription only: no timer and no scan.
+  installOrphanedActiveWorkDetector(db as any);
   const decisionServiceOptions = {
     wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat?.wakeup ?? null),
   };

@@ -1,3 +1,4 @@
+import { notifyOrphanedActiveWorkForAgent } from "./recovery/orphaned-active-work-notifications.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyBudgetResumeAgentReady } from "./budget-resume-continuation.js";
 import { currentControllerProcessStamp } from "./controller-process-identity.js";
@@ -61,6 +62,8 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
       await notifyAttentionRetentionWork(tx, { companyId });
       if (before !== after) {
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
+        // OSA-817 R-2 hook (f), including writers outside the lifecycle store.
+        await notifyOrphanedActiveWorkForAgent(tx, { companyId, agentId });
         await notifyRunDispatch(tx, { companyId });
         await notifyDeferredExecutionEligibility(tx, { companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);

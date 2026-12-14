@@ -1,3 +1,4 @@
+import { evaluateOrphanedActiveWorkAfterCommit } from "./recovery/orphaned-active-work.js";
 import { phaseRoutingAppliesTo } from "./restricted-agents.js";
 import { NativeCompletionValidationError } from "./native-runtime/completion-validation.js";
 import { taskCompletionReceiptInstruction } from "./task-completion-receipts.js";
@@ -1653,6 +1654,9 @@ export function heartbeatService(
           },
         });
         await startNextQueuedRunForAgent(effect.run.agentId);
+      } else if (effect.kind === "orphaned_active_work_evaluation") {
+        // OSA-817 R-2 run-release hook, applied in order after the effects before it.
+        evaluateOrphanedActiveWorkAfterCommit(db, effect);
       } else {
         await logActivity(db, {
           companyId: effect.companyId,

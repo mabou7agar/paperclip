@@ -1,4 +1,5 @@
 import { runnerRecoveryPolicyRoutes } from "./routes/runner-recovery-policies.js";
+import { orphanedActiveWorkRoutes } from "./routes/orphaned-active-work.js";
 import { connectionCapacityRecoveryService } from "./services/connection-capacity-recovery.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
@@ -866,6 +867,7 @@ export async function createApp(
     null;
   api.use(costRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(activityRoutes(db));
+  api.use(orphanedActiveWorkRoutes(db));
   api.use(dashboardRoutes(db));
   api.use(attentionRoutes(db));
   api.use(decisionTrainingRoutes(db));

@@ -132,6 +132,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { notifyOrphanedActiveWork } from "../recovery/orphaned-active-work-notifications.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -3180,6 +3181,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await tx.execute(
             sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`,
           );
+          // OSA-817 R-2 hook (g): a wake enqueue can end an open episode; checked after commit.
+          await notifyOrphanedActiveWork(tx, { companyId: agent.companyId, issueId, clearOnly: true });
 
           // A concrete child-terminal event is consumed once, including after
           // its follow-up finishes. The issue lock fences concurrent delivery.

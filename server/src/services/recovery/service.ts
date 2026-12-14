@@ -186,6 +186,17 @@ import { withRecoveryContext } from "./status-only-context.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
+  hasActiveExecutionPath as readHasActiveExecutionPath,
+  hasPendingWakeInteraction as readHasPendingWakeInteraction,
+  hasPersistedDurableWaitPath as readHasPersistedDurableWaitPath,
+  EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
+  hasPendingProviderQuotaRecoveryMonitor as readHasPendingProviderQuotaRecoveryMonitor,
+  listUnfinishedSessionGoalBindings,
+  pendingAgentCaseHandoffCondition,
+  readLatestIssueRun,
+  type LatestIssueRun,
+} from "./active-path-reads.js";
+import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
   dispositionRepairIssueFields,
@@ -202,11 +213,6 @@ import {
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbOrTransaction = Db | DbTransaction;
 
-const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
-  "queued",
-  "running",
-  "scheduled_retry",
-] as const;
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = [
   "interrupted",
   "failed",
@@ -276,23 +282,6 @@ const recoveryRunFields = {
   resultJson: recoveryRunResultColumn,
 };
 
-type LatestIssueRun =
-  | (Pick<
-      typeof heartbeatRuns.$inferSelect,
-      | "id"
-      | "agentId"
-      | "status"
-      | "error"
-      | "errorCode"
-      | "contextSnapshot"
-      | "livenessState"
-      | "startedAt"
-      | "createdAt"
-    > & {
-      resultJson?: unknown;
-      rowVersion?: string;
-    })
-  | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
   status: "succeeded";
 };
@@ -971,30 +960,7 @@ export function recoveryService(
     companyId: string,
     issueId: string,
   ): Promise<LatestIssueRun> {
-    return db
-      .select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        status: heartbeatRuns.status,
-        error: heartbeatRuns.error,
-        errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: recoveryRunContextColumn,
-        rowVersion: recoveryRunVersionColumn,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
-        startedAt: heartbeatRuns.startedAt,
-        createdAt: heartbeatRuns.createdAt,
-      })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    return readLatestIssueRun(db, companyId, issueId);
   }
 
   async function getLatestIssueRunForAgent(
@@ -1093,64 +1059,7 @@ export function recoveryService(
     issueId: string,
     agentId?: string | null,
   ) {
-    const [run, deferredWake, nativeRecovery] = await Promise.all([
-      db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            inArray(heartbeatRuns.status, [
-              ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
-            ]),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-            agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-            agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: nativeRunFinalizations.runId })
-        .from(nativeRunFinalizations)
-        .innerJoin(
-          heartbeatRuns,
-          eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-        )
-        .where(
-          and(
-            eq(nativeRunFinalizations.companyId, companyId),
-            eq(nativeRunFinalizations.issueId, issueId),
-            isNull(nativeRunFinalizations.resultId),
-            agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
-            or(
-              inArray(nativeRunFinalizations.recoveryState, [
-                "awaiting_evidence",
-                "awaiting_runner_reattach",
-                "resuming_session",
-                "bootstrap_incomplete",
-              ]),
-              eq(nativeRunFinalizations.phase, "retryable_failure"),
-            ),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-    ]);
-
-    return Boolean(run || deferredWake || nativeRecovery);
+    return readHasActiveExecutionPath(db, companyId, issueId, agentId);
   }
 
   async function wasBlockedByAssigneeAgent(
@@ -1214,22 +1123,7 @@ export function recoveryService(
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
-    return db
-      .select({ id: issueThreadInteractions.id })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, companyId),
-          eq(issueThreadInteractions.issueId, issueId),
-          eq(issueThreadInteractions.status, "pending"),
-          inArray(issueThreadInteractions.continuationPolicy, [
-            "wake_assignee",
-            "wake_assignee_on_accept",
-          ]),
-        ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
+    return readHasPendingWakeInteraction(db, companyId, issueId);
   }
 
   /**
@@ -1452,65 +1346,7 @@ export function recoveryService(
     issue: RecoveryIssue,
     latestRun: LatestIssueRun,
   ) {
-    if (issue.monitorNextCheckAt) return true;
-    if (issue.status === "in_review" && latestRun?.status === "succeeded" &&
-      (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0) return true;
-    if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
-      await hasCommittedNativePlanWait(db, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
-    if (
-      issue.status === "in_progress" &&
-      latestRun?.status === "succeeded" &&
-      latestRun.agentId === issue.assigneeAgentId &&
-      (await hasCommittedNativeBoardResponseWait(db, {
-        companyId: issue.companyId,
-        issueId: issue.id,
-        runId: latestRun.id,
-        agentId: latestRun.agentId,
-      }))
-    )
-      return true;
-
-    // A provider thread owns the next wake for a successful external-chat
-    // turn. The Paperclip issue intentionally remains in progress so the next
-    // message can reuse it; that idle state is not stranded execution. Keep
-    // this scoped to the run that actually came from chat so an unrelated
-    // board/internal run on the same issue retains normal recovery semantics.
-    if (
-      issue.status === "in_progress" &&
-      latestRun?.status === "succeeded" &&
-      isExternalChatPresentationContext(latestRun.contextSnapshot)
-    ) {
-      const activeConversation = await db
-        .select({ id: chatConversations.id })
-        .from(chatConversations)
-        .where(
-          and(
-            eq(chatConversations.companyId, issue.companyId),
-            eq(chatConversations.issueId, issue.id),
-            inArray(chatConversations.state, ["active", "waiting"]),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
-      if (activeConversation) return true;
-    }
-
-    return db
-      .select({ id: issueRelations.issueId })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-      .where(
-        and(
-          eq(issueRelations.companyId, issue.companyId),
-          eq(issueRelations.relatedIssueId, issue.id),
-          eq(issueRelations.type, "blocks"),
-          eq(issues.companyId, issue.companyId),
-          notInArray(issues.status, ["done", "cancelled"]),
-          isNull(issues.hiddenAt),
-        ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
+    return readHasPersistedDurableWaitPath(db, issue, latestRun);
   }
 
   async function nativeBlockedUnblockAction(
@@ -4592,18 +4428,7 @@ export function recoveryService(
     latestRun: LatestIssueRun,
     now: Date,
   ) {
-    if (
-      !latestRun ||
-      !issue.monitorNextCheckAt ||
-      issue.monitorNextCheckAt.getTime() <= now.getTime()
-    )
-      return false;
-    const monitor = parseObject(parseObject(issue.executionPolicy).monitor);
-    return (
-      readNonEmptyString(monitor.serviceName) ===
-        PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
-      readNonEmptyString(monitor.externalRef) === latestRun.id
-    );
+    return readHasPendingProviderQuotaRecoveryMonitor(issue, latestRun, now);
   }
 
   async function reconcileStrandedAssignedIssues(opts?: {
@@ -4632,12 +4457,7 @@ export function recoveryService(
             : undefined,
           isNull(issues.hiddenAt),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
-          notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
-            eq(caseHandoffs.companyId, issues.companyId),
-            eq(caseHandoffs.issueId, issues.id),
-            eq(caseHandoffs.destinationKind, "agent"),
-            inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
-          ))),
+          not(pendingAgentCaseHandoffCondition(db, issues.companyId, issues.id)),
         ),
       );
 
@@ -4663,28 +4483,7 @@ export function recoveryService(
     };
 
     const candidateIssueIds = candidates.map((issue) => issue.id);
-    const unfinishedGoalBindings = new Set<string>();
-    if (candidateIssueIds.length > 0) {
-      const pausedGoals = await db
-        .select({
-          companyId: agentTaskSessions.companyId,
-          agentId: agentTaskSessions.agentId,
-          taskKey: agentTaskSessions.taskKey,
-        })
-        .from(agentTaskSessions)
-        .where(
-          and(
-            inArray(agentTaskSessions.taskKey, candidateIssueIds),
-            sql`${agentTaskSessions.goalStatus} is not null`,
-            sql`${agentTaskSessions.goalStatus} <> 'complete'`,
-          ),
-        );
-      for (const goal of pausedGoals) {
-        unfinishedGoalBindings.add(
-          `${goal.companyId}:${goal.taskKey}:${goal.agentId}`,
-        );
-      }
-    }
+    const unfinishedGoalBindings = await listUnfinishedSessionGoalBindings(db, candidateIssueIds);
 
     for (const issue of candidates) {
       if (issue.originKind === "chat_channel") {

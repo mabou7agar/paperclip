@@ -24,6 +24,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
+import { evaluateOrphanedActiveWorkAfterCommit } from "../recovery/orphaned-active-work.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import {
   nativeRetryCancellationCommitCondition,
@@ -985,6 +986,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await settleSlackConversation(db, run.companyId, issueId).catch((err) => {
           logger.warn({ err, runId: run.id }, "Slack conversation settlement deferred to reconciliation");
         });
+      }
+      // OSA-817 R-2 hook (b), last: after the effects, the case-handoff release
+      // and the Slack settlement. Deferred with the effects when the caller
+      // defers them, so it runs after the follow-up wake (N-3). Never acts.
+      if (issueId) {
+        const evaluation = { kind: "orphaned_active_work_evaluation" as const, companyId: run.companyId, issueId };
+        if (options.deferredPostCommitEffects) options.deferredPostCommitEffects.push(evaluation);
+        else evaluateOrphanedActiveWorkAfterCommit(db, evaluation);
       }
     } catch (error) {
       if (

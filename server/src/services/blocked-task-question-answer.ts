@@ -1,3 +1,4 @@
+import { notifyOrphanedActiveWork } from "./recovery/orphaned-active-work-notifications.js";
 import { and, eq, gte, lte, sql, isNotNull, ne, notInArray, or } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { inArray } from "drizzle-orm";
@@ -362,6 +363,8 @@ export async function settleHeldAnswerContinuations(
       }
     }
     if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+    // OSA-817 R-2 hook (g): a released or superseded hold changes the task's wait.
+    if (released.length || superseded.length) await notifyOrphanedActiveWork(tx, input);
   });
   return { released, superseded };
 }
