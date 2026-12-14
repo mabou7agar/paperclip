@@ -92,23 +92,36 @@ export const REVIEW_WITHOUT_ELIGIBLE_PARTICIPANT_INSTRUCTION =
  * plain transition refuses, so ordinary updates pay nothing. When no eligible
  * fallback exists the refusal is kept, and an alert-only monitoring alert is
  * recorded so the stuck review does not go unnoticed.
+ *
+ * ACP-F3: a submit whose capture is deferred is routed again under the row
+ * lock with the captured HEAD. A new generation there can uncover a self-only
+ * stage the unlocked computation saw as covered, so that computation cannot
+ * tell whether the fallback is needed. The fallback is resolved before it and
+ * reported, so the locked re-route has it. It still only takes a stage with no
+ * eligible participant, and never the author or the actor.
  */
 export async function applyIssueExecutionPolicyTransitionWithReviewerFallback(db: Db,
   issue: { id: string; companyId: string; assigneeAgentId?: string | null }, input: TransitionInput) {
+  const resolveFallback = () => resolveFallbackReviewerAgentId(db, issue.companyId).catch((err) => {
+    logger.warn({ err, issueId: issue.id }, "failed to resolve the fallback reviewer");
+    return null;
+  });
+  const withFallback = (fallbackReviewerAgentId: string) =>
+    // OP-F5: report the fallback even when only a later uncovered stage used it.
+    ({ ...applyIssueExecutionPolicyTransition({ ...input, fallbackReviewerAgentId }), resolvedFallbackReviewerAgentId: fallbackReviewerAgentId });
+  let fallbackReviewerAgentId = input.deferCandidateCapture && !input.fallbackReviewerAgentId ? await resolveFallback() : undefined;
   try {
-    return applyIssueExecutionPolicyTransition(input);
+    return fallbackReviewerAgentId ? withFallback(fallbackReviewerAgentId) : applyIssueExecutionPolicyTransition(input);
   } catch (error) {
     if (!noEligibleStageParticipant(error)) throw error;
-    const fallbackReviewerAgentId = await resolveFallbackReviewerAgentId(db, issue.companyId).catch((err) => {
-      logger.warn({ err, issueId: issue.id }, "failed to resolve the fallback reviewer");
-      return null;
-    });
-    if (fallbackReviewerAgentId) {
-      try {
-        // OP-F5: report the fallback even when only a later uncovered stage used it.
-        return { ...applyIssueExecutionPolicyTransition({ ...input, fallbackReviewerAgentId }), resolvedFallbackReviewerAgentId: fallbackReviewerAgentId };
-      } catch (retryError) {
-        if (!noEligibleStageParticipant(retryError)) throw retryError;
+    if (fallbackReviewerAgentId === undefined) {
+      fallbackReviewerAgentId = await resolveFallback();
+      if (fallbackReviewerAgentId) {
+        try {
+          return withFallback(fallbackReviewerAgentId);
+        } catch (retryError) {
+          if (!noEligibleStageParticipant(retryError)) throw retryError;
+        }
       }
     }
     // Wake neither the author under review nor the reviewer who was refused.

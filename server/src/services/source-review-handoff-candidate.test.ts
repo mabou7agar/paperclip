@@ -1,13 +1,17 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "./issue-execution-policy.js";
+import { agents, companies } from "@paperclipai/db";
 import { configuredSourceReviewTransition, prepareSourceReviewHandoff } from "./source-review-handoff.js";
+import { applyIssueExecutionPolicyTransitionWithReviewerFallback } from "./review-escalation-agent.js";
 import { captureEventKey, type CandidateSubmission } from "./review-candidate.js";
 
 // R-1 X06 on the capture path, with the capture and the source-memory opt-in
 // replaced by synthetic doubles. The real capture is covered by the opt-in
 // source-review-handoff.test.ts suite (operator artifacts required).
 const capture = vi.hoisted(() => ({ sha: "2".repeat(40), calls: 0 }));
+/** The company's default review escalation agent, read by the route's fallback wrapper. */
+const company = vi.hoisted(() => ({ fallbackAgentId: null as string | null }));
 vi.mock("./source-memory.js", () => ({
   sourceMemoryProjectBindingEnabled: async () => true,
   sourceMemoryBindingEnabled: async () => true,
@@ -34,7 +38,13 @@ const ctoUserId = "cto-user";
 const SHA1 = "1".repeat(40);
 const SHA2 = "2".repeat(40);
 
-const db = { select: () => ({ from: () => ({ where: async () => [{ id: WORKSPACE_ID, repoUrl: "https://github.com/acme/app" }] }) }) } as never;
+// The execution workspace, the company default escalation agent and its status, by table.
+const rowsFor = (table: unknown) => table === companies ? [{ agentId: company.fallbackAgentId }]
+  : table === agents ? [{ status: "active" }] : [{ id: WORKSPACE_ID, repoUrl: "https://github.com/acme/app" }];
+const db = { select: () => ({ from: (table: unknown) => ({ where: () => {
+  const rows = rowsFor(table);
+  return Object.assign(Promise.resolve(rows), { limit: async () => rows });
+} }) }) } as never;
 
 function policy(): IssueExecutionPolicy {
   return normalizeIssueExecutionPolicy({ stages: [
@@ -51,17 +61,24 @@ function task(executionPolicy: IssueExecutionPolicy, executionState: IssueExecut
   } as never as Parameters<typeof prepareSourceReviewHandoff>[1]["task"];
 }
 
-/** The route's submit: no named candidate, deferred to the locked capture, with a rebind closure. */
+/**
+ * The route's submit: no named candidate, deferred to the locked capture, with
+ * a rebind closure. As in routes/issues.ts, the transition goes through the
+ * fallback wrapper (which reads the company default from `db`) and the rebind
+ * reuses the fallback it resolved; no fallback is passed in.
+ */
 async function submitThroughHandoff(current: ReturnType<typeof task>) {
   const input = {
     issue: current, policy: normalizeIssueExecutionPolicy(current.executionPolicy), requestedStatus: "in_review",
-    requestedAssigneePatch: {}, actor: { agentId: coderAgentId, runId: WRITER_RUN_ID },
+    requestedAssigneePatch: {}, actor: { agentId: coderAgentId, runId: WRITER_RUN_ID }, deferCandidateCapture: true,
   } as Parameters<typeof applyIssueExecutionPolicyTransition>[0];
-  const provisional = applyIssueExecutionPolicyTransition({ ...input, deferCandidateCapture: true });
+  const provisional = await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, current, input);
   expect(provisional.candidateCaptureDeferred).toBe(true);
   return prepareSourceReviewHandoff(db, {
     task: current, patch: { status: "in_review", ...provisional.patch } as never, agentId: coderAgentId, runId: WRITER_RUN_ID,
-    rebindSubmit: (submission: CandidateSubmission, locked) => applyIssueExecutionPolicyTransition({ ...input, issue: locked, candidateSubmission: submission }).patch,
+    rebindSubmit: (submission: CandidateSubmission, locked) => applyIssueExecutionPolicyTransition({ ...input, issue: locked,
+      candidateSubmission: submission, deferCandidateCapture: false,
+      fallbackReviewerAgentId: provisional.resolvedFallbackReviewerAgentId ?? input.fallbackReviewerAgentId }).patch,
   });
 }
 
@@ -69,7 +86,7 @@ describe("R-1 X06: the candidate is captured at the submit boundary, before rout
   const savedConfig = process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG;
   beforeAll(() => { process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG = "/synthetic/source-memory.json"; });
   afterAll(() => { if (savedConfig === undefined) delete process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG; else process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG = savedConfig; });
-  beforeEach(() => { capture.calls = 0; capture.sha = SHA2; });
+  beforeEach(() => { capture.calls = 0; capture.sha = SHA2; company.fallbackAgentId = null; });
 
   /** Reviews A and B covered at SHA1 (captured); approval C requested changes. */
   function changesRequestedAtApproval(executionPolicy: IssueExecutionPolicy) {
@@ -357,6 +374,69 @@ describe("R-1 X06: the candidate is captured at the submit boundary, before rout
         currentParticipant: { type: "agent", agentId: coderAgentId, userId: null }, reviewFallbackParticipant: true };
       await expect(prepareSourceReviewHandoff(db, { task: atA, patch: { status: "in_review", ...approve.patch, executionState: author } as never, agentId: qaAgentId, runId: null }))
         .rejects.toMatchObject({ reason: "stage_participant_mismatch" });
+    });
+
+    it("ACP-F3: an unnamed resubmit after HEAD moved keeps the company fallback through the locked rebind", async () => {
+      // [A: review, B: author-only review, C: approval]; the fallback is configured on the company, never passed in.
+      const executionPolicy = normalizeIssueExecutionPolicy({ stages: [
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: coderAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ] })!;
+      company.fallbackAgentId = fallbackAgentId;
+      const decide = async (current: ReturnType<typeof task>, actor: Record<string, unknown>, status: string, sha?: string) => {
+        const result = await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, current, { issue: current, policy: executionPolicy,
+          requestedStatus: status, requestedAssigneePatch: {}, actor, commentBody: "Decision",
+          ...(sha ? { reviewedCandidate: { sha } } : {}) } as Parameters<typeof applyIssueExecutionPolicyTransition>[0]);
+        return { result, next: at(executionPolicy, { status: result.patch.status ?? status, ...result.patch }) };
+      };
+
+      // Generation 1 captured at SHA1. A approves, the fallback approves B, C requests changes.
+      capture.sha = SHA1;
+      const first = await submitThroughHandoff(task(executionPolicy, null));
+      expect(parseIssueExecutionState(first!.patch.executionState)).toMatchObject({ currentStageId: executionPolicy.stages[0].id, candidate: { generation: 1, sha: SHA1 } });
+      const atB = (await decide(at(executionPolicy, first!.patch), { agentId: qaAgentId }, "done", SHA1)).next;
+      expect(parseIssueExecutionState(atB.executionState)).toMatchObject({ currentStageId: executionPolicy.stages[1].id,
+        currentParticipant: { agentId: fallbackAgentId }, reviewFallbackParticipant: true });
+      const atC = (await decide(atB, { agentId: fallbackAgentId }, "done", SHA1)).next;
+      expect(parseIssueExecutionState(atC.executionState)).toMatchObject({ currentStageId: executionPolicy.stages[2].id });
+      const returned = (await decide(atC, { userId: ctoUserId }, "in_progress")).next;
+      expect(parseIssueExecutionState(returned.executionState)).toMatchObject({ status: "changes_requested", currentStageId: executionPolicy.stages[2].id });
+
+      // The defect: against generation 1 coverage (B covered) the unlocked computation needs no fallback,
+      // and a rebind without one throws once the captured HEAD uncovers B.
+      const plain = { issue: returned, policy: executionPolicy, requestedStatus: "in_review", requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId, runId: WRITER_RUN_ID } } as Parameters<typeof applyIssueExecutionPolicyTransition>[0];
+      expect(applyIssueExecutionPolicyTransition({ ...plain, deferCandidateCapture: true }).candidateCaptureDeferred).toBe(true);
+      const moved: CandidateSubmission = { kind: "git_commit", sha: SHA2, repositoryId: "github.com/acme/app", verification: "server_captured",
+        captureRef: { bindingRevision: 1, writerRunId: WRITER_RUN_ID, eventKey: "b".repeat(64) } };
+      expect(() => applyIssueExecutionPolicyTransition({ ...plain, candidateSubmission: moved }))
+        .toThrow(expect.objectContaining({ status: 422, details: expect.objectContaining({ code: "no_eligible_reviewer" }) }));
+
+      // The author resubmits unnamed after HEAD moved: generation 2 routes to A, with no 422.
+      capture.sha = SHA2;
+      capture.calls = 0;
+      const resubmitted = await submitThroughHandoff(returned);
+      expect(capture.calls).toBe(1);
+      expect(parseIssueExecutionState(resubmitted!.patch.executionState)).toMatchObject({
+        status: "pending", currentStageId: executionPolicy.stages[0].id, currentParticipant: { agentId: qaAgentId }, completedStageIds: [],
+        candidate: { generation: 2, sha: SHA2, verification: "server_captured" },
+        sourceReviewCapture: { candidateSha: SHA2, stageId: executionPolicy.stages[0].id, participantAgentId: qaAgentId },
+      });
+      expect(resubmitted!.patch.assigneeAgentId).toBe(qaAgentId);
+
+      // A approves generation 2; B is reached and held by the marked fallback, which receives the receipt.
+      const atA2 = at(executionPolicy, resubmitted!.patch);
+      const { result: approveA } = await decide(atA2, { agentId: qaAgentId }, "done", SHA2);
+      expect(parseIssueExecutionState(approveA.patch.executionState)).toMatchObject({ currentStageId: executionPolicy.stages[1].id,
+        currentParticipant: { agentId: fallbackAgentId }, reviewFallbackParticipant: true, candidate: { generation: 2 } });
+      expect(approveA.patch.assigneeAgentId).toBe(fallbackAgentId);
+      capture.calls = 0;
+      const carried = await prepareSourceReviewHandoff(db, { task: atA2, patch: { status: "in_review", ...approveA.patch } as never, agentId: qaAgentId, runId: null });
+      expect(capture.calls).toBe(0);
+      expect(parseIssueExecutionState(carried!.patch.executionState)).toMatchObject({
+        sourceReviewCapture: { candidateSha: SHA2, stageId: executionPolicy.stages[1].id, participantAgentId: fallbackAgentId },
+      });
     });
   });
 
