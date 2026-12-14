@@ -67,6 +67,8 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
   const constraint = input.nativeOwner ? input.requestedCandidate ?? null
     : input.requestedCandidate === undefined ? state.reviewRequest?.candidateSha : input.requestedCandidate;
   if (submit) {
+    // A document revision is verified natively; there is no code HEAD to capture.
+    if (state.candidate?.kind === "document_revision") return null;
     if (!workspace?.repoUrl || !await sourceMemoryBindingEnabled({ companyId: task.companyId, projectId: task.projectId,
       repoUrl: workspace.repoUrl }).catch(() => sourceReviewCaptureHold("configuration_unverifiable"))) sourceReviewCaptureHold("workspace_unbound");
     if (!input.agentId || !input.runId) sourceReviewCaptureHold("writer_missing");
@@ -101,7 +103,15 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
   }
   if (!workspace?.repoUrl || !await sourceMemoryBindingEnabled({ companyId: task.companyId, projectId: task.projectId,
     repoUrl: workspace.repoUrl }).catch(() => sourceReviewCaptureHold("configuration_unverifiable"))) sourceReviewCaptureHold("workspace_unbound");
-  const receipt = previous?.sourceReviewCapture;
+  // An approval-first submit froze the capture on the candidate only; the
+  // first review stage after it gets that frozen capture as its receipt.
+  const frozen = previous?.candidate;
+  const receipt = previous?.sourceReviewCapture ?? (previous?.currentStageType === "approval" && frozen?.verification === "server_captured" &&
+    frozen.captureRef && frozen.sha && frozen.repositoryId && task.projectId && task.executionWorkspaceId ? {
+      schema: 1 as const, companyId: task.companyId, issueId: task.id, projectId: task.projectId, repositoryId: frozen.repositoryId,
+      workspaceId: task.executionWorkspaceId, bindingRevision: frozen.captureRef.bindingRevision, writerRunId: frozen.captureRef.writerRunId,
+      stageId: stage.id, participantAgentId: participant.agentId, candidateSha: frozen.sha, eventKey: frozen.captureRef.eventKey,
+    } : null);
   // Only the persisted receipt may deduplicate, and only for the same candidate generation.
   // A legacy state with no candidate keeps the receipt alone (it cannot be approved, A2).
   const sameCandidate = Boolean(receipt && (state.candidate

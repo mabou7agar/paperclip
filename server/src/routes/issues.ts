@@ -15167,8 +15167,9 @@ export function issueRoutes(
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
         : await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, existing, transitionInput);
-      // X06: the locked write captures the writer's HEAD and routes this submit again with it.
-      const rebindReviewSubmit: ReviewSubmitRebind | undefined = transition.candidateCaptureDeferred
+      // X06: on a capture-enabled project the locked write captures the writer's
+      // HEAD and routes this submit again with it, whether or not a SHA was named.
+      const rebindReviewSubmit: ReviewSubmitRebind | undefined = expectedStatusVersion === undefined
         ? (submission, locked) => applyIssueExecutionPolicyTransition({ ...transitionInput, issue: locked,
           candidateSubmission: submission, deferCandidateCapture: false,
           fallbackReviewerAgentId: transition.reviewerFallback?.agentId ?? transitionInput.fallbackReviewerAgentId }).patch

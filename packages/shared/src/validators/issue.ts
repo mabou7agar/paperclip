@@ -608,6 +608,7 @@ export const issueExecutionStateSchema = z.object({
   candidate: issueReviewCandidateSchema.nullable().optional(),
   stageCoverage: z.record(z.string().guid(), issueStageCoverageSchema).optional(),
   priorCoverage: z.record(z.string().guid(), issueStageCoverageSchema).optional(),
+  reviewAttemptId: z.string().guid().nullable().optional(),
   completedStageIds: z.array(z.string().guid()).default([]),
   lastDecisionId: z.string().guid().nullable(),
   lastDecisionOutcome: z.enum(ISSUE_EXECUTION_DECISION_OUTCOMES).nullable(),

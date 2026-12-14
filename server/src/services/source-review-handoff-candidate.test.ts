@@ -126,6 +126,75 @@ describe("R-1 X06: the candidate is captured at the submit boundary, before rout
     });
   });
 
+  /** The route's submit with a named candidate: resolved first, then re-routed with the capture under the lock. */
+  async function submitNamedThroughHandoff(current: ReturnType<typeof task>, submission: CandidateSubmission, requestedCandidate: string | null) {
+    const input = {
+      issue: current, policy: normalizeIssueExecutionPolicy(current.executionPolicy), requestedStatus: "in_review",
+      requestedAssigneePatch: {}, actor: { agentId: coderAgentId, runId: WRITER_RUN_ID }, candidateSubmission: submission,
+    } as Parameters<typeof applyIssueExecutionPolicyTransition>[0];
+    const resolved = applyIssueExecutionPolicyTransition(input);
+    expect(resolved.candidateCaptureDeferred).toBeUndefined();
+    return prepareSourceReviewHandoff(db, {
+      task: current, patch: { status: "in_review", ...resolved.patch } as never, agentId: coderAgentId, runId: WRITER_RUN_ID,
+      requestedCandidate,
+      rebindSubmit: (captured: CandidateSubmission, locked) => applyIssueExecutionPolicyTransition({ ...input, issue: locked, candidateSubmission: captured }).patch,
+    });
+  }
+
+  it("R1-SR-F2: an explicit matching SHA on a capture-enabled project is captured and bound as server_captured", async () => {
+    const executionPolicy = policy();
+    const handoff = await submitNamedThroughHandoff(task(executionPolicy, null),
+      { kind: "git_commit", sha: SHA2, repositoryId: "github.com/acme/app", verification: "declared" }, SHA2);
+    expect(capture.calls).toBe(1);
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      status: "pending", currentStageId: executionPolicy.stages[0].id,
+      candidate: { generation: 1, sha: SHA2, verification: "server_captured" },
+      sourceReviewCapture: { candidateSha: SHA2, participantAgentId: qaAgentId },
+    });
+    expect(handoff!.event).toMatchObject({ candidateSha: SHA2 });
+  });
+
+  it("R1-SR-F2: an explicit SHA that differs from the captured HEAD keeps the fail-closed mismatch hold", async () => {
+    await expect(submitNamedThroughHandoff(task(policy(), null),
+      { kind: "git_commit", sha: SHA1, repositoryId: "github.com/acme/app", verification: "declared" }, SHA1))
+      .rejects.toMatchObject({ reason: "explicit_candidate_mismatch" });
+  });
+
+  it("R1-SR-F2: a document-revision submit on a capture-enabled project needs no capture", async () => {
+    const documentRevisionId = "c0000000-0000-4000-8000-0000000000dd";
+    const handoff = await submitNamedThroughHandoff(task(policy(), null),
+      { kind: "document_revision", documentRevisionId, verification: "server_verified_document" }, null);
+    expect(handoff).toBeNull();
+    expect(capture.calls).toBe(0);
+  });
+
+  it("R1-SR-F3: an approval-first capture advances to its first review with a receipt derived from the frozen capture", async () => {
+    const approvalFirst = normalizeIssueExecutionPolicy({ stages: [
+      { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+    ] })!;
+    const entered = await submitThroughHandoff(task(approvalFirst, null));
+    const atApproval = task(approvalFirst, parseIssueExecutionState(entered!.patch.executionState),
+      { status: "in_review", assigneeAgentId: null, assigneeUserId: ctoUserId });
+    expect(parseIssueExecutionState(atApproval.executionState)).toMatchObject({ currentStageType: "approval", sourceReviewCapture: null });
+    capture.calls = 0;
+    capture.sha = "f".repeat(40);
+    const approve = applyIssueExecutionPolicyTransition({ issue: atApproval, policy: approvalFirst, requestedStatus: "done",
+      requestedAssigneePatch: {}, actor: { userId: ctoUserId }, commentBody: "Approved", reviewedCandidate: { sha: SHA2 } });
+    const handoff = await prepareSourceReviewHandoff(db, { task: atApproval, patch: { status: "in_review", ...approve.patch } as never,
+      agentId: null, runId: null });
+    expect(capture.calls).toBe(0);
+    expect(parseIssueExecutionState(handoff!.patch.executionState)).toMatchObject({
+      currentStageId: approvalFirst.stages[1].id, candidate: { sha: SHA2 },
+      sourceReviewCapture: { candidateSha: SHA2, stageId: approvalFirst.stages[1].id, participantAgentId: qaAgentId,
+        writerRunId: WRITER_RUN_ID, bindingRevision: 1, workspaceId: WORKSPACE_ID },
+    });
+    // A changed workspace binding still refuses the derived receipt.
+    await expect(prepareSourceReviewHandoff(db, { task: { ...atApproval, workspaceBindingRevision: 2 },
+      patch: { status: "in_review", ...approve.patch } as never, agentId: null, runId: null }))
+      .rejects.toMatchObject({ reason: "frozen_review_receipt_mismatch" });
+  });
+
   it("21. review → review carries the frozen receipt and never recaptures", async () => {
     const executionPolicy = policy();
     const entered = await submitThroughHandoff(task(executionPolicy, null));

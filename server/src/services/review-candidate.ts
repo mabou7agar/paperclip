@@ -232,7 +232,9 @@ export function buildApprovalCoverage(input: {
   }
   if (candidateUnverifiable(candidate)) {
     throw unprocessable("The candidate under review has no repository the server accepted, so no approval can cover it. Request changes so the author resubmits naming candidateRepository.", {
-      code: REVIEW_CANDIDATE_CODES.unverifiable,
+      // A2/Q5: the same code as no candidate; the reason says why.
+      code: REVIEW_CANDIDATE_CODES.required,
+      reason: REVIEW_CANDIDATE_CODES.unverifiable,
     });
   }
   const echo = input.echo ?? null;
@@ -314,7 +316,19 @@ export type ExecutionFence = {
   currentStageId: string | null;
   currentParticipant: string | null;
   stagePolicyKey: string | null;
+  /** Every stage in policy order: an inserted or edited later stage changes the completion gate. */
+  policyKey: string | null;
+  /** Changes on every decision, so a reject → same-SHA resubmit cannot restore the old fence. */
+  lastDecisionId: string | null;
+  /** New on every submit, so a cleared and resubmitted review is a different attempt. */
+  reviewAttemptId: string | null;
 };
+
+/** The whole required-stage policy, in order. */
+export function policyStagesKey(policy: Pick<IssueExecutionPolicy, "stages"> | null): string | null {
+  if (!policy) return null;
+  return createHash("sha256").update(JSON.stringify(policy.stages.map((stage) => stagePolicyKey(stage)))).digest("hex");
+}
 
 /**
  * The values a transition was computed from, recomputed from the locked row
@@ -334,6 +348,9 @@ export function executionFence(input: {
     currentStageId: input.state?.currentStageId ?? null,
     currentParticipant: participant ? principalKey(participant) : null,
     stagePolicyKey: stage ? stagePolicyKey(stage) : null,
+    policyKey: policyStagesKey(input.policy),
+    lastDecisionId: input.state?.lastDecisionId ?? null,
+    reviewAttemptId: input.state?.reviewAttemptId ?? null,
   };
 }
 

@@ -616,6 +616,7 @@ function carryTaskScopedReviewState(previous: IssueExecutionState | null) {
     ...(previous?.candidate !== undefined ? { candidate: previous.candidate } : {}),
     ...(previous?.stageCoverage !== undefined ? { stageCoverage: previous.stageCoverage } : {}),
     ...(previous?.priorCoverage !== undefined ? { priorCoverage: previous.priorCoverage } : {}),
+    ...(previous?.reviewAttemptId !== undefined ? { reviewAttemptId: previous.reviewAttemptId } : {}),
   };
 }
 
@@ -1173,11 +1174,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   }
   // X06: resolve the candidate before routing. A new identity starts a new
   // generation; the same identity keeps every stage's coverage (target 3).
-  let submittedState: IssueExecutionState | null = existingState;
+  // Every submit is a new review attempt (part of the write fence).
+  let submittedState: IssueExecutionState = { ...(existingState ?? blankExecutionState()), reviewAttemptId: randomUUID() };
   if (submission) {
     const bound = applyCandidateSubmission({ previous: existingState, submission, actor: input.actor, now });
     submittedState = {
-      ...(existingState ?? blankExecutionState()),
+      ...submittedState,
       candidate: bound.candidate,
       stageCoverage: bound.stageCoverage,
       priorCoverage: bound.priorCoverage,

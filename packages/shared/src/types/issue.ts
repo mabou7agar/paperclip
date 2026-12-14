@@ -914,6 +914,8 @@ export interface IssueExecutionState {
   stageCoverage?: Record<string, IssueStageCoverage>;
   /** The last superseded coverage by stage id, kept only as delta-chain bases. */
   priorCoverage?: Record<string, IssueStageCoverage>;
+  /** New on every submit; part of the write fence (a resubmit is a new review attempt). */
+  reviewAttemptId?: string | null;
   /** Derived from stageCoverage on every write; never an input to routing. */
   completedStageIds: string[];
   lastDecisionId: string | null;

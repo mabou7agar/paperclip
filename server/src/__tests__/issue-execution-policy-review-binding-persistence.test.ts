@@ -199,6 +199,41 @@ const support = await getEmbeddedPostgresTestSupport();
         expect((await read(f.issueId)).executionState).toEqual(changed);
       });
 
+      it(`R1-SR-F1: approve racing a later-stage insertion that keeps the pending stage unchanged (${label})`, async () => {
+        const f = await pendingReview(guarded);
+        const snapshot = await read(f.issueId);
+        const approve = decide(snapshot, f.qaId, "done");
+        // A new required stage is added after the others; the pending stage's id and participants are unchanged.
+        const extended = normalizeIssueExecutionPolicy({ ...f.policy, stages: [...f.policy.stages,
+          { type: "approval", participants: [{ type: "user", userId: "owner-user" }] }] });
+        await db.update(issues).set({ executionPolicy: extended as unknown as Record<string, unknown> }).where(eq(issues.id, f.issueId));
+        await expect(approve()).rejects.toMatchObject({ status: 409, details: { code: "execution_state_changed", changed: ["policyKey"] } });
+        expect(await decisionsOf(f.issueId)).toHaveLength(0);
+        expect((await read(f.issueId)).executionState).toEqual(snapshot.executionState);
+      });
+
+      it(`R1-SR-F1: a delayed approval after reject → same-SHA resubmit is refused (${label})`, async () => {
+        const f = await pendingReview(guarded);
+        const snapshot = await read(f.issueId);
+        const staleApprove = decide(snapshot, f.qaId, "done");
+        await decide(snapshot, f.qaId, "in_progress")();
+        // The author resubmits the same SHA, which returns to the same reviewer at the same stage and generation.
+        const returned = await read(f.issueId);
+        const policy = normalizeIssueExecutionPolicy(returned.executionPolicy) as IssueExecutionPolicy;
+        const resubmit = applyIssueExecutionPolicyTransition({ issue: returned, policy, previousPolicy: policy,
+          requestedStatus: "in_review", requestedAssigneePatch: {}, actor: { agentId: f.coderId },
+          candidateSubmission: { kind: "git_commit", sha: SHA1, repositoryId: "github.com/acme/app", verification: "declared" } });
+        await issueService(db).update(f.issueId, { ...resubmit.patch, expectedReviewSnapshot: resubmit.expectedReviewSnapshot,
+          expectedExecutionFence: resubmit.executionFence, actorAgentId: f.coderId });
+        const current = await read(f.issueId);
+        expect(current).toMatchObject({ status: "in_review", assigneeAgentId: f.qaId });
+        expect(current.executionState).toMatchObject({ status: "pending", currentStageId: f.policy.stages[0].id, candidate: { generation: 1 } });
+        await expect(staleApprove()).rejects.toMatchObject({ status: 409, details: { code: "execution_state_changed" } });
+        // Only the request-changes decision exists; the stale approval wrote nothing.
+        expect((await decisionsOf(f.issueId)).map((decision) => decision.outcome)).toEqual(["changes_requested"]);
+        expect((await read(f.issueId)).executionState).toEqual(current.executionState);
+      });
+
       it(`approve racing a policy edit to the pending stage (${label})`, async () => {
         const f = await pendingReview(guarded);
         const snapshot = await read(f.issueId);
@@ -208,7 +243,7 @@ const support = await getEmbeddedPostgresTestSupport();
           f.policy.stages[1],
         ] });
         await db.update(issues).set({ executionPolicy: edited as unknown as Record<string, unknown> }).where(eq(issues.id, f.issueId));
-        await expect(approve()).rejects.toMatchObject({ status: 409, details: { code: "execution_state_changed", changed: ["stagePolicyKey"] } });
+        await expect(approve()).rejects.toMatchObject({ status: 409, details: { code: "execution_state_changed", changed: expect.arrayContaining(["stagePolicyKey", "policyKey"]) } });
         expect(await decisionsOf(f.issueId)).toHaveLength(0);
         expect((await read(f.issueId)).executionState).toEqual(snapshot.executionState);
       });

@@ -162,7 +162,7 @@ describe("R-1 candidate binding and coverage", () => {
     it("refuses to cover a declared SHA whose repository could not be derived (candidate_unverifiable)", () => {
       const issue = submit(draft(), declared(SHA1, null)).issue;
       expect(issue.executionState?.candidate).toMatchObject({ sha: SHA1, repositoryId: null });
-      expect(thrown(() => approveAs(issue, { agentId: qaAgentId }))).toMatchObject({ status: 422, details: { code: "candidate_unverifiable" } });
+      expect(thrown(() => approveAs(issue, { agentId: qaAgentId }))).toMatchObject({ status: 422, details: { code: "candidate_required", reason: "candidate_unverifiable" } });
     });
 
     it("treats a bare reviewRequest.candidateSha with no resolved repository as unverifiable", () => {
@@ -327,9 +327,35 @@ describe("R-1 candidate binding and coverage", () => {
           ...policy.stages.slice(1),
         ] })!;
         expect(thrown(() => assertExecutionFence(approve.result.executionFence!, fenceOf({ ...pending, executionPolicy: editedPolicy }))))
-          .toMatchObject({ status: 409, details: { changed: ["stagePolicyKey"] } });
+          .toMatchObject({ status: 409, details: { changed: expect.arrayContaining(["stagePolicyKey", "policyKey"]) } });
         // Unchanged: no conflict.
         expect(() => assertExecutionFence(approve.result.executionFence!, fenceOf(pending))).not.toThrow();
+      });
+
+      it(`R1-SR-F1: a later stage added or edited, or a reject then same-SHA resubmit, still conflicts (reviewGuard ${guarded ? "present" : "absent"})`, () => {
+        const base = normalizeIssueExecutionPolicy({ stages: [{ type: "review", participants: [{ type: "agent", agentId: qaAgentId }] }] })!;
+        const policy = guarded ? normalizeIssueExecutionPolicy({ ...base, reviewGuard: { mode: "progress", maxStalledRounds: 3 } })! : base;
+        const fenceOf = (issue: Issue) => executionFence({ status: issue.status, state: issue.executionState, policy: issue.executionPolicy });
+        const pending = submit(draft(policy)).issue;
+        // A final-stage approval computed under [A] would complete the workflow.
+        const approve = approveAs(pending, { agentId: qaAgentId });
+        expect(approve.issue.executionState).toMatchObject({ status: "completed" });
+        // A required approval B is added; A's id, participants and the pending state are unchanged.
+        const withB = normalizeIssueExecutionPolicy({ ...policy, stages: [...policy.stages,
+          { type: "approval", participants: [{ type: "user", userId: ctoUserId }] }] })!;
+        expect(thrown(() => assertExecutionFence(approve.result.executionFence!, fenceOf({ ...pending, executionPolicy: withB }))))
+          .toMatchObject({ status: 409, details: { code: "execution_state_changed", changed: ["policyKey"] } });
+        // ABA: the reviewer rejects, the author resubmits the same SHA to the same reviewer.
+        const rejected = requestChangesAs(pending, { agentId: qaAgentId }).issue;
+        const resubmitted = submit(rejected, declared(SHA1)).issue;
+        expect(resubmitted.executionState).toMatchObject({ status: "pending", currentStageId: pending.executionState!.currentStageId,
+          currentParticipant: pending.executionState!.currentParticipant, candidate: { generation: 1 } });
+        expect(thrown(() => assertExecutionFence(approve.result.executionFence!, fenceOf(resubmitted))))
+          .toMatchObject({ status: 409, details: { changed: expect.arrayContaining(["lastDecisionId", "reviewAttemptId"]) } });
+        // A cleared review resubmitted at the same SHA is a new attempt too.
+        const resubmittedAfterClear = submit({ ...pending, status: "in_progress", assigneeAgentId: coderAgentId, executionState: null }, declared(SHA1)).issue;
+        expect(thrown(() => assertExecutionFence(approve.result.executionFence!, fenceOf(resubmittedAfterClear))))
+          .toMatchObject({ status: 409, details: { changed: expect.arrayContaining(["reviewAttemptId"]) } });
       });
     }
   });
