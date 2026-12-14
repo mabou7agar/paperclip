@@ -1,3 +1,4 @@
+import { notifyOrphanedActiveWork } from "../recovery/orphaned-active-work-notifications.js";
 import { monitoringService } from "../monitoring.js";
 import { isBoundedTaskContinuationMonitor } from "../issue-monitors.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -912,6 +913,8 @@ export function createHeartbeatScheduling(
       const consumed = await db.transaction(async tx => {
         await notifyStatusCardIssueChange(tx, claimed.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        // OSA-817 R-2 hook (e): a dispatched monitor is consumed.
+        await notifyOrphanedActiveWork(tx, { companyId: claimed.companyId, issueId: claimed.id });
         return tx.update(issues)
         .set({
           ...monitorOnlyDispatchPatch(buildIssueMonitorTriggeredPatch({

@@ -1,4 +1,5 @@
 import { runnerRecoveryPolicyRoutes } from "./routes/runner-recovery-policies.js";
+import { orphanedActiveWorkRoutes } from "./routes/orphaned-active-work.js";
 import { connectionCapacityRecoveryService } from "./services/connection-capacity-recovery.js";
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
 import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
@@ -1039,6 +1040,7 @@ export async function createApp(
     null;
   api.use(costRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(activityRoutes(db));
+  api.use(orphanedActiveWorkRoutes(db));
   api.use(dashboardRoutes(db));
   api.use(attentionRoutes(db, {
     pluginWorkerManager: workerManager,

@@ -246,6 +246,7 @@ import {
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
+import { notifyOrphanedActiveWork } from "./recovery/orphaned-active-work-notifications.js";
 import { requestHeldAnswerRecheck, settleHeldAnswerContinuations } from "./blocked-task-question-answer.js";
 import { parseObject } from "../adapters/utils.js";
 import {
@@ -12269,6 +12270,8 @@ export function issueService(db: Db) {
         await notifyStatusCardIssueChange(tx, companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
+        // OSA-817 R-2 hook (a): a new active issue is evaluated after commit.
+        await notifyOrphanedActiveWork(tx, { companyId, issueId: values.id });
         const [issue] = await tx.insert(issues).values(values).returning();
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
@@ -13610,6 +13613,13 @@ export function issueService(db: Db) {
           await notifyNativeResultCommit(tx, { companyId: receiptExisting.companyId, issueId: id });
           await notifyNativeWorkspaceFinalization(tx, { companyId: receiptExisting.companyId, issueId: id });
           await notifyNativeStatusReassessment(tx, { companyId: receiptExisting.companyId, issueId: id });
+        }
+        if (patch.status !== undefined || patch.executionState !== undefined || patch.assigneeAgentId !== undefined
+          || patch.assigneeUserId !== undefined || blockedByIssueIds !== undefined || patch.monitorNextCheckAt !== undefined
+          || patch.hiddenAt !== undefined || patch.unblockDescriptor !== undefined || patch.executionPolicy !== undefined) {
+          // OSA-817 R-2 hooks (a)/(e)/(g): status, owner, blockers, review stage
+          // participant or monitor changed; evaluated after commit.
+          await notifyOrphanedActiveWork(tx, { companyId: receiptExisting.companyId, issueId: id });
         }
         if (patch.originKind !== undefined || patch.originRunId !== undefined || patch.originId !== undefined) {
           await notifyRoutineExecutionStatus(tx, id);

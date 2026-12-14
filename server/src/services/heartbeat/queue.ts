@@ -151,6 +151,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { notifyOrphanedActiveWork } from "../recovery/orphaned-active-work-notifications.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -4119,6 +4120,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           // The admission holds the issue lock (admitIssueWake locks it first).
+          // OSA-817 R-2 hook (g): a wake enqueue can end an open episode; checked after commit.
+          await notifyOrphanedActiveWork(tx, { companyId: agent.companyId, issueId, clearOnly: true });
           // An audited ownership correction can only notify its original pending
           // reviewer. Fence late delivery and explicit recovery under the issue lock.
           const returnAudit = readNonEmptyString(enrichedContextSnapshot.reviewReturnAuditId);

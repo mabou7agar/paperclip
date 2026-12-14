@@ -83,8 +83,19 @@ export type IssueReopenedEffect = {
   reopenedFrom: string;
 };
 
+/**
+ * OSA-817 R-2: evaluate the released run's issue for orphaned active work. The
+ * run-release hook appends it last, so a caller that defers the effects also
+ * defers this evaluation until after the follow-up wake is applied (N-3).
+ */
+export type OrphanedActiveWorkEvaluationEffect = {
+  kind: "orphaned_active_work_evaluation";
+  companyId: string;
+  issueId: string;
+};
+
 /** Explicit post-commit work a caller applies only after the release transaction commits. */
-export type PostCommitEffect = RunQueuedEffect | IssueReopenedEffect | {
+export type PostCommitEffect = RunQueuedEffect | IssueReopenedEffect | OrphanedActiveWorkEvaluationEffect | {
   kind: "conversation_retry_requested";
   companyId: string;
   runId: string;
