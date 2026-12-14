@@ -444,8 +444,10 @@ const HELD_CAUSE_TEXT: Record<HeldAnswerCause, string> = {
 export type HeldAnswerEscalation = {
   companyId: string; issueId: string; interactionId: string; cause: HeldAnswerCause;
   leadAgentId: string | null; body: string;
-  /** The dedup key of this disposition: one comment per (interaction, held cause). */
+  /** The dedup key of this disposition: one comment and one card per (interaction, held cause). */
   clientRequestId: string;
+  /** The short prompt of the lead's card. */
+  cardPrompt: string;
 };
 
 /**
@@ -502,7 +504,8 @@ export async function prepareHeldAnswerEscalation(
     "- To deliver it: move the task out of `blocked` (it is then delivered once, if it came from the addressee), or reassign the task.",
   ].join("\n");
   return { companyId: input.companyId, issueId: input.issueId, interactionId: input.interactionId, cause, leadAgentId, body,
-    clientRequestId };
+    clientRequestId,
+    cardPrompt: `An answer on this task is held, not run: ${HELD_CAUSE_TEXT[cause]}. Release the block or reassign the task to deliver it.` };
 }
 
 /** The assignee's current park names this question, but was written by a run other than the asking run. */

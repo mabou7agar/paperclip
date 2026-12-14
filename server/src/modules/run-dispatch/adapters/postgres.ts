@@ -1244,11 +1244,19 @@ export function createPostgresRunDispatchAdapter(
       // A held answer gets one durable disposition per (interaction, held cause):
       // an escalation comment for the assignee's lead, posted through the comment
       // service in this transaction.
+      // When the assignee has a lead, one card addressed to the lead is created
+      // after this commits (the card and its wake are not part of this transaction).
+      const escalationEffects: PostCommitEffect[] = [];
       if (decision.errorCode === "answer_continuation_held" && typeof context.interactionId === "string") {
         const escalation = await prepareHeldAnswerEscalation(tx as unknown as Db, { companyId: row.companyId, issueId,
           agentId: row.agentId, interactionId: context.interactionId, runId: row.id });
-        if (escalation) await issueService(tx as unknown as Db).addComment(issueId, escalation.body, {},
-          { authorType: "system", clientRequestId: escalation.clientRequestId }, tx);
+        if (escalation) {
+          await issueService(tx as unknown as Db).addComment(issueId, escalation.body, {},
+            { authorType: "system", clientRequestId: escalation.clientRequestId }, tx);
+          if (escalation.leadAgentId) escalationEffects.push({ kind: "answer_escalation_lead_card", companyId: row.companyId,
+            issueId, leadAgentId: escalation.leadAgentId, interactionId: escalation.interactionId, cause: escalation.cause,
+            idempotencyKey: escalation.clientRequestId, prompt: escalation.cardPrompt, detailsMarkdown: escalation.body });
+        }
       }
       // A run cancelled before its provider work started may carry an answer
       // the delivery coalesced into it: hand that answer back to its delivery.
@@ -1298,7 +1306,7 @@ export function createPostgresRunDispatchAdapter(
         outcome: "cancelled",
         reason: decision.reason,
         errorCode: decision.errorCode,
-        postCommitEffects: [statusEffect(row, expectedStatus)],
+        postCommitEffects: [statusEffect(row, expectedStatus), ...escalationEffects],
       };
   }
 

@@ -1692,6 +1692,16 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     eq(issueComments.issueId, issueId), sql`${issueComments.clientRequestId} like ${`answer-escalation:${interactionId}:%`}`));
   const causeOf = (comment: { clientRequestId: string | null }) => comment.clientRequestId?.split(":").pop();
 
+  // The lead's card and the lead's wake on it, from the existing addressed-card path.
+  async function leadCardAndWakes(issueId: string, leadId: string) {
+    const cards = await db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.addresseeAgentId, leadId), sql`${issueThreadInteractions.idempotencyKey} like 'answer-escalation:%'`));
+    // The card path's wake; it may wait behind the task's execution (deferred), as any addressed card's wake does.
+    const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, leadId),
+      sql`${agentWakeupRequests.idempotencyKey} like 'interaction-pending:%'`));
+    return { cards, wakes };
+  }
+
   it("escalates a hold behind another actor's later block once, with its cause, for the lead", async () => {
     const s = await seedQuestionWait();
     await db.update(agents).set({ reportsTo: s.answererId }).where(eq(agents.id, s.askerId));
@@ -1705,6 +1715,12 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(comments.map(causeOf)).toEqual(["block_not_the_assignees_own"]);
     expect(comments[0]).toMatchObject({ authorType: "system" });
     expect(comments[0].body).toContain(`agent ${s.answererId}`);
+    expect(await waitForCondition(async () => (await leadCardAndWakes(s.issueId, s.answererId)).wakes.length > 0)).toBe(true);
+    const { cards, wakes } = await leadCardAndWakes(s.issueId, s.answererId);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "request_confirmation", status: "pending", continuationPolicy: "none",
+      idempotencyKey: `answer-escalation:${s.interactionId}:block_not_the_assignees_own` });
+    expect(wakes.map(wake => wake.idempotencyKey)).toEqual([`interaction-pending:${cards[0].id}`]);
   });
 
   it("gives a question asked in one run and parked in another exactly one escalation, never a run", async () => {
@@ -1721,6 +1737,22 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(mockAdapterExecute).not.toHaveBeenCalled();
     const comments = await escalationComments(s.issueId, s.interactionId);
     expect(comments.map(causeOf)).toEqual(["parked_in_another_run"]);
+    expect(await waitForCondition(async () => (await leadCardAndWakes(s.issueId, s.answererId)).wakes.length > 0)).toBe(true);
+    const { cards, wakes } = await leadCardAndWakes(s.issueId, s.answererId);
+    expect(cards.map(card => card.idempotencyKey)).toEqual([`answer-escalation:${s.interactionId}:parked_in_another_run`]);
+    expect(wakes).toHaveLength(1);
+  });
+
+  it("posts the escalation comment only, with no card or other agent, when the assignee has no lead", async () => {
+    const s = await seedQuestionWait();
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, s.issueId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, s.issueId));
+    await s.wake();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await escalationComments(s.issueId, s.interactionId)).toHaveLength(1);
+    await waitForCondition(async () => false, 500);
+    expect(await db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.issueId, s.issueId),
+      sql`${issueThreadInteractions.idempotencyKey} like 'answer-escalation:%'`))).toEqual([]);
   });
 
   it("holds a dependency-wait answer from a non-addressee even with the assignee's own block provenance", async () => {
