@@ -628,6 +628,68 @@ describe("R-1 candidate binding and coverage", () => {
       expect(next.executionState).toMatchObject({ currentStageId: C.id, currentParticipant: { userId: ctoUserId } });
     });
 
+    describe("F1: a reviewer reassigned as author never underwrites a delta review", () => {
+      // S: review by qa or arch (qa first); C: approval by the CTO.
+      const sharedReview = () => normalizeIssueExecutionPolicy({ stages: [
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: archAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ] })!;
+
+      /** qa approves S at SHA1; changes are requested at SHA2 on S; returns the state before the reassignment. */
+      function qaApprovedThenChangesAtSha2(policy: IssueExecutionPolicy) {
+        const [S] = policy.stages;
+        let issue = submit(draft(policy), declared(SHA1)).issue;
+        issue = approveAs(issue, { agentId: qaAgentId }).issue;
+        issue = requestChangesAs(issue, { userId: ctoUserId }).issue;
+        issue = submit(issue, declared(SHA2)).issue;
+        expect(issue.executionState!.priorCoverage![S.id]).toMatchObject({ sha: SHA1, actorAgentId: qaAgentId });
+        return requestChangesAs(issue, { agentId: qaAgentId }).issue;
+      }
+      const deltaFromSha1 = { sha: SHA3, scope: { type: "delta" as const, baseSha: SHA1 } };
+
+      it("B approves SHA1, changes at SHA2, B becomes author at SHA3: the delta approval on B's base is refused", () => {
+        const policy = sharedReview();
+        const [S, C] = policy.stages;
+        const { issue: reassigned } = reassign(qaApprovedThenChangesAtSha2(policy), qaAgentId);
+        expect(reassigned.executionState!.priorCoverage![S.id]).toBeUndefined();
+        const { issue: atS } = submitAs(reassigned, qaAgentId, declared(SHA3));
+        expect(atS.executionState).toMatchObject({ currentStageId: S.id, currentParticipant: { agentId: archAgentId }, candidate: { generation: 3 } });
+        expect(thrown(() => approveAs(atS, { agentId: archAgentId }, deltaFromSha1)))
+          .toMatchObject({ status: 422, details: { code: "delta_base_uncovered" } });
+        // A whole review by the other reviewer still covers S.
+        expect(approveAs(atS, { agentId: archAgentId }, { sha: SHA3 }).issue.executionState).toMatchObject({ currentStageId: C.id });
+      });
+
+      it("a state persisted before this fix, with B's base still present, is refused at approval", () => {
+        const policy = sharedReview();
+        const [S] = policy.stages;
+        const before = qaApprovedThenChangesAtSha2(policy);
+        const { issue: reassigned } = reassign(before, qaAgentId);
+        const legacy = { ...reassigned, executionState: { ...reassigned.executionState!, priorCoverage: before.executionState!.priorCoverage } };
+        const { issue: atS } = submitAs(legacy, qaAgentId, declared(SHA3));
+        expect(atS.executionState!.priorCoverage![S.id]).toMatchObject({ actorAgentId: qaAgentId });
+        expect(thrown(() => approveAs(atS, { agentId: archAgentId }, deltaFromSha1)))
+          .toMatchObject({ status: 422, details: { code: "delta_base_uncovered" } });
+      });
+
+      it("after a reassignment, a delta base that is itself a delta is refused (its chain may pass through the new author)", () => {
+        const policy = sharedReview();
+        const [S] = policy.stages;
+        const before = qaApprovedThenChangesAtSha2(policy);
+        const qaBase = before.executionState!.priorCoverage![S.id];
+        // A third reviewer's delta at SHA1, whose own base the state cannot attribute.
+        const chained = { [S.id]: { ...qaBase, actorAgentId: fallbackAgentId, scope: { type: "delta" as const, baseSha: SHA2, headSha: SHA1, priorCoverageDecisionId: null } } };
+        const { issue: reassigned } = reassign(before, qaAgentId);
+        const { issue: atS } = submitAs({ ...reassigned, executionState: { ...reassigned.executionState!, priorCoverage: chained } }, qaAgentId, declared(SHA3));
+        expect(thrown(() => approveAs(atS, { agentId: archAgentId }, deltaFromSha1)))
+          .toMatchObject({ status: 422, details: { code: "delta_base_uncovered" } });
+        // Control: with no reassignment in the cycle, the same chained base is accepted as before.
+        const unassigned = { ...atS, executionState: { ...atS.executionState!, priorAuthors: undefined, returnAssignee: { type: "agent" as const, agentId: coderAgentId, userId: null } } };
+        expect(approveAs(unassigned, { agentId: archAgentId }, deltaFromSha1).issue.executionState!.stageCoverage![S.id])
+          .toMatchObject({ scope: { type: "delta", baseSha: SHA1 } });
+      });
+    });
+
     it("leaves the author alone when the assignee is unchanged, unassigned, or named on a submit (preferred reviewer)", () => {
       const issue = changesRequested();
       expect(reassign(issue, coderAgentId).result.patch.executionState).toBeUndefined();

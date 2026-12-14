@@ -253,6 +253,8 @@ export function buildApprovalCoverage(input: {
   actor: Actor;
   decisionId: string;
   now: Date;
+  /** H2/F1: everyone who authored this review cycle; never a delta base's approver. */
+  authors?: readonly (IssueExecutionStagePrincipal | null | undefined)[];
 }): IssueStageCoverage {
   const candidate = input.state.candidate ?? null;
   if (!candidate) {
@@ -297,7 +299,13 @@ export function buildApprovalCoverage(input: {
     const valid = candidate.kind === "git_commit" && base && base.disposition === "accepted" &&
       base.candidateKind === "git_commit" && base.sha === requestedScope.baseSha && base.sha !== candidate.sha &&
       base.repositoryId !== null && base.repositoryId === candidate.repositoryId &&
-      base.stagePolicyKey === key && base.candidateGeneration < candidate.generation && ALLOWED_TRUST.has(base.trust);
+      base.stagePolicyKey === key && base.candidateGeneration < candidate.generation && ALLOWED_TRUST.has(base.trust) &&
+      // F1: an author of this cycle never underwrites it. After a reassignment
+      // a delta base's own chain may pass through the new author's earlier
+      // approval and its approver is not recorded here, so only a whole base counts.
+      !(input.authors ?? []).some((author) => author && (author.type === "agent"
+        ? base.actorAgentId === author.agentId : base.actorUserId === author.userId)) &&
+      !(input.state.priorAuthors?.length && base.scope.type === "delta");
     if (!valid) {
       throw unprocessable("A delta review needs this stage's earlier coverage at the base SHA, in the same repository and stage policy. Review the whole candidate instead.", {
         code: REVIEW_CANDIDATE_CODES.deltaBaseUncovered,

@@ -627,6 +627,10 @@ function rebindChangesRequestedAuthor(state: IssueExecutionState, author: IssueE
     ...(state.stageCoverage
       ? { stageCoverage: Object.fromEntries(Object.entries(state.stageCoverage).filter(([, coverage]) => !byAuthor(coverage))) }
       : {}),
+    // F1: nor may it underwrite a later delta review.
+    ...(state.priorCoverage
+      ? { priorCoverage: Object.fromEntries(Object.entries(state.priorCoverage).filter(([, coverage]) => !byAuthor(coverage))) }
+      : {}),
   };
 }
 
@@ -941,7 +945,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         }
         const decisionId = randomUUID();
         const coverage = buildApprovalCoverage({ stage: activeStage, state: existingState!, echo: input.reviewedCandidate,
-          actor: { ...input.actor, agentId: actor?.type === "agent" ? actor.agentId : null }, decisionId, now });
+          actor: { ...input.actor, agentId: actor?.type === "agent" ? actor.agentId : null }, decisionId, now,
+          authors: cycleAuthors(existingState) });
         // Approval keeps the round count (target 5); only a human or escalation ruling resets it.
         const approvedState = buildCompletedState({
           ...existingState!,
