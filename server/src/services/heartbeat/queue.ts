@@ -4817,6 +4817,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const adoptedComments = pendingComments.filter((wake) => {
             if (wake.id === executionWaitRequestId) return true;
             if (wake.id === opts.queuedCommentInterruptId || wake.id === opts.queuedCommentRequestId) return true;
+            // A card can expire before dispatch. Only its own explicit receipts
+            // above may follow it; leave unrelated comments for normal promotion.
+            if (isInteractionResolutionWakePayload(payload ?? {}) ||
+                hasInteractionContinuationWakeContext(enrichedContextSnapshot)) return false;
             const deferredPayload = parseObject(wake.payload);
             const deferredContext = parseObject(
               deferredPayload[DEFERRED_WAKE_CONTEXT_KEY],
