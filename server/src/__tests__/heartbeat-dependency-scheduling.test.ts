@@ -51,6 +51,11 @@ import { issueService } from "../services/issues.js";
 import { isFamilyTaskAssignee } from "../services/unblock-owner-wake.js";
 import { issueQuestionResponseDeliveries } from "@paperclipai/db";
 import { ANSWER_CONTINUATION_HELD } from "../services/blocked-task-question-answer.js";
+import express from "express";
+import request from "supertest";
+import { issueRoutes } from "../routes/issues.js";
+import { errorHandler } from "../middleware/index.js";
+import { questionResponseDeliveryService, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -1007,7 +1012,11 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   it.each(["repark", "board", "other question", "wrong key", "other author"])(
     "keeps an unrelated question wait parked (%s)", async change => {
       const s = await seedQuestionWait();
-      if (change === "repark") await db.update(issues).set({ blockedTransitionAt: new Date() }).where(eq(issues.id, s.issueId));
+      // A real re-park leaves blocked and enters it again, which bumps the status version.
+      if (change === "repark") {
+        await db.update(issues).set({ status: "todo" }).where(eq(issues.id, s.issueId));
+        await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date() }).where(eq(issues.id, s.issueId));
+      }
       if (change === "board" || change === "other question") {
         await db.update(issues).set({ unblockDescriptor: {
           owner: change === "board" ? "board" : { agentId: s.askerId },
@@ -1051,7 +1060,10 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   it.each(["repark", "board", "other author", "user resolver", "other agent resolver"])(
     "keeps a task parked after the answer idle when the binding breaks (%s)", async change => {
       const s = await seedAnswerThenPark();
-      if (change === "repark") await db.update(issues).set({ blockedTransitionAt: new Date() }).where(eq(issues.id, s.issueId));
+      if (change === "repark") {
+        await db.update(issues).set({ status: "todo" }).where(eq(issues.id, s.issueId));
+        await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date() }).where(eq(issues.id, s.issueId));
+      }
       if (change === "board") await db.update(issues).set({ unblockDescriptor: { owner: "board", action: s.interactionId } })
         .where(eq(issues.id, s.issueId));
       if (change === "other author") await db.update(activityLog).set({ actorId: s.answererId })
@@ -1205,13 +1217,178 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
   });
 
+  async function realDeliveryValues(interactionId: string) {
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+    return questionResponseDeliveryValues({ ...row, kind: "ask_user_questions" } as never);
+  }
+
+  // The real delivery consumer, as the answer path runs it in production.
+  async function deliverAnswer(interactionId: string) {
+    const [existing] = await db.select({ id: issueQuestionResponseDeliveries.id }).from(issueQuestionResponseDeliveries)
+      .where(eq(issueQuestionResponseDeliveries.interactionId, interactionId));
+    if (!existing) await db.insert(issueQuestionResponseDeliveries).values(await realDeliveryValues(interactionId));
+    const outcome = await questionResponseDeliveryService(db, { heartbeat }).deliver(interactionId);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    return outcome;
+  }
+
+  async function answerRuns(companyId: string, interactionId: string) {
+    return db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, wakeStatus: agentWakeupRequests.status,
+      wakeError: agentWakeupRequests.error }).from(heartbeatRuns)
+      .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, `question-response:${interactionId}`)));
+  }
+
+  async function settledAnswerRuns(companyId: string, interactionId: string) {
+    await waitForCondition(async () => (await answerRuns(companyId, interactionId)).every(run => !["queued", "running"].includes(run.status)));
+    return answerRuns(companyId, interactionId);
+  }
+
+  // A real self-park through the issue route, with real clocks: the status and
+  // its activity row commit in one transaction, as the server writes them.
+  async function seedRealSelfPark() {
+    const s = await seedAnsweredQuestionOnBlockedTask({ withSourceComment: false, interactionStatus: "pending", issueStatus: "in_progress" });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, s.blockerId));
+    const askingRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: askingRunId, companyId: s.companyId, agentId: s.askerId, status: "running",
+      contextSnapshot: { issueId: s.issueId } });
+    await db.update(issueThreadInteractions).set({ sourceRunId: askingRunId }).where(eq(issueThreadInteractions.id, s.interactionId));
+    const app = (actor: "asker" | "board") => {
+      const server = express();
+      server.use(express.json());
+      server.use((req, _res, next) => {
+        (req as any).actor = actor === "asker"
+          ? { type: "agent", source: "agent_key", companyId: s.companyId, agentId: s.askerId, runId: askingRunId }
+          : { type: "board", source: "session", userId: "responsible-user", companyIds: [s.companyId] };
+        next();
+      });
+      server.use("/api", issueRoutes(db, {} as any, {}));
+      server.use(errorHandler);
+      return server;
+    };
+    const patch = async (actor: "asker" | "board", body: Record<string, unknown>) => {
+      const response = await request(app(actor)).patch(`/api/issues/${s.issueId}`).send(body);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      // Isolate the answer path: the route's own side wakes (for example the
+      // unblock wake to the owner the park names, here the asker itself) are
+      // settled as if they had already run, so they neither check the task
+      // out nor absorb the answer by coalescing.
+      const side = await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "test_side_wake_suppressed", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, s.companyId), eq(heartbeatRuns.status, "queued"))).returning({ id: heartbeatRuns.id });
+      if (side.length) {
+        await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date() })
+          .where(inArray(agentWakeupRequests.runId, side.map(run => run.id)));
+        await db.update(issues).set({ executionRunId: null, executionLockedAt: null, executionAgentNameKey: null })
+          .where(and(eq(issues.id, s.issueId), inArray(issues.executionRunId, side.map(run => run.id))));
+      }
+    };
+    const park = () => patch("asker", { status: "blocked",
+      unblockDescriptor: { owner: { agentId: s.askerId }, action: `Await lead answer to ${s.interactionId}` } });
+    const answer = (resolver: "addressee" | "user" = "addressee") => db.update(issueThreadInteractions).set({
+      status: "answered", resolvedAt: new Date(),
+      ...(resolver === "addressee" ? { resolvedByAgentId: s.answererId } : { resolvedByUserId: "responsible-user" }),
+      result: { version: 1, answers: [{ questionId: "option", optionIds: ["first"] }] },
+    }).where(eq(issueThreadInteractions.id, s.interactionId));
+    const finishAskingRun = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, askingRunId));
+    return { ...s, askingRunId, patch, park, answer, finishAskingRun };
+  }
+
+  it.each(["park then answer", "answer then park"])(
+    "delivers one continuation after a real route self-park (%s), and none on a second delivery", async order => {
+      const s = await seedRealSelfPark();
+      if (order === "park then answer") { await s.park(); await s.answer(); } else { await s.answer(); await s.park(); }
+      await s.finishAskingRun();
+      await deliverAnswer(s.interactionId);
+      let runs = await settledAnswerRuns(s.companyId, s.interactionId);
+      expect(runs.map(run => [run.status, run.errorCode])).toEqual([["succeeded", null]]);
+      await deliverAnswer(s.interactionId);
+      runs = await settledAnswerRuns(s.companyId, s.interactionId);
+      expect(runs).toHaveLength(1);
+      const all = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, s.companyId));
+      expect(all.filter(run => run.errorCode === "issue_not_in_progress")).toEqual([]);
+    },
+  );
+
+  it.each([
+    { resolver: "addressee" as const, order: "answer after the new blocker" },
+    { resolver: "addressee" as const, order: "answer before the new blocker" },
+    { resolver: "user" as const, order: "answer after the new blocker" },
+    { resolver: "user" as const, order: "answer before the new blocker" },
+  ])("holds the answer when another actor adds a blocker after the self-park ($resolver, $order), then delivers it once on release",
+    async ({ resolver, order }) => {
+      const s = await seedRealSelfPark();
+      const newBlockerId = randomUUID();
+      await db.insert(issues).values({ id: newBlockerId, companyId: s.companyId, title: "Newer hold", status: "todo",
+        priority: "high", responsibleUserId: "responsible-user" });
+      await s.park();
+      if (order === "answer before the new blocker") await s.answer(resolver);
+      await s.patch("board", { blockedByIssueIds: [newBlockerId] });
+      if (order === "answer after the new blocker") await s.answer(resolver);
+      await s.finishAskingRun();
+      await deliverAnswer(s.interactionId);
+      let runs = await settledAnswerRuns(s.companyId, s.interactionId);
+      expect(runs.map(run => [run.status, run.errorCode, run.wakeStatus, run.wakeError]))
+        .toEqual([["cancelled", "answer_continuation_held", "cancelled", ANSWER_CONTINUATION_HELD]]);
+      // While held, another delivery pass starts nothing.
+      await deliverAnswer(s.interactionId);
+      expect(await settledAnswerRuns(s.companyId, s.interactionId)).toHaveLength(1);
+      // The board releases the hold: the answer is delivered once, under its own key.
+      await s.patch("board", { status: "in_progress", blockedByIssueIds: [] });
+      await deliverAnswer(s.interactionId);
+      runs = await settledAnswerRuns(s.companyId, s.interactionId);
+      expect(runs.filter(run => run.status === "succeeded")).toHaveLength(1);
+      await deliverAnswer(s.interactionId);
+      expect((await settledAnswerRuns(s.companyId, s.interactionId)).filter(run => run.status === "succeeded")).toHaveLength(1);
+    },
+  );
+
+  it("delivers only the answer to the question the task parked on (two questions)", async () => {
+    const s = await seedRealSelfPark();
+    const otherId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: otherId, companyId: s.companyId, issueId: s.issueId, kind: "ask_user_questions", status: "answered",
+      createdByAgentId: s.askerId, addresseeAgentId: s.answererId, resolvedByAgentId: s.answererId, resolvedAt: new Date(),
+      sourceRunId: s.askingRunId,
+      payload: { version: 1, questions: [{ id: "option", prompt: "Another?", selectionMode: "single", required: true, options: [{ id: "first", label: "First" }] }] },
+      result: { version: 1, answers: [{ questionId: "option", optionIds: ["first"] }] },
+    });
+    await s.park();
+    await s.answer();
+    await s.finishAskingRun();
+    await deliverAnswer(otherId);
+    expect((await settledAnswerRuns(s.companyId, otherId)).map(run => run.errorCode)).toEqual(["answer_continuation_held"]);
+    await deliverAnswer(s.interactionId);
+    expect((await settledAnswerRuns(s.companyId, s.interactionId)).map(run => run.status)).toEqual(["succeeded"]);
+  });
+
+  it("holds an answer on a task parked by the native status committer instead of its assignee (limit)", async () => {
+    const s = await seedQuestionWait();
+    await db.update(activityLog).set({ actorType: "system", actorId: "native-status-committer", agentId: null })
+      .where(eq(activityLog.entityId, s.issueId));
+    await s.wake();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(await answerWakeRows(s.companyId, s.interactionId)).toEqual([{ status: "cancelled", error: ANSWER_CONTINUATION_HELD }]);
+  });
+
+  it("re-presents a died answer run through the real delivery as one continuation, and none on a second pass", async () => {
+    const s = await seedDiedAnswerRun();
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: s.retryRunId, companyId: s.companyId, expectedStatus: "queued", now: new Date() });
+    await deliverAnswer(s.interactionId);
+    const succeeded = async () => (await settledAnswerRuns(s.companyId, s.interactionId)).filter(run => run.status === "succeeded");
+    expect(await succeeded()).toHaveLength(1);
+    await deliverAnswer(s.interactionId);
+    expect(await succeeded()).toHaveLength(1);
+  });
+
   async function seedDiedAnswerRun(options: { originStatus?: string; started?: boolean; issueStatus?: string } = {}) {
     const s = await seedQuestionWait();
     const originRunId = randomUUID(), originWakeId = randomUUID(), retryRunId = randomUUID(), retryWakeId = randomUUID();
     await db.update(issues).set({ status: options.issueStatus ?? "blocked" }).where(eq(issues.id, s.issueId));
     await db.insert(issueQuestionResponseDeliveries).values({
-      companyId: s.companyId, issueId: s.issueId, interactionId: s.interactionId, correlationId: `question-response:${s.interactionId}`,
-      payloadSha256: "synthetic", status: "fallback_queued", deliveryMode: "wake_fallback",
+      ...await realDeliveryValues(s.interactionId), status: "fallback_queued", deliveryMode: "wake_fallback",
     });
     const context = { issueId: s.issueId, taskId: s.issueId, interactionId: s.interactionId, interactionKind: "ask_user_questions",
       interactionStatus: "answered", mutation: "interaction", wakeReason: "issue_commented", source: "issue.interaction.respond" };

@@ -16057,9 +16057,11 @@ export function issueRoutes(
             ),
           },
         });
-      if (existing.status !== issue.status || existing.assigneeAgentId !== issue.assigneeAgentId) {
+      if (issue.status !== "blocked" || existing.assigneeAgentId !== issue.assigneeAgentId) {
         // Answers held while the task was blocked are handed back to their
         // delivery once the block is released, or superseded by a new owner.
+        // Any later update of an unblocked task settles an answer an earlier
+        // settlement left held.
         // The update has already committed: a failure here leaves the answer
         // held, never dropped, and must not fail the caller's request.
         await settleHeldAnswerContinuations(db, { companyId: issue.companyId, issueId: issue.id }).catch(error => {

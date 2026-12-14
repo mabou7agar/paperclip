@@ -128,58 +128,20 @@ export async function isCurrentQuestionWait(
 }
 
 /**
- * The worker can park on its own question after the answer has already
- * arrived: the answer's wake waited behind the asking run, and that run parked
- * without reading it. `isCurrentQuestionWait` only binds a park made before the
- * answer, so this admits the same self-park when it came after the answer.
- * Every other binding is the same: the park was recorded by the assignee from
- * the asking run, it is still the latest block transition, and its descriptor
- * names this question. Any later re-block or descriptor change by another actor
- * breaks one of those bindings.
+ * The self-park row the assignee wrote for this question, bound by ids and by
+ * the issue's `statusVersion`, never by clocks: the row's `createdAt` is the
+ * database transaction time while `blockedTransitionAt` is the server's clock,
+ * so time comparisons between them fail for a real atomic park. The version
+ * is bumped by the database on every status or assignee change, and by the
+ * issue service when the blockers or descriptor of a blocked task change, so
+ * equality means no later change by any writer. `current: false` finds the
+ * row whatever its version, to tell a task this question parked from one
+ * that waits on blockers alone.
  */
-async function isSelfParkAfterAnswer(
+async function selfParkOnQuestion(
   db: Db,
   input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
-): Promise<boolean> {
-  if (!await isAnsweredQuestionForBlockedTask(db, input)) return false;
-  const interactionId = input.contextSnapshot!.interactionId as string;
-  const q = issueThreadInteractions;
-  const [match] = await db.select({ id: q.id }).from(q)
-    .innerJoin(issues, and(eq(issues.id, q.issueId), eq(issues.companyId, q.companyId)))
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, q.sourceRunId), eq(heartbeatRuns.companyId, q.companyId)))
-    .innerJoin(activityLog, and(
-      eq(activityLog.companyId, q.companyId), eq(activityLog.entityType, "issue"),
-      eq(activityLog.entityId, input.issueId), eq(activityLog.action, "issue.updated"),
-      eq(activityLog.runId, q.sourceRunId), eq(activityLog.actorType, "agent"),
-      eq(activityLog.actorId, input.agentId), eq(activityLog.agentId, input.agentId),
-    ))
-    .where(and(
-      eq(q.id, interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
-      eq(q.status, "answered"), eq(q.continuationPolicy, "wake_assignee"),
-      eq(q.addresseeAgentId, q.resolvedByAgentId), eq(q.createdByAgentId, input.agentId),
-      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "succeeded"),
-      eq(issues.assigneeAgentId, input.agentId), eq(issues.status, "blocked"),
-      gte(issues.blockedTransitionAt, q.resolvedAt),
-      gte(activityLog.createdAt, issues.blockedTransitionAt),
-      sql`${activityLog.details}->>'status' = 'blocked'`,
-      sql`${activityLog.details}->'unblockDescriptor' = ${issues.unblockDescriptor}`,
-      sql`${issues.unblockDescriptor}->'owner'->>'agentId' = ${input.agentId}`,
-      sql`${issues.unblockDescriptor}->>'action' ~* ${"(^|[^a-z0-9-])" + interactionId + "([^a-z0-9-]|$)"}`,
-    )).limit(1);
-  return Boolean(match);
-}
-
-/**
- * The self-park row must still describe the issue. The assignee's park writes
- * its activity row in the status transaction and records the resulting
- * `statusVersion`, which the database bumps on every status or assignee
- * change by any writer. A row without that version (written by an older
- * server or another path), a row without a run, or any later status or
- * assignee change makes the fence fail, and the answer is held, not dropped.
- */
-async function isLatestSelfPark(
-  db: Db,
-  input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
+  options: { current: boolean },
 ): Promise<boolean> {
   const interactionId = input.contextSnapshot!.interactionId as string;
   const q = issueThreadInteractions;
@@ -193,26 +155,61 @@ async function isLatestSelfPark(
     ))
     .where(and(
       eq(q.id, interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
-      eq(issues.assigneeAgentId, input.agentId), eq(issues.status, "blocked"),
-      gte(activityLog.createdAt, issues.blockedTransitionAt),
+      eq(q.createdByAgentId, input.agentId), eq(issues.assigneeAgentId, input.agentId),
       sql`${activityLog.details}->>'status' = 'blocked'`,
-      sql`${activityLog.details}->>'statusVersion' = ${issues.statusVersion}::text`,
-      sql`${activityLog.details}->'unblockDescriptor' = ${issues.unblockDescriptor}`,
+      sql`${activityLog.details}->'unblockDescriptor'->'owner'->>'agentId' = ${input.agentId}`,
+      sql`${activityLog.details}->'unblockDescriptor'->>'action' ~* ${"(^|[^a-z0-9-])" + interactionId + "([^a-z0-9-]|$)"}`,
+      ...(options.current ? [
+        eq(issues.status, "blocked"),
+        sql`${activityLog.details}->>'statusVersion' = ${issues.statusVersion}::text`,
+        sql`${activityLog.details}->'unblockDescriptor' = ${issues.unblockDescriptor}`,
+      ] : []),
     )).limit(1);
   return Boolean(match);
 }
 
 /**
  * The claim-time fact for an answer on a task its assignee parked on that
- * question, in either order of park and answer. It reads server rows only and
- * writes nothing: the hold stays in place and the turn stays restricted.
+ * question, in either order of park and answer. Beyond the delivery's own key
+ * and the answered question (isAnsweredQuestionForBlockedTask) it requires:
+ * the answer came from the question's addressee; the asking run, which wrote
+ * the park, has finished; and the park is still the latest change to the
+ * task. It reads server rows only and writes nothing: the hold stays in place
+ * and the turn stays restricted. The operator's isCurrentQuestionWait is no
+ * longer called: it compares the activity row's database time with the
+ * server-clock block time, which a real atomic park does not satisfy.
  */
 export async function isSelfParkedOnAnsweredQuestion(
   db: Db,
   input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1],
 ): Promise<boolean> {
-  return (await isCurrentQuestionWait(db, input) || await isSelfParkAfterAnswer(db, input)) &&
-    await isLatestSelfPark(db, input);
+  if (!await isAnsweredQuestionForBlockedTask(db, input)) return false;
+  const interactionId = input.contextSnapshot!.interactionId as string;
+  const q = issueThreadInteractions;
+  const [question] = await db.select({ id: q.id }).from(q)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, q.sourceRunId), eq(heartbeatRuns.companyId, q.companyId)))
+    .where(and(
+      eq(q.id, interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
+      eq(q.status, "answered"), eq(q.continuationPolicy, "wake_assignee"),
+      isNotNull(q.addresseeAgentId), eq(q.addresseeAgentId, q.resolvedByAgentId), eq(q.createdByAgentId, input.agentId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "succeeded"),
+    )).limit(1);
+  return Boolean(question) && await selfParkOnQuestion(db, input, { current: true });
+}
+
+/**
+ * The answer turn for a task that waits on unresolved blockers. A task that
+ * waits on blockers alone keeps the existing behaviour. A task its assignee
+ * parked on this very question is held to the self-park fact instead, so a
+ * blocker another actor adds after the park (a newer hold) is not run through.
+ */
+export async function isDependencyBlockedQuestionAnswer(
+  db: Db,
+  input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1] & { issueStatus: string },
+): Promise<boolean> {
+  if (!await isAnsweredQuestionForBlockedTask(db, input)) return false;
+  if (input.issueStatus !== "blocked" || !await selfParkOnQuestion(db, input, { current: false })) return true;
+  return isSelfParkedOnAnsweredQuestion(db, input);
 }
 
 /**
@@ -243,6 +240,13 @@ export async function settleHeldAnswerContinuations(
   input: { companyId: string; issueId: string },
 ): Promise<{ released: string[]; superseded: string[] }> {
   const released: string[] = [], superseded: string[] = [];
+  // Most updates have nothing held: check without taking the issue lock.
+  const [anyHeld] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "cancelled"),
+    eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+  )).limit(1);
+  if (!anyHeld) return { released, superseded };
   await db.transaction(async tx => {
     const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId })
       .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
