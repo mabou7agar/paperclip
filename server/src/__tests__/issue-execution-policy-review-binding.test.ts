@@ -690,6 +690,68 @@ describe("R-1 candidate binding and coverage", () => {
       });
     });
 
+    describe("SR-834-2: after a reassignment only a whole review by a non-author covers a stage", () => {
+      // S: review by qa (B) or arch (C); D: approval by the CTO.
+      const sharedReview = () => normalizeIssueExecutionPolicy({ stages: [
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: archAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ] })!;
+      /** A submit by `author` that names `preferred` as the reviewer, as the PATCH route does. */
+      const submitPreferring = (issue: Issue, author: string, submission: CandidateSubmission, preferred: string) => {
+        const result = applyIssueExecutionPolicyTransition({ issue, policy: issue.executionPolicy, previousPolicy: issue.executionPolicy,
+          requestedStatus: "in_review", requestedAssigneePatch: { assigneeAgentId: preferred, assigneeUserId: null },
+          actor: { agentId: author }, candidateSubmission: submission });
+        return { ...issue, status: result.patch.status as string, assigneeAgentId: result.patch.assigneeAgentId as string,
+          executionState: parseIssueExecutionState(result.patch.executionState) };
+      };
+
+      /** B whole-approves S at SHA1; C delta-approves S at SHA2 on it; D requests changes. */
+      function deltaOnBsApproval(policy: IssueExecutionPolicy) {
+        const [S, D] = policy.stages;
+        let issue = submit(draft(policy), declared(SHA1)).issue;
+        issue = approveAs(issue, { agentId: qaAgentId }).issue;
+        issue = requestChangesAs(issue, { userId: ctoUserId }).issue;
+        issue = submitPreferring(issue, coderAgentId, declared(SHA2), archAgentId);
+        expect(issue.executionState).toMatchObject({ currentStageId: S.id, currentParticipant: { agentId: archAgentId } });
+        issue = approveAs(issue, { agentId: archAgentId }, { sha: SHA2, scope: { type: "delta", baseSha: SHA1 } }).issue;
+        expect(issue.executionState!.stageCoverage![S.id]).toMatchObject({ actorAgentId: archAgentId, scope: { type: "delta", baseSha: SHA1 } });
+        expect(issue.executionState).toMatchObject({ currentStageId: D.id });
+        return requestChangesAs(issue, { userId: ctoUserId }).issue;
+      }
+
+      it("B becomes author and resubmits SHA2 unchanged: S is uncovered, C's delta cannot cover it, C's whole review does", () => {
+        const policy = sharedReview();
+        const [S, D] = policy.stages;
+        const { issue: reassigned } = reassign(deltaOnBsApproval(policy), qaAgentId);
+        expect(reassigned.executionState!.stageCoverage).toEqual({});
+        const { issue: atS } = submitAs(reassigned, qaAgentId, declared(SHA2));
+        expect(atS.executionState).toMatchObject({ status: "pending", currentStageId: S.id, currentParticipant: { agentId: archAgentId },
+          candidate: { generation: 2 }, completedStageIds: [] });
+        expect(thrown(() => approveAs(atS, { agentId: archAgentId }, { sha: SHA2, scope: { type: "delta", baseSha: SHA1 } })))
+          .toMatchObject({ status: 422, details: { code: "delta_base_uncovered", reason: "reassigned_cycle_requires_whole_review" } });
+        const covered = approveAs(atS, { agentId: archAgentId }, { sha: SHA2 }).issue;
+        expect(covered.executionState).toMatchObject({ currentStageId: D.id, completedStageIds: [S.id] });
+      });
+
+      it("a state persisted before this fix, with C's delta still current, does not count S as covered", () => {
+        const policy = sharedReview();
+        const [S] = policy.stages;
+        const before = deltaOnBsApproval(policy);
+        const { issue: reassigned } = reassign(before, qaAgentId);
+        const legacy = { ...reassigned, executionState: { ...reassigned.executionState!, stageCoverage: before.executionState!.stageCoverage } };
+        expect(stageCovered(S, legacy.executionState)).toBe(false);
+        const { issue: atS } = submitAs(legacy, qaAgentId, declared(SHA2));
+        expect(atS.executionState).toMatchObject({ currentStageId: S.id, currentParticipant: { agentId: archAgentId }, completedStageIds: [] });
+      });
+
+      it("control: with no reassignment, an unchanged resubmit still reuses C's delta coverage", () => {
+        const policy = sharedReview();
+        const [S, D] = policy.stages;
+        const { issue: resubmitted } = submit(deltaOnBsApproval(policy), declared(SHA2));
+        expect(resubmitted.executionState).toMatchObject({ currentStageId: D.id, completedStageIds: [S.id] });
+      });
+    });
+
     it("leaves the author alone when the assignee is unchanged, unassigned, or named on a submit (preferred reviewer)", () => {
       const issue = changesRequested();
       expect(reassign(issue, coderAgentId).result.patch.executionState).toBeUndefined();

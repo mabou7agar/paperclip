@@ -22,6 +22,7 @@ import {
   buildApprovalCoverage,
   coverageReceiptLine,
   coveredStageIds,
+  coverageCountsInCycle,
   executionFence,
   firstUncoveredStage,
   REVIEW_CANDIDATE_CODES,
@@ -611,7 +612,8 @@ function cycleAuthors(state: IssueExecutionState | null, author: IssueExecutionS
 /**
  * H2: an authorized reassignment while changes are requested makes the new
  * assignee the author. The replaced author stays excluded from review for the
- * rest of the cycle, and no stage keeps an approval the new author gave.
+ * rest of the cycle. No stage keeps an approval the new author gave, and
+ * after a reassignment only whole reviews by non-authors count (SR-834-2).
  */
 function rebindChangesRequestedAuthor(state: IssueExecutionState, author: IssueExecutionStagePrincipal): IssueExecutionState {
   const priorAuthors = cycleAuthors(state).filter((prior): prior is IssueExecutionStagePrincipal => Boolean(prior) &&
@@ -620,12 +622,14 @@ function rebindChangesRequestedAuthor(state: IssueExecutionState, author: IssueE
   const byAuthor = (coverage: IssueStageCoverage) => author.type === "agent"
     ? coverage.actorAgentId === author.agentId
     : coverage.actorUserId === author.userId;
+  const rebound = { returnAssignee: author, priorAuthors };
   return {
     ...state,
-    returnAssignee: author,
-    priorAuthors,
+    ...rebound,
+    // SR-834-2: only a whole review by none of the cycle's authors stays.
     ...(state.stageCoverage
-      ? { stageCoverage: Object.fromEntries(Object.entries(state.stageCoverage).filter(([, coverage]) => !byAuthor(coverage))) }
+      ? { stageCoverage: Object.fromEntries(Object.entries(state.stageCoverage)
+        .filter(([, coverage]) => !byAuthor(coverage) && coverageCountsInCycle(coverage, rebound))) }
       : {}),
     // F1: nor may it underwrite a later delta review.
     ...(state.priorCoverage

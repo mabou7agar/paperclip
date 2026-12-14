@@ -125,12 +125,27 @@ export function submissionIdentity(submission: CandidateSubmission): CandidateId
     : { kind: "document_revision", sha: null, repositoryId: null, documentRevisionId: submission.documentRevisionId };
 }
 
+/**
+ * H2 (SR-834-2): once a cycle has a reassignment (priorAuthors is not empty),
+ * a receipt counts only if it is a whole review by none of the cycle's
+ * authors. A delta's chain may pass through an author's earlier approval, and
+ * the state cannot tell, so no delta counts. A cycle without a reassignment is
+ * unchanged.
+ */
+export function coverageCountsInCycle(coverage: IssueStageCoverage, state: Pick<IssueExecutionState, "returnAssignee" | "priorAuthors">): boolean {
+  if (!state.priorAuthors?.length) return true;
+  if (coverage.scope.type !== "whole") return false;
+  return ![state.returnAssignee, ...state.priorAuthors].some((author) => author && (author.type === "agent"
+    ? coverage.actorAgentId === author.agentId : coverage.actorUserId === author.userId));
+}
+
 /** The one completion test. Nothing else may decide that a stage is done. */
 export function stageCovered(stage: Pick<IssueExecutionStage, "id" | "type" | "participants">, state: IssueExecutionState | null | undefined): boolean {
   const candidate = state?.candidate;
   const coverage = state?.stageCoverage?.[stage.id];
   if (!candidate || !coverage || candidateUnverifiable(candidate)) return false;
-  return coverage.disposition === "accepted" &&
+  return coverageCountsInCycle(coverage, state) &&
+    coverage.disposition === "accepted" &&
     coverage.candidateGeneration === candidate.generation &&
     coverage.candidateKind === candidate.kind &&
     (candidate.kind === "git_commit"
@@ -292,6 +307,13 @@ export function buildApprovalCoverage(input: {
   const requestedScope = echo?.scope ?? { type: "whole" as const };
   let trust = candidateTrust(candidate);
   let scope: IssueStageCoverage["scope"] = { type: "whole" };
+  if (requestedScope.type === "delta" && input.state.priorAuthors?.length) {
+    // SR-834-2: after a reassignment only a whole review counts (coverageCountsInCycle).
+    throw unprocessable("This review cycle has a reassignment, so a delta review cannot count. Review the whole candidate instead.", {
+      code: REVIEW_CANDIDATE_CODES.deltaBaseUncovered,
+      reason: "reassigned_cycle_requires_whole_review",
+    });
+  }
   if (requestedScope.type === "delta") {
     // Valid by induction: each base was validated when it was written, and
     // its trust already carries the weakest link of its own chain.
@@ -300,12 +322,9 @@ export function buildApprovalCoverage(input: {
       base.candidateKind === "git_commit" && base.sha === requestedScope.baseSha && base.sha !== candidate.sha &&
       base.repositoryId !== null && base.repositoryId === candidate.repositoryId &&
       base.stagePolicyKey === key && base.candidateGeneration < candidate.generation && ALLOWED_TRUST.has(base.trust) &&
-      // F1: an author of this cycle never underwrites it. After a reassignment
-      // a delta base's own chain may pass through the new author's earlier
-      // approval and its approver is not recorded here, so only a whole base counts.
+      // F1: an author of this cycle never underwrites it.
       !(input.authors ?? []).some((author) => author && (author.type === "agent"
-        ? base.actorAgentId === author.agentId : base.actorUserId === author.userId)) &&
-      !(input.state.priorAuthors?.length && base.scope.type === "delta");
+        ? base.actorAgentId === author.agentId : base.actorUserId === author.userId));
     if (!valid) {
       throw unprocessable("A delta review needs this stage's earlier coverage at the base SHA, in the same repository and stage policy. Review the whole candidate instead.", {
         code: REVIEW_CANDIDATE_CODES.deltaBaseUncovered,
