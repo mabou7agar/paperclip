@@ -78,7 +78,8 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(document.status, JSON.stringify(document.body)).toBeLessThan(300);
       const reviewing = await curl({ status: "in_review", documentRevisionId: document.body.latestRevisionId }, undefined, "PATCH", `/api/issues/${created.body.id}`);
       expect(reviewing.status, JSON.stringify(reviewing.body)).toBe(200);
-      const commentApproval = await curl({ body: "## Review: APPROVED\n\nIsolated snapshot contract fixture." }, undefined, "POST", `/api/issues/${created.body.id}/comments`);
+      // R12-2: an approval comment applies only if it names the bound revision.
+      const commentApproval = await curl({ body: `## Review: APPROVED\n\nIsolated snapshot contract fixture. Reviewed ${document.body.latestRevisionId}` }, undefined, "POST", `/api/issues/${created.body.id}/comments`);
       expect(commentApproval.status, JSON.stringify(commentApproval.body)).toBe(201);
       expect((await issueService(db).getById(created.body.id))?.executionState).toMatchObject({ status: "pending", currentStageType: "approval",
         currentParticipant: { type: "user", userId: "second-reviewer" } });

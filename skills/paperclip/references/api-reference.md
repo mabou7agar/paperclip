@@ -459,7 +459,7 @@ Refusals (422 unless noted; nothing is written):
 
 | `details.code` | When | What to do |
 |---|---|---|
-| `candidate_required` | Submit with no candidate; approve on a review with no coverable candidate (`details.reason: candidate_unverifiable` when the candidate has no repository) | Author: name the candidate. Reviewer: request changes so the author resubmits with one |
+| `candidate_required` | Submit with no candidate; approve on a review with no coverable candidate (`details.reason: candidate_unverifiable` when the candidate has no repository; `covered_candidate_unconfirmed` when an unnamed submit finds every stage already covered) | Author: name the candidate. Reviewer: request changes so the author resubmits with one |
 | `candidate_repository_unbound` | The SHA's repository is not bound to the task's workspace or project, or the task has none | Name a bound repository, bind it to the project, or submit a `documentRevisionId` |
 | `candidate_repository_required` | Several repositories are bound and none was named | Resubmit with `candidateRepository`, one of `details.boundRepositories` |
 | `candidate_ambiguous` | Both a SHA and a document revision, or `candidateRepository` without a SHA | Name one candidate |

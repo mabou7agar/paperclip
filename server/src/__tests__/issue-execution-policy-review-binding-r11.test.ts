@@ -152,8 +152,8 @@ describe("R-1.1 follow-ups", () => {
       return issue;
     };
 
-    it("reopen: done → todo or in_progress clears the whole state; the next submit starts at generation 1 with no coverage", () => {
-      for (const status of ["todo", "in_progress"]) {
+    it("reopen: done → todo, in_progress or in_review clears the whole state; the next submit starts at generation 1 with no coverage", () => {
+      for (const status of ["todo", "in_progress", "in_review"]) {
         const reopened = step(done(), { status, actor: { userId: ctoUserId } }).issue;
         expect(reopened.executionState).toBeNull();
         const resubmitted = submit({ ...reopened, assigneeAgentId: coderAgentId, assigneeUserId: null }).issue;
@@ -287,6 +287,38 @@ describe("R-1.1 follow-ups", () => {
     const code = thrown(() => submit(draft(policy))).details?.code;
     expect(code).toBe("no_eligible_reviewer");
     expect(CANDIDATE_REFUSAL_CODES.has(code)).toBe(false);
+  });
+
+  describe("R13-1: an unnamed deferred submit never completes on stale coverage", () => {
+    // Completed at SHA1 with every stage covered, but the issue is not done:
+    // reachable only through a status write that bypasses the transition
+    // (a done → open reopen through the transition clears the state, OP-F6).
+    const completedNotDone = () => {
+      const issue = approveAs(atApproval(), { userId: ctoUserId }).issue;
+      expect(issue.executionState).toMatchObject({ status: "completed" });
+      return { ...issue, status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null };
+    };
+    const deferred = (issue: Issue, status: string) => applyIssueExecutionPolicyTransition({ issue, policy: issue.executionPolicy,
+      previousPolicy: issue.executionPolicy, requestedStatus: status, requestedAssigneePatch: {}, actor: { agentId: coderAgentId },
+      commentBody: "Resubmit", deferCandidateCapture: true });
+
+    it.each(["in_review", "done"])("requested %s: refused with candidate_required (covered_candidate_unconfirmed), no patch", (status) => {
+      const issue = completedNotDone();
+      expect(thrown(() => deferred(issue, status))).toMatchObject({ status: 422,
+        details: { code: "candidate_required", reason: "covered_candidate_unconfirmed" } });
+    });
+
+    it("naming the candidate is the way through: the same SHA stays covered, a new SHA re-runs the stages", () => {
+      const issue = completedNotDone();
+      expect(submit(issue, declared(SHA1)).result.patch.executionState).toBeUndefined();
+      expect(submit(issue, declared(SHA2)).issue.executionState).toMatchObject({ status: "pending", candidate: { generation: 2, sha: SHA2 },
+        currentStageId: issue.executionPolicy!.stages[0].id });
+    });
+
+    it("a deferred submit with an uncovered stage still defers to the lock (R12-1 path unchanged)", () => {
+      const returned = requestChangesAs(atApproval(), { userId: ctoUserId }).issue;
+      expect(deferred(returned, "in_review").candidateCaptureDeferred).toBe(true);
+    });
   });
 
   it("OP-F10: canonical repository ids agree with the source-memory id for every https URL it accepts, and across URL forms", () => {

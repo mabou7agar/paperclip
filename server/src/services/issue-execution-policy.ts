@@ -1207,7 +1207,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // Routing goes to the first uncovered stage in policy order (target 2). An
   // unchanged resubmit therefore resumes at the requesting stage (OSA-666).
   const pendingStage = firstUncoveredStage(input.policy, submittedState);
-  if (!pendingStage) return { patch };
+  if (!pendingStage) {
+    // R13-1: an unnamed submit deferred to the locked capture cannot rely on
+    // the old candidate's coverage: HEAD may have moved. Refuse rather than
+    // complete or close at an uncaptured revision.
+    if (!submission && input.deferCandidateCapture) {
+      throw unprocessable("Every stage is covered at the bound candidate, so the server cannot tell whether your work changed. Name the candidate (reviewRequest.candidateSha, or documentRevisionId) to resubmit.", {
+        code: REVIEW_CANDIDATE_CODES.required,
+        reason: "covered_candidate_unconfirmed",
+      });
+    }
+    return { patch };
+  }
 
   // The requesting stage's participant is preferred only on that same stage.
   const preferredParticipant = (stage: IssueExecutionStage) =>

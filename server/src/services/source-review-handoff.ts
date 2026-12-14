@@ -13,6 +13,20 @@ type Capture = NonNullable<IssueExecutionState["sourceReviewCapture"]>;
 /** Re-route a submit with the candidate captured under the row lock (X06). */
 export type ReviewSubmitRebind = (submission: CandidateSubmission, lockedTask: Task) => Record<string, unknown> | null;
 
+/**
+ * R13-2: the reviewer holding a review stage. A configured participant, or the
+ * company fallback reviewer the transition selected for this stage (A3: the
+ * only way through a self-only stage). The fallback is recorded on the state by
+ * the transition, which never selects the author; it is checked again here.
+ * No other non-participant is accepted.
+ */
+function heldByStageReviewer(stage: { participants: ReadonlyArray<{ agentId?: string | null }> }, state: IssueExecutionState,
+  agentId: string): boolean {
+  if (stage.participants.some(p => p.agentId === agentId)) return true;
+  return state.reviewFallbackParticipant === true && state.currentParticipant?.agentId === agentId &&
+    state.returnAssignee?.agentId !== agentId;
+}
+
 /** Whether a submit on this task will be captured under the row lock, so it may omit a candidate. */
 export async function sourceReviewCaptureConfigured(db: Db, task: Task) {
   if (!process.env.PAPERCLIP_SOURCE_MEMORY_CONFIG || !task.executionWorkspaceId) return false;
@@ -28,9 +42,19 @@ export function configuredSourceReviewTransition(task: Task, requestedStatus: st
   if (parseIssueExecutionState(task.executionState)?.status === "pending") return null;
   const policy = normalizeIssueExecutionPolicy(task.executionPolicy);
   if (!policy?.stages.some(stage => stage.type === "review") || task.assigneeAgentId !== agentId) return null;
-  const transition = applyIssueExecutionPolicyTransition({ issue: task, policy,
-    requestedStatus, requestedAssigneePatch: {}, actor: { agentId, userId: null },
-    ...(submission ? { candidateSubmission: submission } : { deferCandidateCapture: true }) });
+  let transition: ReturnType<typeof applyIssueExecutionPolicyTransition>;
+  try {
+    transition = applyIssueExecutionPolicyTransition({ issue: task, policy,
+      requestedStatus, requestedAssigneePatch: {}, actor: { agentId, userId: null },
+      ...(submission ? { candidateSubmission: submission } : { deferCandidateCapture: true }) });
+  } catch (error) {
+    // R13-1: a native finalization cannot name a candidate. Hold it rather
+    // than complete at an uncaptured revision.
+    if ((error as { details?: { reason?: unknown } }).details?.reason === "covered_candidate_unconfirmed") {
+      sourceReviewCaptureHold("covered_candidate_unconfirmed");
+    }
+    throw error;
+  }
   const state = parseIssueExecutionState(transition.patch.executionState);
   return state?.status === "pending" && (submission || state.currentStageType === "review") ? transition.patch : null;
 }
@@ -98,7 +122,7 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
     // Only a pending review stage gets the reviewer-workspace receipt; any
     // other outcome keeps the candidate (with its captureRef) alone.
     if (state?.status !== "pending" || stage?.type !== "review") return { patch: nextPatch, event: null, captured: true };
-    if (participant?.type !== "agent" || !participant.agentId || !stage.participants.some(p => p.agentId === participant.agentId)) {
+    if (participant?.type !== "agent" || !participant.agentId || !heldByStageReviewer(stage, state, participant.agentId)) {
       sourceReviewCaptureHold("stage_participant_mismatch");
     }
     const capture: Capture = { schema: 1, companyId: task.companyId, issueId: task.id, ...captured,
@@ -109,7 +133,7 @@ export async function prepareSourceReviewHandoff(db: Db, input: {
   // Review runs never recapture: they carry the frozen receipt to the next review stage.
   const stage = policy?.stages.find(stage => stage.id === state!.currentStageId && stage.type === "review");
   const participant = state.currentParticipant;
-  if (!stage || participant?.type !== "agent" || !participant.agentId || !stage.participants.some(p => p.agentId === participant.agentId)) {
+  if (!stage || participant?.type !== "agent" || !participant.agentId || !heldByStageReviewer(stage, state, participant.agentId)) {
     sourceReviewCaptureHold("stage_participant_mismatch");
   }
   if (!workspace?.repoUrl || !await sourceMemoryBindingEnabled({ companyId: task.companyId, projectId: task.projectId,
