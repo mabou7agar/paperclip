@@ -5,7 +5,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, companies, companyMemberships, createDb, heartbeatRuns,
-  heartbeatRunWatchdogDecisions, issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions,
+  heartbeatRunWatchdogDecisions, issueAccessGrants, issueApprovals, issueRecoveryActions, issueRelations, issues,
+  issueThreadInteractions,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { orphanedActiveWorkRoutes } from "../routes/orphaned-active-work.js";
@@ -267,6 +268,29 @@ describePostgres("orphaned active work (OSA-817 R-2, synthetic events)", () => {
       expect(await classify(companyId, a)).toBe("ambiguous:dependency_cycle");
       expect(await classify(companyId, c)).toBe("wait:dependency");
     });
+
+    it("a cycle further upstream is ambiguous; an acyclic diamond is a wait (F1)", async () => {
+      const { companyId, workerId } = await company();
+      const blocked = (values: Partial<typeof issues.$inferInsert> = {}) =>
+        issue(companyId, { assigneeAgentId: workerId, status: "blocked", ...values });
+      // A is blocked by B; B and C block each other. The cycle does not pass through A.
+      const a = await blocked(), b = await blocked(), c = await blocked();
+      // A diamond: top is blocked by left and right, which are both blocked by one open leaf.
+      const top = await blocked(), left = await blocked(), right = await blocked();
+      const leaf = await issue(companyId, { assigneeAgentId: workerId, status: "todo" });
+      await db.insert(issueRelations).values([
+        { companyId, issueId: b, relatedIssueId: a, type: "blocks" },
+        { companyId, issueId: c, relatedIssueId: b, type: "blocks" },
+        { companyId, issueId: b, relatedIssueId: c, type: "blocks" },
+        { companyId, issueId: left, relatedIssueId: top, type: "blocks" },
+        { companyId, issueId: right, relatedIssueId: top, type: "blocks" },
+        { companyId, issueId: leaf, relatedIssueId: left, type: "blocks" },
+        { companyId, issueId: leaf, relatedIssueId: right, type: "blocks" },
+      ]);
+      expect(await classify(companyId, a)).toBe("ambiguous:dependency_cycle");
+      expect(await classify(companyId, top)).toBe("wait:dependency");
+      expect(await classify(companyId, left)).toBe("wait:dependency");
+    });
   });
 
   describe("T-6 episodes", () => {
@@ -458,6 +482,53 @@ describePostgres("orphaned active work (OSA-817 R-2, synthetic events)", () => {
       expect((await findings(issueId)).map((row) => row.action)).toEqual([ORPHANED_ACTIVE_WORK_DETECTED_ACTION]);
     });
 
+    it("a clear-only evaluation never replaces an open episode whose cause changed (F3)", async () => {
+      const { companyId, workerId } = await company();
+      const issueId = await issue(companyId, { assigneeAgentId: workerId });
+      const opened = await evaluateOrphanedActiveWork(db, { companyId, issueId });
+      expect(opened.outcome).toBe("detected");
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+      // A wake enqueue (for example a stale informational alert) sees a different finding.
+      const clearOnly = await evaluateOrphanedActiveWork(db, { companyId, issueId, clearOnly: true });
+      expect(clearOnly).toMatchObject({ outcome: "unchanged", classification: { class: "orphan", cause: "idle_no_event:todo" } });
+      expect((await findings(issueId)).map((row) => row.action)).toEqual([ORPHANED_ACTIVE_WORK_DETECTED_ACTION]);
+      expect((await readOpenOrphanedActiveWorkEpisode(db, companyId, issueId))?.episodeId)
+        .toBe((opened as { episodeId: string }).episodeId);
+      // The next full event replaces it as before.
+      expect((await evaluateOrphanedActiveWork(db, { companyId, issueId })).outcome).toBe("replaced");
+    });
+
+    it("a clear-only evaluation that finds the episode cleared under the lock opens none (F3)", async () => {
+      const { companyId, workerId } = await company();
+      const issueId = await issue(companyId, { assigneeAgentId: workerId });
+      const opened = await evaluateOrphanedActiveWork(db, { companyId, issueId });
+      expect(opened.outcome).toBe("detected");
+      const lockKey = `orphan:${companyId}:${issueId}`;
+      let clearOnly: Promise<unknown> | null = null;
+      let sawWaiter = false;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+        // The clear-only evaluation passes its unlocked pre-check (an episode is open) and waits for the lock.
+        clearOnly = evaluateOrphanedActiveWork(db, { companyId, issueId, clearOnly: true });
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const [{ waiting }] = await db.execute<{ waiting: number }>(
+            sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`);
+          if (waiting > 0) { sawWaiter = true; break; }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        // Another evaluator clears the episode while holding the lock.
+        await tx.insert(activityLog).values({ companyId, actorType: "system", actorId: "orphaned-active-work",
+          action: ORPHANED_ACTIVE_WORK_CLEARED_ACTION, entityType: "issue", entityId: issueId,
+          details: { episodeId: (opened as { episodeId: string }).episodeId, class: "live", cause: "execution",
+            reason: "path_present" } });
+      });
+      expect(sawWaiter).toBe(true);
+      expect(await clearOnly).toMatchObject({ outcome: "none", classification: { class: "orphan" } });
+      expect((await findings(issueId)).map((row) => row.action))
+        .toEqual([ORPHANED_ACTIVE_WORK_DETECTED_ACTION, ORPHANED_ACTIVE_WORK_CLEARED_ACTION]);
+      expect(await readOpenOrphanedActiveWorkEpisode(db, companyId, issueId)).toBeNull();
+    });
+
     it("the wake-enqueue and monitor-consumption transactions carry their hooks", async () => {
       const { readFileSync } = await import("node:fs");
       const queue = readFileSync(new URL("../services/heartbeat/queue.ts", import.meta.url), "utf8");
@@ -607,6 +678,38 @@ describePostgres("orphaned active work (OSA-817 R-2, synthetic events)", () => {
         readCondition: sql`${issues.id} <> ${revoked}` });
       expect(projection.items.map((row) => row.issueId)).toEqual([kept]);
       expect(projection.totals.readableActiveIssues).toBe(1);
+    });
+
+    it("a revoked access grant removes a private issue from the actor's rows and totals, with no 403 (F4)", async () => {
+      const { companyId, workerId } = await company();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "grant-reader",
+        status: "active", membershipRole: "member" });
+      const open = await issue(companyId, { assigneeAgentId: workerId });
+      const privateIssue = await issue(companyId, { assigneeAgentId: workerId, visibility: "private" });
+      await evaluateOrphanedActiveWork(db, { companyId, issueId: privateIssue });
+      const [grant] = await db.insert(issueAccessGrants).values({ issueId: privateIssue, subjectType: "user",
+        subjectId: "grant-reader", source: "explicit", grantedByUserId: "responsible-user" }).returning();
+      // The real actor and the route's own read condition; nothing is supplied by the test.
+      const reader = app({ type: "board", source: "session", userId: "grant-reader", companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "member", status: "active" }] });
+      const read = async () => {
+        const res = await request(reader).get(`/api/companies/${companyId}/orphaned-active-work`);
+        expect(res.status).toBe(200);
+        return res.body as { items: Array<{ issueId: string; recording: string }>; totals: { readableActiveIssues: number } };
+      };
+
+      const granted = await read();
+      expect(granted.items.map((row) => row.issueId).sort()).toEqual([open, privateIssue].sort());
+      expect(granted.items.find((row) => row.issueId === privateIssue)).toMatchObject({ recording: "open" });
+      expect(granted.totals.readableActiveIssues).toBe(2);
+
+      // Revoke it as POST /issues/:id/access-grants/:grantId/revoke does.
+      await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant!.id));
+      const revoked = await read();
+      expect(revoked.items.map((row) => row.issueId)).toEqual([open]);
+      expect(revoked.totals.readableActiveIssues).toBe(1);
+      // The episode itself is untouched: revocation changes what this actor sees, not the record.
+      expect(await readOpenOrphanedActiveWorkEpisode(db, companyId, privateIssue)).not.toBeNull();
     });
 
     it("shows unrecorded orphans, pages with a cursor and a hard cap, and writes nothing", async () => {

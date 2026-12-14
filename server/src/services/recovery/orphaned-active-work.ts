@@ -267,9 +267,39 @@ function readPrincipal(value: unknown): { type: "agent"; agentId: string } | { t
   return null;
 }
 
+/**
+ * True when the walked upstream graph (blocked issue -> its open blockers)
+ * contains a cycle anywhere, not only one through the start issue (F1).
+ * Kahn's algorithm: a node left with an unconsumed incoming edge lies on, or
+ * downstream of, a cycle. An acyclic diamond drains completely.
+ */
+export function upstreamGraphHasCycle(blockersOf: Map<string, string[]>) {
+  const pendingBlockers = new Map<string, number>();
+  const blockedBy = new Map<string, string[]>();
+  for (const [blocked, blockers] of blockersOf) {
+    pendingBlockers.set(blocked, (pendingBlockers.get(blocked) ?? 0) + blockers.length);
+    for (const blocker of blockers) {
+      if (!pendingBlockers.has(blocker)) pendingBlockers.set(blocker, 0);
+      blockedBy.set(blocker, [...(blockedBy.get(blocker) ?? []), blocked]);
+    }
+  }
+  const ready = [...pendingBlockers].filter(([, count]) => count === 0).map(([id]) => id);
+  let drained = 0;
+  while (ready.length > 0) {
+    const id = ready.pop()!;
+    drained += 1;
+    for (const blocked of blockedBy.get(id) ?? []) {
+      const left = pendingBlockers.get(blocked)! - 1;
+      pendingBlockers.set(blocked, left);
+      if (left === 0) ready.push(blocked);
+    }
+  }
+  return drained < pendingBlockers.size;
+}
+
 async function readUnresolvedDependency(db: Db, issue: IssueRow): Promise<"none" | "unresolved" | "cycle" | "unreadable"> {
   const unresolvedBlockers = async (blockedIds: string[]) => db
-    .select({ blockerId: issueRelations.issueId })
+    .select({ blockedId: issueRelations.relatedIssueId, blockerId: issueRelations.issueId })
     .from(issueRelations)
     .innerJoin(issues, eq(issueRelations.issueId, issues.id))
     .where(and(
@@ -282,13 +312,13 @@ async function readUnresolvedDependency(db: Db, issue: IssueRow): Promise<"none"
     ));
   let frontier = [issue.id];
   const seen = new Set<string>([issue.id]);
-  let unresolved = false;
+  // Every edge of the walked graph, so a cycle further upstream is found too.
+  const blockersOf = new Map<string, string[]>();
   while (frontier.length > 0) {
     const rows = await unresolvedBlockers(frontier);
-    if (rows.length > 0) unresolved = true;
     const next: string[] = [];
     for (const row of rows) {
-      if (row.blockerId === issue.id) return "cycle";
+      blockersOf.set(row.blockedId, [...(blockersOf.get(row.blockedId) ?? []), row.blockerId]);
       if (seen.has(row.blockerId)) continue;
       seen.add(row.blockerId);
       next.push(row.blockerId);
@@ -296,7 +326,8 @@ async function readUnresolvedDependency(db: Db, issue: IssueRow): Promise<"none"
     if (seen.size > DEPENDENCY_WALK_LIMIT) return "unreadable";
     frontier = next;
   }
-  return unresolved ? "unresolved" : "none";
+  if (blockersOf.size === 0) return "none";
+  return upstreamGraphHasCycle(blockersOf) ? "cycle" : "unresolved";
 }
 
 async function hasPendingIssueApproval(db: Db, companyId: string, issueId: string) {
@@ -570,7 +601,8 @@ export async function evaluateOrphanedActiveWork(
   input: { companyId: string; issueId: string; now?: Date; clearOnly?: boolean },
 ): Promise<OrphanedActiveWorkEvaluation> {
   // A creation event (a wake enqueue) can only end an episode. Without an open
-  // episode its cost is this one indexed read (R2-X05).
+  // episode its cost is this one indexed read (R2-X05). The read is repeated
+  // under the lock, because another evaluator may clear the episode first.
   if (input.clearOnly && !(await readOpenOrphanedActiveWorkEpisode(db, input.companyId, input.issueId))) {
     return { outcome: "none", classification: null };
   }
@@ -593,6 +625,15 @@ export async function evaluateOrphanedActiveWork(
 
     if (open && fingerprint && open.fingerprint === fingerprint) {
       return { outcome: "unchanged", classification } as const;
+    }
+    // A clear-only evaluation (a creation event such as a wake enqueue, which
+    // may be a stale informational alert) never opens or replaces an episode:
+    // with no open episode, or with a finding that differs from the open one,
+    // it leaves the record as it is for the next full event (F3).
+    if (input.clearOnly && (!open || finding)) {
+      return open
+        ? { outcome: "unchanged", classification } as const
+        : { outcome: "none", classification } as const;
     }
     let clearedEpisodeId: string | null = null;
     if (open) {
