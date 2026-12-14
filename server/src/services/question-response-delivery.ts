@@ -25,7 +25,7 @@ import { logActivity } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { settleReleasedHeldAnswers } from "./blocked-task-question-answer.js";
+import { settleHeldAnswerContinuations } from "./blocked-task-question-answer.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -766,6 +766,19 @@ export function questionResponseDeliveryService(
   async function deliver(
     interactionId: string,
   ): Promise<QuestionResponseDeliveryOutcome | null> {
+    // Settle any answer held on this event's own task before delivering, through
+    // the per-task lookup only. If settling fails, nothing is delivered on this
+    // pass, so a held answer can never be delivered beside its hold.
+    const [scope] = await db.select({ companyId: issueQuestionResponseDeliveries.companyId, issueId: issueQuestionResponseDeliveries.issueId })
+      .from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, interactionId)).limit(1);
+    if (scope) {
+      try {
+        await settleHeldAnswerContinuations(db, scope);
+      } catch (error) {
+        logger.warn({ err: error, interactionId }, "held answer settlement failed; delivery waits for the next event");
+        return null;
+      }
+    }
     const claimed = await claim(interactionId);
     if (!claimed) return terminalOutcome(interactionId);
 
@@ -1334,11 +1347,6 @@ export function questionResponseDeliveryService(
   }
 
   async function sweepPending(limit = 50) {
-    // Holds released outside the issue update transaction are settled here,
-    // on this delivery event, before pending deliveries are processed.
-    await settleReleasedHeldAnswers(db).catch((error) => {
-      logger.warn({ err: error }, "failed to settle released held answers");
-    });
     const sweepAt = now();
     const staleAt = new Date(sweepAt.getTime() - claimStaleMs);
     await db.transaction(async (tx) => {

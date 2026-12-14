@@ -163,7 +163,8 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
     processGroupId: number | null | undefined;
     graceMs?: number;
   }) => Promise<void>;
-  setRunStatus: (runId: string, status: string, patch?: Partial<typeof heartbeatRuns.$inferInsert>) => Promise<HeartbeatRun | null>;
+  setRunStatus: (runId: string, status: string, patch?: Partial<typeof heartbeatRuns.$inferInsert>,
+    options?: { inTransaction?: (tx: Db, updated: HeartbeatRun) => Promise<void> }) => Promise<HeartbeatRun | null>;
   setRunStatusFromLive: (runId: string, status: string, fromStatuses: string[], patch?: Partial<typeof heartbeatRuns.$inferInsert>) => Promise<{
     updated: boolean;
     run: HeartbeatRun | null;

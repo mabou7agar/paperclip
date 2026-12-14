@@ -1,6 +1,7 @@
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
+import { writeWakeupStatusInTx } from "./wakeup-status.js";
 import { notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../../modules/run-dispatch/index.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
@@ -1129,6 +1130,13 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     runId: string,
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
+    options?: {
+      /**
+       * Runs in the status write's own transaction, after the run row is
+       * written, so the caller's related writes commit or roll back with it.
+       */
+      inTransaction?: (tx: Db, updated: typeof heartbeatRuns.$inferSelect) => Promise<void>;
+    },
   ) {
     const previousStatus = await db
       .select()
@@ -1165,8 +1173,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
       };
     }
-    const updated = await writeRunStatus(status, previousStatus, writer =>
-      previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
+    const updated = await writeRunStatus(status, previousStatus, async writer => {
+      const written = await (previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
         ? terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
@@ -1186,6 +1194,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .where(eq(heartbeatRuns.id, runId))
             .returning()
             .then((rows) => rows[0] ?? null));
+      if (written && options?.inTransaction) await options.inTransaction(writer, written);
+      return written;
+    });
 
     if (updated) {
       publishLiveEvent({
@@ -1505,20 +1516,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
   ) {
     if (!wakeupRequestId) return;
-    await db.transaction(async tx => {
-      const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status })
-        .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
-      if (!current || current.status === "cancelled") return;
-      if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
-        await notifyExternalConversationSettlement(tx, { companyId: current.companyId });
-      }
-      await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
-      await tx.update(agentWakeupRequests)
-        .set({ status, ...patch, updatedAt: new Date() })
-
-
-        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
-    });
+    await db.transaction(async tx => writeWakeupStatusInTx(tx as unknown as Db, wakeupRequestId, status, patch));
   }
 
   async function addContinuationExhaustedCommentOnce(input: {
@@ -3179,3 +3177,4 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     clearDetachedRunWarning,
   };
 }
+

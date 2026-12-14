@@ -180,7 +180,7 @@ import {
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
-import { settleHeldAnswerContinuations } from "./blocked-task-question-answer.js";
+import { requestHeldAnswerRecheck, settleHeldAnswerContinuations } from "./blocked-task-question-answer.js";
 import { parseObject } from "../adapters/utils.js";
 import {
   hydrateSuccessfulRunHandoffLiveness,
@@ -11981,7 +11981,12 @@ export function issueService(db: Db) {
           // A failure rolls back only its savepoint: the answer stays held for
           // the question-delivery consumer's re-check, and the update commits.
           await settleHeldAnswerContinuations(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id })
-            .catch((error: unknown) => logger.warn({ err: error, issueId: updated.id }, "failed to settle held answers in issue update"));
+            .catch(async (error: unknown) => {
+              logger.warn({ err: error, issueId: updated.id }, "failed to settle held answers in issue update; requesting a re-check");
+              await requestHeldAnswerRecheck(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id })
+                .catch((recheckError: unknown) => logger.warn({ err: recheckError, issueId: updated.id },
+                  "held answer re-check request failed; the answers stay held"));
+            });
         }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
