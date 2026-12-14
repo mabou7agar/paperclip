@@ -25,6 +25,7 @@ import { logActivity } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { settleReleasedHeldAnswers } from "./blocked-task-question-answer.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -1333,6 +1334,11 @@ export function questionResponseDeliveryService(
   }
 
   async function sweepPending(limit = 50) {
+    // Holds released outside the issue update transaction are settled here,
+    // on this delivery event, before pending deliveries are processed.
+    await settleReleasedHeldAnswers(db).catch((error) => {
+      logger.warn({ err: error }, "failed to settle released held answers");
+    });
     const sweepAt = now();
     const staleAt = new Date(sweepAt.getTime() - claimStaleMs);
     await db.transaction(async (tx) => {

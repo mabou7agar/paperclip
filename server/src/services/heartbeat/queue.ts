@@ -186,7 +186,7 @@ import {
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { allowsDependencyBlockedWake, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
-import { isAnsweredQuestionForBlockedTask } from "../blocked-task-question-answer.js";
+import { isAnsweredQuestionForBlockedTask, rearmAnswersCoalescedIntoCancelledRun } from "../blocked-task-question-answer.js";
 import { verifyBlockerParkedWake } from "../blocker-parked-wakeups.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
@@ -1869,6 +1869,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     await db.transaction(async tx => {
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
       await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId });
+      // The queued run never started: an answer coalesced into it goes back to its delivery.
+      await rearmAnswersCoalescedIntoCancelledRun(tx as unknown as Db, cancelled);
       await tx
       .update(issues)
       .set({

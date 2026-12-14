@@ -411,7 +411,6 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
-import { settleHeldAnswerContinuations } from "../services/blocked-task-question-answer.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -15315,7 +15314,13 @@ export function issueRoutes(
       // which records the actor, the run and the resulting status version,
       // commit together. An answer to the assignee's question is admitted on
       // that row only, so a failed activity insert also rolls the park back.
-      const agentSelfParks = enteringBlocked && actor.actorType === "agent" && Boolean(actor.agentId) &&
+      // A blocked task's own assignee changing its blockers or descriptor is a
+      // fresh block decision (the issue service bumps the status version), so
+      // it is recorded the same way: it is the positive provenance an answer
+      // to a dependency wait needs.
+      const assigneeReblocks = existing.status === "blocked" && (updateFields.status ?? existing.status) === "blocked" &&
+        (Array.isArray(req.body.blockedByIssueIds) || updateFields.unblockDescriptor !== undefined);
+      const agentSelfParks = (enteringBlocked || assigneeReblocks) && actor.actorType === "agent" && Boolean(actor.agentId) &&
         existing.assigneeAgentId === actor.agentId &&
         (updateFields.assigneeAgentId === undefined || updateFields.assigneeAgentId === actor.agentId);
       const persistReviewActivityTransactionally =
@@ -16057,17 +16062,6 @@ export function issueRoutes(
             ),
           },
         });
-      if (issue.status !== "blocked" || existing.assigneeAgentId !== issue.assigneeAgentId) {
-        // Answers held while the task was blocked are handed back to their
-        // delivery once the block is released, or superseded by a new owner.
-        // Any later update of an unblocked task settles an answer an earlier
-        // settlement left held.
-        // The update has already committed: a failure here leaves the answer
-        // held, never dropped, and must not fail the caller's request.
-        await settleHeldAnswerContinuations(db, { companyId: issue.companyId, issueId: issue.id }).catch(error => {
-          logger.warn({ err: error, issueId: issue.id }, "failed to settle held answer continuations after issue update");
-        });
-      }
       if (transition.reviewerFallback) {
         // Recorded after the update committed, so it never describes a review that did not start.
         await logActivity(db, {

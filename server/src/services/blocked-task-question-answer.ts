@@ -1,7 +1,7 @@
 import { and, eq, gte, lte, sql, isNotNull, ne, notInArray, or } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { inArray } from "drizzle-orm";
-import { agentWakeupRequests, issueQuestionResponseDeliveries } from "@paperclipai/db";
+import { agentWakeupRequests, agents, issueComments, issueQuestionResponseDeliveries } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -198,18 +198,53 @@ export async function isSelfParkedOnAnsweredQuestion(
 }
 
 /**
- * The answer turn for a task that waits on unresolved blockers. A task that
- * waits on blockers alone keeps the existing behaviour. A task its assignee
- * parked on this very question is held to the self-park fact instead, so a
- * blocker another actor adds after the park (a newer hold) is not run through.
+ * Positive provenance for a blocked task's current block: the latest block
+ * decision (the row recording the issue's current status version) was written
+ * by the assignee itself, from one of its runs. The assignee's park and its
+ * own blocker or descriptor changes record this atomically. Any later change
+ * by another writer bumps the version, and a writer that records no row, a
+ * null run or no version leaves no such row, so the provenance is unverified.
+ */
+async function isAssigneesCurrentBlock(
+  db: Db,
+  input: { companyId: string; issueId: string; agentId: string },
+): Promise<boolean> {
+  const [match] = await db.select({ id: activityLog.id }).from(issues)
+    .innerJoin(activityLog, and(
+      eq(activityLog.companyId, issues.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, input.issueId), eq(activityLog.action, "issue.updated"),
+      isNotNull(activityLog.runId), eq(activityLog.actorType, "agent"),
+      eq(activityLog.actorId, input.agentId), eq(activityLog.agentId, input.agentId),
+    ))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, activityLog.runId), eq(heartbeatRuns.companyId, issues.companyId),
+      eq(heartbeatRuns.agentId, input.agentId)))
+    .where(and(
+      eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
+      eq(issues.assigneeAgentId, input.agentId), eq(issues.status, "blocked"),
+      sql`${activityLog.details}->>'statusVersion' = ${issues.statusVersion}::text`,
+    )).limit(1);
+  return Boolean(match);
+}
+
+/**
+ * The answer turn for a task that waits on unresolved blockers.
+ * - A task its assignee parked on this very question is held to the
+ *   self-park fact.
+ * - Otherwise the existing dependency-wait turn needs positive provenance
+ *   that the current block is the assignee's own (isAssigneesCurrentBlock).
+ *   A block another actor imposed or changed later, or one whose provenance
+ *   can't be verified, refuses: the answer is held, not run through it.
+ * - A `todo` task waiting on blockers is not parked and keeps the existing
+ *   behaviour.
  */
 export async function isDependencyBlockedQuestionAnswer(
   db: Db,
   input: Parameters<typeof isAnsweredQuestionForBlockedTask>[1] & { issueStatus: string },
 ): Promise<boolean> {
   if (!await isAnsweredQuestionForBlockedTask(db, input)) return false;
-  if (input.issueStatus !== "blocked" || !await selfParkOnQuestion(db, input, { current: false })) return true;
-  return isSelfParkedOnAnsweredQuestion(db, input);
+  if (input.issueStatus !== "blocked") return true;
+  if (await selfParkOnQuestion(db, input, { current: false })) return isSelfParkedOnAnsweredQuestion(db, input);
+  return isAssigneesCurrentBlock(db, input);
 }
 
 /**
@@ -240,14 +275,16 @@ export async function settleHeldAnswerContinuations(
   input: { companyId: string; issueId: string },
 ): Promise<{ released: string[]; superseded: string[] }> {
   const released: string[] = [], superseded: string[] = [];
-  // Most updates have nothing held: check without taking the issue lock.
-  const [anyHeld] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "cancelled"),
-    eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD),
-    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
-  )).limit(1);
-  if (!anyHeld) return { released, superseded };
+  // Its own (sub)transaction: inside an issue update this is a savepoint, so
+  // any failure here rolls back only the settlement.
   await db.transaction(async tx => {
+    // Most updates have nothing held: check before taking the issue lock.
+    const [anyHeld] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "cancelled"),
+      eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD),
+      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+    )).limit(1);
+    if (!anyHeld) return;
     const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId })
       .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
       .for("update").limit(1);
@@ -261,15 +298,24 @@ export async function settleHeldAnswerContinuations(
     const now = new Date();
     for (const row of held) {
       const interactionId = row.idempotencyKey!.slice("question-response:".length);
-      const [question] = isUuidLike(interactionId) ? await tx.select({ id: issueThreadInteractions.id })
-        .from(issueThreadInteractions).where(and(
-          eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, input.companyId),
-          eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.status, "answered"),
-          eq(issueThreadInteractions.createdByAgentId, row.agentId),
+      const q = issueThreadInteractions;
+      const [question] = isUuidLike(interactionId) ? await tx.select({
+        addresseeAgentId: q.addresseeAgentId, addresseeUserId: q.addresseeUserId,
+        resolvedByAgentId: q.resolvedByAgentId, resolvedByUserId: q.resolvedByUserId,
+        sourceRunId: q.sourceRunId, sourceRunAgentId: heartbeatRuns.agentId,
+      }).from(q)
+        .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, q.sourceRunId), eq(heartbeatRuns.companyId, q.companyId)))
+        .where(and(
+          eq(q.id, interactionId), eq(q.companyId, input.companyId), eq(q.issueId, input.issueId),
+          eq(q.status, "answered"), eq(q.createdByAgentId, row.agentId),
         )).limit(1) : [];
-      const releasable = Boolean(issue && question && issue.assigneeAgentId === row.agentId &&
-        RELEASING_TASK_STATUSES.includes(issue.status));
-      if (releasable) {
+      // Settling is a claim: the same addressee and source-run checks apply.
+      const verified = Boolean(question &&
+        ((question.addresseeAgentId != null && question.resolvedByAgentId === question.addresseeAgentId) ||
+          (question.addresseeUserId != null && question.resolvedByUserId === question.addresseeUserId)) &&
+        (question.sourceRunId == null || question.sourceRunAgentId === row.agentId));
+      const owned = Boolean(issue && issue.assigneeAgentId === row.agentId);
+      if (owned && verified && RELEASING_TASK_STATUSES.includes(issue!.status)) {
         const [delivery] = await tx.update(issueQuestionResponseDeliveries).set({
           status: "pending", deliveryMode: null, targetRunId: null, targetTurnId: null,
           lastErrorCode: ANSWER_CONTINUATION_RELEASED, updatedAt: now,
@@ -284,8 +330,10 @@ export async function settleHeldAnswerContinuations(
         await tx.update(agentWakeupRequests).set({ error: ANSWER_CONTINUATION_RELEASED, updatedAt: now })
           .where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD)));
         released.push(row.id);
-      } else if (!issue || issue.assigneeAgentId !== row.agentId || !question ||
-          ["done", "cancelled", "backlog"].includes(issue.status)) {
+      } else if (!owned || !question || ["done", "cancelled", "backlog"].includes(issue!.status) ||
+          (RELEASING_TASK_STATUSES.includes(issue!.status) && !verified)) {
+        // Reassigned, closed, or released with an answer that fails the claim
+        // checks: recorded explicitly, not left held and not delivered.
         await tx.update(agentWakeupRequests).set({ error: ANSWER_CONTINUATION_SUPERSEDED, updatedAt: now })
           .where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD)));
         superseded.push(row.id);
@@ -294,6 +342,112 @@ export async function settleHeldAnswerContinuations(
     if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
   });
   return { released, superseded };
+}
+
+/**
+ * The question-delivery consumer's bounded re-check for holds released by a
+ * writer outside the issue service's update transaction (raw recovery writes,
+ * or a settlement that failed). It runs only when the consumer processes a
+ * delivery event, never on a timer, settles at most `limit` tasks per pass,
+ * and every transition is the same guarded, idempotent one as above.
+ */
+export async function settleReleasedHeldAnswers(db: Db, limit = 25): Promise<number> {
+  const tasks = await db.selectDistinct({ companyId: agentWakeupRequests.companyId, issueId: issues.id })
+    .from(agentWakeupRequests)
+    .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
+      sql`${issues.id}::text = ${agentWakeupRequests.payload} ->> 'issueId'`))
+    .where(and(
+      eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, ANSWER_CONTINUATION_HELD),
+      sql`${agentWakeupRequests.idempotencyKey} LIKE 'question-response:%'`,
+      or(ne(issues.status, "blocked"), sql`${issues.assigneeAgentId} is distinct from ${agentWakeupRequests.agentId}`),
+    )).limit(limit);
+  let settled = 0;
+  for (const task of tasks) {
+    const result = await settleHeldAnswerContinuations(db, task);
+    settled += result.released.length + result.superseded.length;
+  }
+  return settled;
+}
+
+/**
+ * The question-delivery consumer can deliver an answer by coalescing it into a
+ * queued run of the same assignee on the same task. If that run is cancelled
+ * before it starts, the answer was never presented. Called in the cancelling
+ * transaction: the answer's durable delivery is re-armed so it sends the wake
+ * again under its own `question-response:` key. At most once per (interaction,
+ * cancelled run): the re-arm clears the delivery's target. Never for a run of
+ * another agent than the task's current assignee.
+ */
+export async function rearmAnswersCoalescedIntoCancelledRun(
+  tx: Db,
+  run: { id: string; companyId: string; agentId: string },
+): Promise<number> {
+  const rearmed = await tx.update(issueQuestionResponseDeliveries).set({
+    status: "pending", deliveryMode: null, targetRunId: null, targetTurnId: null,
+    lastErrorCode: "coalesced_run_cancelled", updatedAt: new Date(),
+  }).where(and(
+    eq(issueQuestionResponseDeliveries.companyId, run.companyId),
+    eq(issueQuestionResponseDeliveries.targetRunId, run.id),
+    eq(issueQuestionResponseDeliveries.deliveryMode, "coalesced"),
+    eq(issueQuestionResponseDeliveries.status, "delivered"),
+    sql`exists (select 1 from ${issues} where ${issues.id} = ${issueQuestionResponseDeliveries.issueId}
+      and ${issues.companyId} = ${run.companyId} and ${issues.assigneeAgentId} = ${run.agentId})`,
+  )).returning({ id: issueQuestionResponseDeliveries.id });
+  if (rearmed.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+  return rearmed.length;
+}
+
+const FAILED_ASKING_RUN_STATUSES = ["failed", "cancelled", "timed_out"];
+
+/**
+ * The asking run can die after its self-park committed. While it is active the
+ * answer's wake waits behind it (the run holds the task's execution, so the
+ * wake is deferred, never coalesced into it). Once it has failed, the
+ * self-park fact can't pass: it requires a finished, successful asking run,
+ * and that guard is not relaxed. Recovery is therefore not eligible, and
+ * exactly one escalation is recorded on the task for the assignee's lead, in
+ * the transaction that holds the answer. It is deduplicated per question.
+ */
+export async function escalateAnswerHeldByFailedAskingRun(
+  tx: Db,
+  input: { companyId: string; issueId: string; agentId: string; interactionId: string; runId: string },
+): Promise<boolean> {
+  if (!isUuidLike(input.interactionId)) return false;
+  const q = issueThreadInteractions;
+  const [question] = await tx.select({ sourceRunId: q.sourceRunId, sourceStatus: heartbeatRuns.status }).from(q)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, q.sourceRunId), eq(heartbeatRuns.companyId, q.companyId)))
+    .where(and(
+      eq(q.id, input.interactionId), eq(q.issueId, input.issueId), eq(q.companyId, input.companyId),
+      eq(q.status, "answered"), eq(q.createdByAgentId, input.agentId),
+      isNotNull(q.addresseeAgentId), eq(q.addresseeAgentId, q.resolvedByAgentId),
+      eq(heartbeatRuns.agentId, input.agentId), inArray(heartbeatRuns.status, FAILED_ASKING_RUN_STATUSES),
+    )).limit(1);
+  const selfPark = { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
+    contextSnapshot: { interactionId: input.interactionId }, idempotencyKey: null };
+  if (!question || !await selfParkOnQuestion(tx, selfPark, { current: true })) return false;
+  // Serialize with any other holder of this answer before the dedup check.
+  await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
+  const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    sql`${issueComments.metadata} ->> 'answerContinuationEscalation' = ${input.interactionId}`,
+  )).limit(1);
+  if (existing) return false;
+  const [assignee] = await tx.select({ reportsTo: agents.reportsTo }).from(agents)
+    .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).limit(1);
+  const lead = assignee?.reportsTo ? `agent ${assignee.reportsTo}` : "the task's responsible owner";
+  await tx.insert(issueComments).values({
+    companyId: input.companyId, issueId: input.issueId, authorType: "system",
+    body: [
+      `**Answer held: the asking run failed after parking this task** (for ${lead}).`,
+      "",
+      `- Question \`${input.interactionId}\` is answered, and this task is parked on it by its assignee.`,
+      `- The run that asked and parked, \`${question.sourceRunId}\`, ended \`${question.sourceStatus}\`, so the answer can't be run through the self-park check, and that check is not relaxed.`,
+      "- To deliver the answer, move the task out of `blocked` (it is delivered once), or reassign the task.",
+    ].join("\n"),
+    metadata: { answerContinuationEscalation: input.interactionId, askingRunId: question.sourceRunId, heldRunId: input.runId } as never,
+  });
+  return true;
 }
 
 const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";

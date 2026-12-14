@@ -44,7 +44,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
-import { ANSWERABLE_WAITING_TASK_STATUSES, ANSWER_CONTINUATION_HELD, isAnsweredQuestionForBlockedTask, isDependencyBlockedQuestionAnswer, isSelfParkedOnAnsweredQuestion, representDiedAnswerRun } from "../../../services/blocked-task-question-answer.js";
+import { ANSWERABLE_WAITING_TASK_STATUSES, ANSWER_CONTINUATION_HELD, isAnsweredQuestionForBlockedTask, isDependencyBlockedQuestionAnswer, isSelfParkedOnAnsweredQuestion, escalateAnswerHeldByFailedAskingRun, rearmAnswersCoalescedIntoCancelledRun, representDiedAnswerRun } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -1241,6 +1241,13 @@ export function createPostgresRunDispatchAdapter(
       const context = parseObject(row.contextSnapshot);
       if (decision.errorCode === "issue_not_in_progress")
         await representDiedAnswerRun(tx as unknown as Db, { companyId: row.companyId, issueId, retryRun: row, now });
+      if (decision.errorCode === "answer_continuation_held" && typeof context.interactionId === "string")
+        await escalateAnswerHeldByFailedAskingRun(tx as unknown as Db, { companyId: row.companyId, issueId,
+          agentId: row.agentId, interactionId: context.interactionId, runId: row.id });
+      // A run cancelled before its provider work started may carry an answer
+      // the delivery coalesced into it: hand that answer back to its delivery.
+      if (expectedStatus === "queued" || providerDispatchNotStarted)
+        await rearmAnswersCoalescedIntoCancelledRun(tx as unknown as Db, row);
       if (decision.errorCode === "issue_waiting_for_response" && context.connectionIntentResolution === "existing_connection"
         && context.source === "connection_intent.resolved" && context.interactionKind === "connection_intent"
         && typeof context.interactionId === "string") {

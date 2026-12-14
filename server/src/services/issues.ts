@@ -180,6 +180,7 @@ import {
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
+import { settleHeldAnswerContinuations } from "./blocked-task-question-answer.js";
 import { parseObject } from "../adapters/utils.js";
 import {
   hydrateSuccessfulRunHandoffLiveness,
@@ -11974,6 +11975,14 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (receiptExisting.status !== updated.status || receiptExisting.assigneeAgentId !== updated.assigneeAgentId) {
+          // OSA-809: answers held while the task was blocked are released or
+          // superseded with the change that ends the block, in this transaction.
+          // A failure rolls back only its savepoint: the answer stays held for
+          // the question-delivery consumer's re-check, and the update commits.
+          await settleHeldAnswerContinuations(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id })
+            .catch((error: unknown) => logger.warn({ err: error, issueId: updated.id }, "failed to settle held answers in issue update"));
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
