@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { pendingBlockInput } from "../services/issue-question-context.js";
+import { answeredQuestionWakeKey, isSelfParkedOnAnsweredQuestion } from "../services/blocked-task-question-answer.js";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, companies, companyMemberships, createDb, heartbeatRuns, issueQuestionResponseDeliveries,
+  activityLog, agents, agentWakeupRequests, approvals, issueApprovals, companies, companyMemberships, createDb, heartbeatRuns, issueQuestionResponseDeliveries,
   issues, issueThreadInteractions,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -75,6 +77,87 @@ describePostgres("agent self-park and held answers (synthetic events)", () => {
   async function updatedRows(issueId: string) {
     return db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated")));
   }
+
+  async function pendingFixture(status = "in_progress") {
+    const f = await fixture({status});
+    await db.update(issueThreadInteractions).set({
+      status: "pending", resolvedAt: null, resolvedByAgentId: null, result: null, continuationPolicy: "wake_assignee",
+    }).where(eq(issueThreadInteractions.id, f.interactionId));
+    return f;
+  }
+
+  it("binds a single addressed question to its own worker and accepts only its original delivery key", async () => {
+    const f = await pendingFixture();
+    const response = await request(f.app()).patch(`/api/issues/${f.issueId}`).send({status: "blocked"}).expect(200);
+    expect(response.body).toMatchObject({ status: "blocked", id: f.issueId });
+    expect((await updatedRows(f.issueId))[0].details).toMatchObject(f.selfPark);
+    await db.update(heartbeatRuns).set({status: "succeeded"}).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issueThreadInteractions).set({status: "answered", resolvedAt: new Date(),
+      resolvedByAgentId: f.otherAgentId, result: {version: 1, answers: [{questionId: "q", optionIds: ["a"]}]},
+    }).where(eq(issueThreadInteractions.id, f.interactionId));
+    const input = {companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+      contextSnapshot: {source: "issue.interaction.respond", wakeReason: "issue_commented", mutation: "interaction",
+        interactionKind: "ask_user_questions", interactionStatus: "answered", interactionId: f.interactionId},
+      idempotencyKey: answeredQuestionWakeKey(f.interactionId)};
+    expect(await isSelfParkedOnAnsweredQuestion(db, input)).toBe(true);
+    expect(await isSelfParkedOnAnsweredQuestion(db, {...input, idempotencyKey: "replay"})).toBe(false);
+  });
+
+  it("does not guess across agents, source runs, explicit waits or multiple pending interactions", async () => {
+    const f = await pendingFixture();
+    const read = () => pendingBlockInput(db, f.companyId, f.issueId);
+    expect((await read()).selfWait(f.otherAgentId, f.runId)).toBeUndefined();
+    expect((await read()).selfWait(f.agentId, randomUUID())).toBeUndefined();
+    const [q] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    await db.insert(issueThreadInteractions).values({...q, id: randomUUID(), idempotencyKey: null});
+    expect((await read()).selfWait(f.agentId, f.runId)).toBeUndefined();
+  });
+
+  it("respects an explicit descriptor even when a single question is eligible", async () => {
+    const f = await pendingFixture();
+    const explicit = {owner: {agentId: f.agentId}, action: "Await independent validation"};
+    await request(f.app()).patch(`/api/issues/${f.issueId}`).send({status: "blocked", unblockDescriptor: explicit}).expect(200);
+    expect((await updatedRows(f.issueId))[0].details).toMatchObject({unblockDescriptor: explicit});
+  });
+
+  it("leaves document questions, disabled continuations and authority requests unbound", async () => {
+    const f = await pendingFixture();
+    for (const patch of [
+      { payload: {version: 1, target: {type: "issue_document"}} },
+      { payload: {version: 1, toolAction: {}} },
+      { payload: {version: 1}, continuationPolicy: "none" },
+    ]) {
+      await db.update(issueThreadInteractions).set(patch).where(eq(issueThreadInteractions.id, f.interactionId));
+      const input = await pendingBlockInput(db, f.companyId, f.issueId);
+      expect(input.pending).toBe(true);
+      expect(input.selfWait(f.agentId, f.runId)).toBeUndefined();
+    }
+  });
+
+  it.each(["approval", "dependency", "board", "todo", "user", "self"])(
+    "does not infer a question wait for %s", async (reason) => {
+      const f = await pendingFixture(reason === "todo" ? "todo" : "in_progress");
+      const {companyId, issueId, interactionId} = f;
+      const body: {status: string; blockedByIssueIds?: string[]} = {status: "blocked"};
+      if (reason === "approval") {
+        const approvalId = randomUUID();
+        await db.insert(approvals).values({id: approvalId, companyId, type: "hire_agent", payload: {}});
+        await db.insert(issueApprovals).values({companyId, issueId, approvalId});
+      }
+      if (reason === "dependency") {
+        const id = randomUUID();
+        await db.insert(issues).values({id, companyId, title: "Dependency", status: "todo"});
+        body.blockedByIssueIds = [id];
+      }
+      if (reason === "user" || reason === "self") {
+        await db.update(issueThreadInteractions).set({
+          addresseeUserId: reason === "user" ? "responsible-user" : null,
+          addresseeAgentId: reason === "self" ? f.agentId : null,
+        }).where(eq(issueThreadInteractions.id, interactionId));
+      }
+      await request(f.app(reason === "board" ? "board" : "agent")).patch(`/api/issues/${issueId}`).send(body).expect(200);
+      expect((await updatedRows(issueId))[0].details).not.toHaveProperty("unblockDescriptor");
+    });
 
   it("commits the self-park and its activity row, with actor, run and status version, together", async () => {
     const f = await fixture();

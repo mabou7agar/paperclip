@@ -35,7 +35,7 @@ import {
   loadRunBoundIssue,
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
-import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { activeIssueInteractionCondition, pendingBlockInput, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
@@ -15150,6 +15150,64 @@ export function issueRoutes(
       if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
         throw unprocessable("unblockDescriptor requires blocked status");
       }
+      const enteringBlocked =
+        existing.status !== "blocked" && updateFields.status === "blocked";
+      if (enteringBlocked) {
+        const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
+          ? [...new Set(req.body.blockedByIssueIds as string[])]
+          : null;
+        const hasUnresolvedBlocker = requestedBlockerIds
+          ? requestedBlockerIds.length > 0 &&
+            (await db
+              .select({ id: issueRows.id })
+              .from(issueRows)
+              .where(
+                and(
+                  eq(issueRows.companyId, existing.companyId),
+                  inArray(issueRows.id, requestedBlockerIds),
+                  notInArray(issueRows.status, ["done", "cancelled"]),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows.length > 0))
+          : (await svc.getDependencyReadiness(existing.id))
+              .unresolvedBlockerCount > 0;
+        const [interaction, pendingApproval] = await Promise.all([
+          pendingBlockInput(db, existing.companyId, existing.id),
+          db
+            .select({ id: approvals.id })
+            .from(issueApprovals)
+            .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+            .where(
+              and(
+                eq(issueApprovals.companyId, existing.companyId),
+                eq(issueApprovals.issueId, existing.id),
+                eq(approvals.status, "pending"),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null),
+        ]);
+        if (!hasUnresolvedBlocker && !pendingApproval && updateFields.unblockDescriptor === undefined &&
+            existing.status === "in_progress" && actor.actorType === "agent" && existing.assigneeAgentId === actor.agentId &&
+            (updateFields.assigneeAgentId === undefined || updateFields.assigneeAgentId === actor.agentId) &&
+            !updateFields.assigneeUserId) {
+          const wait = interaction.selfWait(actor.agentId, actor.runId);
+          if (wait) updateFields.unblockDescriptor = wait;
+        }
+        if (
+          !hasUnresolvedBlocker &&
+          !interaction.pending &&
+          !pendingApproval &&
+          !updateFields.unblockDescriptor
+        ) {
+          res.status(422).json({
+            error:
+              "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor",
+          });
+          return;
+        }
+      }
       const descriptor = updateFields.unblockDescriptor ?? null;
       if (descriptor && typeof descriptor === "object") {
         const owner = descriptor.owner;
@@ -15208,69 +15266,6 @@ export function issueRoutes(
             throw unprocessable(
               "Unblock owner user must be an active company member",
             );
-        }
-      }
-      const enteringBlocked =
-        existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
-        const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
-          ? [...new Set(req.body.blockedByIssueIds as string[])]
-          : null;
-        const hasUnresolvedBlocker = requestedBlockerIds
-          ? requestedBlockerIds.length > 0 &&
-            (await db
-              .select({ id: issueRows.id })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.companyId, existing.companyId),
-                  inArray(issueRows.id, requestedBlockerIds),
-                  notInArray(issueRows.status, ["done", "cancelled"]),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows.length > 0))
-          : (await svc.getDependencyReadiness(existing.id))
-              .unresolvedBlockerCount > 0;
-        const [pendingInteraction, pendingApproval] = await Promise.all([
-          db
-            .select({ id: issueThreadInteractions.id })
-            .from(issueThreadInteractions)
-            .where(
-              and(
-                eq(issueThreadInteractions.companyId, existing.companyId),
-                eq(issueThreadInteractions.issueId, existing.id),
-                eq(issueThreadInteractions.status, "pending"),
-                activeIssueInteractionCondition(),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
-          db
-            .select({ id: approvals.id })
-            .from(issueApprovals)
-            .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-            .where(
-              and(
-                eq(issueApprovals.companyId, existing.companyId),
-                eq(issueApprovals.issueId, existing.id),
-                eq(approvals.status, "pending"),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
-        ]);
-        if (
-          !hasUnresolvedBlocker &&
-          !pendingInteraction &&
-          !pendingApproval &&
-          !descriptor
-        ) {
-          res.status(422).json({
-            error:
-              "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor",
-          });
-          return;
         }
       }
       if (

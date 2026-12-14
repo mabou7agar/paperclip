@@ -1,0 +1,27 @@
+meta {
+  name: Park on addressed question
+  type: http
+  seq: 6
+}
+patch {
+  url: {{baseUrl}}/api/issues/{{issueId}}
+  body: json
+  auth: inherit
+}
+headers {
+  X-Paperclip-Run-Id: {{runId}}
+}
+body:json {
+  {"status":"blocked"}
+}
+tests {
+  test("The active worker parked on its one question", function () {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody().status).to.equal("blocked");
+  });
+}
+docs {
+  Synthetic agent-only fixture. Use an in-progress task with one pending ordinary question
+  to a different agent created by this run, wake_assignee and no dependencies or approvals.
+  This changes issue state. Do not use against an active company task as a probe.
+}
