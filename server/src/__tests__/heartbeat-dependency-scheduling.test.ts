@@ -50,7 +50,7 @@ import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "../services/native-runtime
 import { issueService } from "../services/issues.js";
 import { isFamilyTaskAssignee } from "../services/unblock-owner-wake.js";
 import { issueQuestionResponseDeliveries } from "@paperclipai/db";
-import { ANSWER_CONTINUATION_HELD, ANSWER_CONTINUATION_RELEASED } from "../services/blocked-task-question-answer.js";
+import { ANSWER_CONTINUATION_HELD, ANSWER_CONTINUATION_RELEASED, ANSWER_CONTINUATION_SUPERSEDED } from "../services/blocked-task-question-answer.js";
 import * as runControl from "../services/heartbeat/run-control.js";
 import express from "express";
 import request from "supertest";
@@ -1375,13 +1375,16 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       // While held, another delivery pass starts nothing.
       await deliverAnswer(s.interactionId);
       expect(await settledAnswerRuns(s.companyId, s.interactionId)).toHaveLength(1);
-      // The board releases the hold: the answer is delivered once, under its own key.
+      // The board releases the hold. Settling is a claim: the addressee's answer is
+      // delivered once under its own key; a non-addressee's answer is superseded.
       await s.patch("board", { status: "in_progress", blockedByIssueIds: [] });
       await deliverAnswer(s.interactionId);
+      const expected = resolver === "addressee" ? 1 : 0;
       runs = await settledAnswerRuns(s.companyId, s.interactionId);
-      expect(runs.filter(run => run.status === "succeeded")).toHaveLength(1);
+      expect(runs.filter(run => run.status === "succeeded")).toHaveLength(expected);
+      if (resolver === "user") expect(await heldWakeError(s.companyId, s.interactionId)).toEqual([ANSWER_CONTINUATION_SUPERSEDED]);
       await deliverAnswer(s.interactionId);
-      expect((await settledAnswerRuns(s.companyId, s.interactionId)).filter(run => run.status === "succeeded")).toHaveLength(1);
+      expect((await settledAnswerRuns(s.companyId, s.interactionId)).filter(run => run.status === "succeeded")).toHaveLength(expected);
     },
   );
 
