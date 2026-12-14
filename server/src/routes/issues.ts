@@ -16060,7 +16060,11 @@ export function issueRoutes(
       if (existing.status !== issue.status || existing.assigneeAgentId !== issue.assigneeAgentId) {
         // Answers held while the task was blocked are handed back to their
         // delivery once the block is released, or superseded by a new owner.
-        await settleHeldAnswerContinuations(db, { companyId: issue.companyId, issueId: issue.id });
+        // The update has already committed: a failure here leaves the answer
+        // held, never dropped, and must not fail the caller's request.
+        await settleHeldAnswerContinuations(db, { companyId: issue.companyId, issueId: issue.id }).catch(error => {
+          logger.warn({ err: error, issueId: issue.id }, "failed to settle held answer continuations after issue update");
+        });
       }
       if (transition.reviewerFallback) {
         // Recorded after the update committed, so it never describes a review that did not start.
