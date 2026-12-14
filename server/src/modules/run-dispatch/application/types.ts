@@ -32,8 +32,24 @@ export type RunStatusEvent = {
   previousStatus: string | null;
 };
 
+/**
+ * A held answer's escalation comment committed and the assignee has a lead:
+ * after commit, create one addressed card for the lead and wake the lead on it.
+ */
+export type AnswerEscalationLeadCard = {
+  kind: "answer_escalation_lead_card";
+  companyId: string;
+  issueId: string;
+  leadAgentId: string;
+  interactionId: string;
+  cause: string;
+  idempotencyKey: string;
+  prompt: string;
+  detailsMarkdown: string;
+};
+
 /** Explicit event payloads a caller publishes after the semantic transaction commits. */
-export type PostCommitEffect = QueuedRunEvent | RunStatusEvent;
+export type PostCommitEffect = QueuedRunEvent | RunStatusEvent | AnswerEscalationLeadCard;
 
 export type PromoteScheduledRetryOutcome =
   | { outcome: "promoted"; postCommitEffects: PostCommitEffect[] }

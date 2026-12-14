@@ -9,7 +9,7 @@ import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
-import { isAnsweredQuestionForBlockedTask } from "./blocked-task-question-answer.js";
+import { isDependencyBlockedQuestionAnswer, isSelfParkedOnAnsweredQuestion } from "./blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey } from "./unblock-owner-wake.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
@@ -390,6 +390,8 @@ import {
 import { conflict, HttpError, notFound } from "../errors.js";
 
 import { logger } from "../middleware/logger.js";
+import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 import { publishLiveEvent } from "./live-events.js";
 
 import {
@@ -1127,8 +1129,43 @@ export function heartbeatService(
   // best-effort basis, exactly as this service publishes them for every
   // other run write. A publish failure never rolls back the write that
   // already committed.
+  /**
+   * A held answer's lead card, after the cancellation committed: one card per
+   * (interaction, held cause) through the issue-thread interaction service, then
+   * the lead is woken on it exactly as the interaction route does. A failure
+   * here undoes nothing; the committed comment remains the durable record.
+   */
+  async function createHeldAnswerLeadCard(effect: Extract<PostCommitEffect, { kind: "answer_escalation_lead_card" }>) {
+    const interaction = await issueThreadInteractionService(db).create({ id: effect.issueId, companyId: effect.companyId }, {
+      kind: "request_confirmation",
+      idempotencyKey: effect.idempotencyKey,
+      addresseeAgentId: effect.leadAgentId,
+      continuationPolicy: "none",
+      title: "Held answer needs a decision",
+      payload: { version: 1, prompt: effect.prompt.slice(0, 1000), acceptLabel: "I'll release or reassign", rejectLabel: "Leave it held",
+        detailsMarkdown: effect.detailsMarkdown },
+    }, { systemId: "system:answer-continuation-escalation" });
+    if (!issueThreadInteractionAttentionAgentAllowed({ agentId: effect.leadAgentId, interaction })) return;
+    await enqueueWakeup(effect.leadAgentId, {
+      source: "automation", triggerDetail: "system", reason: "interaction_pending",
+      payload: { issueId: effect.issueId, interactionId: interaction.id, interactionKind: interaction.kind,
+        sourceCommentId: interaction.sourceCommentId ?? null, sourceRunId: interaction.sourceRunId ?? null, mutation: "interaction" },
+      idempotencyKey: `interaction-pending:${interaction.id}`,
+      requestedByActorType: "system", requestedByActorId: "system:answer-continuation-escalation",
+      contextSnapshot: { issueId: effect.issueId, taskId: effect.issueId, interactionId: interaction.id, interactionKind: interaction.kind,
+        sourceCommentId: interaction.sourceCommentId ?? null, sourceRunId: interaction.sourceRunId ?? null,
+        wakeReason: "interaction_pending", source: "issue.interaction.created" },
+    });
+  }
+
   function applyRunDispatchPostCommitEffects(effects: PostCommitEffect[]) {
     for (const effect of effects) {
+      if (effect.kind === "answer_escalation_lead_card") {
+        void createHeldAnswerLeadCard(effect).catch(error => logger.warn(
+          { err: error, issueId: effect.issueId, leadAgentId: effect.leadAgentId, interactionId: effect.interactionId },
+          "failed to create the lead's card for a held answer; the escalation comment remains"));
+        continue;
+      }
       if (effect.kind === "run_queued") {
         publishLiveEvent({
           companyId: effect.companyId,
@@ -2304,10 +2341,19 @@ export function heartbeatService(
       // An answer to the assignee's own question on a task still waiting on
       // blockers runs one restricted turn, like a comment on a blocked task.
       // It never checks the task out: the dependency is not satisfied.
-      const answersBlockedTask = Boolean(issueId && issueContext &&
-        issueDependencyReadiness?.isDependencyReady === false &&
-        await isAnsweredQuestionForBlockedTask(db, { companyId: agent.companyId, issueId, agentId: agent.id, contextSnapshot: context,
-          idempotencyKey: await readRunWakeIdempotencyKey(db, { companyId: agent.companyId, runId: run.id }) }));
+      let answersBlockedTask = false;
+      if (issueId && issueContext && issueDependencyReadiness && !run.scheduledRetryReason &&
+          isResolvedInteractionContinuationWakeContext(context) &&
+          (!issueDependencyReadiness.isDependencyReady || issueContext.status === "blocked")) {
+        const answer = {
+          companyId: agent.companyId, issueId, agentId: agent.id, contextSnapshot: context,
+          idempotencyKey: await readRunWakeIdempotencyKey(db, { companyId: agent.companyId, runId: run.id }),
+        };
+        answersBlockedTask = issueDependencyReadiness.isDependencyReady
+          ? await isSelfParkedOnAnsweredQuestion(db, answer)
+          : await isDependencyBlockedQuestionAnswer(db, { ...answer, issueStatus: issueContext.status });
+        if (answersBlockedTask) context.dependencyBlockedInteraction = true;
+      }
       if (
         issueId &&
         issueContext &&

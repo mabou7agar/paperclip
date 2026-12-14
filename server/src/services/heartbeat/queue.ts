@@ -186,7 +186,8 @@ import {
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { allowsDependencyBlockedWake, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
-import { isAnsweredQuestionForBlockedTask } from "../blocked-task-question-answer.js";
+import { isAnsweredQuestionForBlockedTask, rearmAnswersCoalescedIntoCancelledRun } from "../blocked-task-question-answer.js";
+import { writeWakeupStatusInTx } from "./wakeup-status.js";
 import { verifyBlockerParkedWake } from "../blocker-parked-wakeups.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
@@ -1846,6 +1847,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const now = new Date();
     const reason =
       "Cancelled because issue dependencies are still blocked; Paperclip will wake the assignee when blockers resolve";
+    // The cancellation, the wake's skip, the release of the task's execution and
+    // the re-arm of an answer coalesced into this never-started run commit in
+    // one transaction: a failure in any of them leaves the run queued.
     const cancelled = await setRunStatus(run.id, "cancelled", {
       finishedAt: now,
       error: reason,
@@ -1858,33 +1862,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         timeoutSource: "dependency_gate",
         timeoutFired: false,
       },
+    }, {
+      inTransaction: async (tx, written) => {
+        await writeWakeupStatusInTx(tx, run.wakeupRequestId, "skipped", { finishedAt: now, error: reason });
+        await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
+        await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId });
+        await rearmAnswersCoalescedIntoCancelledRun(tx, written);
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: null,
+            executionAgentNameKey: null,
+            executionLockedAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(issues.companyId, run.companyId),
+              eq(issues.id, issueId),
+              eq(issues.executionRunId, run.id),
+            ),
+          );
+      },
     });
     if (!cancelled) return null;
-
-    await setWakeupStatus(run.wakeupRequestId, "skipped", {
-      finishedAt: now,
-      error: reason,
-    });
-
-    await db.transaction(async tx => {
-      await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
-      await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId });
-      await tx
-      .update(issues)
-      .set({
-        executionRunId: null,
-        executionAgentNameKey: null,
-        executionLockedAt: null,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(issues.companyId, run.companyId),
-          eq(issues.id, issueId),
-          eq(issues.executionRunId, run.id),
-        ),
-      );
-    });
 
     await appendRunEvent(cancelled, {
       eventType: "lifecycle",

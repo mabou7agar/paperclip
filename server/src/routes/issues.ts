@@ -15310,8 +15310,21 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
+      // The assignee parking its own task: the status and its activity row,
+      // which records the actor, the run and the resulting status version,
+      // commit together. An answer to the assignee's question is admitted on
+      // that row only, so a failed activity insert also rolls the park back.
+      // A blocked task's own assignee changing its blockers or descriptor is a
+      // fresh block decision (the issue service bumps the status version), so
+      // it is recorded the same way: it is the positive provenance an answer
+      // to a dependency wait needs.
+      const assigneeReblocks = existing.status === "blocked" && (updateFields.status ?? existing.status) === "blocked" &&
+        (Array.isArray(req.body.blockedByIssueIds) || updateFields.unblockDescriptor !== undefined);
+      const agentSelfParks = (enteringBlocked || assigneeReblocks) && actor.actorType === "agent" && Boolean(actor.agentId) &&
+        existing.assigneeAgentId === actor.agentId &&
+        (updateFields.assigneeAgentId === undefined || updateFields.assigneeAgentId === actor.agentId);
       const persistReviewActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId);
+        enteringReviewRequested || Boolean(reviewInteractionId) || agentSelfParks;
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -15625,6 +15638,7 @@ export function issueRoutes(
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
+              ...(agentSelfParks ? { statusVersion: updated.statusVersion } : {}),
               _previous: Object.keys(changes).length > 0 ? previous : undefined,
             },
           },

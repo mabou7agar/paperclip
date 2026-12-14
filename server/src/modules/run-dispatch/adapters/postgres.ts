@@ -44,7 +44,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
-import { ANSWERABLE_WAITING_TASK_STATUSES, isAnsweredQuestionForBlockedTask } from "../../../services/blocked-task-question-answer.js";
+import { ANSWERABLE_WAITING_TASK_STATUSES, ANSWER_CONTINUATION_HELD, isAnsweredQuestionForBlockedTask, isDependencyBlockedQuestionAnswer, isSelfParkedOnAnsweredQuestion, prepareHeldAnswerEscalation, rearmAnswersCoalescedIntoCancelledRun, representDiedAnswerRun } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -667,6 +667,26 @@ export function createPostgresRunDispatchAdapter(
     const retryReasonKind = classifyRetryReasonKind(retryReason);
     // Dependency edges can change after scheduled promotion without changing
     // the displayed status. Read them again under the queued/final issue lock.
+    let isBlockedTaskQuestionAnswer = false;
+    if (isResolvedInteractionContinuation && issue &&
+        ANSWERABLE_WAITING_TASK_STATUSES.includes(issue.status) && !input.scheduledRetryReason) {
+      const answer = {
+        companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
+        idempotencyKey: await readRunWakeIdempotencyKey(dbOrTx as Db, { companyId: input.companyId, runId: input.runId }),
+      };
+      const ready = (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId);
+      isBlockedTaskQuestionAnswer = ready?.isDependencyReady === false
+        ? await isDependencyBlockedQuestionAnswer(dbOrTx as Db, { ...answer, issueStatus: issue.status })
+        : Boolean(ready?.isDependencyReady && issue.status === "blocked" && await isSelfParkedOnAnsweredQuestion(dbOrTx as Db, answer));
+    }
+    // The answer's own delivery on a blocked task whose park can't be verified
+    // as the assignee's latest self-park: hold it for the release of the block.
+    const isHeldAnswerCandidate = Boolean(isResolvedInteractionContinuation && issue?.status === "blocked" &&
+      !isBlockedTaskQuestionAnswer && !input.scheduledRetryReason &&
+      await isAnsweredQuestionForBlockedTask(dbOrTx as Db, {
+        companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
+        idempotencyKey: await readRunWakeIdempotencyKey(dbOrTx as Db, { companyId: input.companyId, runId: input.runId }),
+      }));
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
@@ -697,14 +717,8 @@ export function createPostgresRunDispatchAdapter(
       isResolvedInteractionContinuation,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
-      // Only a task waiting on unresolved blockers: a task parked for any other reason stays parked.
-      // The statuses match the enqueue and claim gates, which admit the same wake.
-      isBlockedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue &&
-        ANSWERABLE_WAITING_TASK_STATUSES.includes(issue.status) &&
-        !input.scheduledRetryReason &&
-        await isAnsweredQuestionForBlockedTask(dbOrTx as Db, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
-          idempotencyKey: await readRunWakeIdempotencyKey(dbOrTx as Db, { companyId: input.companyId, runId: input.runId }) }) &&
-        (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)?.isDependencyReady === false),
+      isBlockedTaskQuestionAnswer,
+      isHeldAnswerCandidate,
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
@@ -1208,7 +1222,11 @@ export function createPostgresRunDispatchAdapter(
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
         await tx
           .update(agentWakeupRequests)
-          .set({ status: "skipped", finishedAt: now, error: decision.reason, updatedAt: now })
+          // A held answer is recorded as cancelled with its marker so the release
+          // of the block can find it; the delivery key fence excludes it.
+          .set(decision.errorCode === "answer_continuation_held"
+            ? { status: "cancelled", finishedAt: now, error: ANSWER_CONTINUATION_HELD, updatedAt: now }
+            : { status: "skipped", finishedAt: now, error: decision.reason, updatedAt: now })
           .where(
             and(
               eq(agentWakeupRequests.id, row.wakeupRequestId),
@@ -1221,6 +1239,29 @@ export function createPostgresRunDispatchAdapter(
       }
 
       const context = parseObject(row.contextSnapshot);
+      if (decision.errorCode === "issue_not_in_progress")
+        await representDiedAnswerRun(tx as unknown as Db, { companyId: row.companyId, issueId, retryRun: row, now });
+      // A held answer gets one durable disposition per (interaction, held cause):
+      // an escalation comment for the assignee's lead, posted through the comment
+      // service in this transaction.
+      // When the assignee has a lead, one card addressed to the lead is created
+      // after this commits (the card and its wake are not part of this transaction).
+      const escalationEffects: PostCommitEffect[] = [];
+      if (decision.errorCode === "answer_continuation_held" && typeof context.interactionId === "string") {
+        const escalation = await prepareHeldAnswerEscalation(tx as unknown as Db, { companyId: row.companyId, issueId,
+          agentId: row.agentId, interactionId: context.interactionId, runId: row.id });
+        if (escalation) {
+          await issueService(tx as unknown as Db).addComment(issueId, escalation.body, {},
+            { authorType: "system", clientRequestId: escalation.clientRequestId }, tx);
+          if (escalation.leadAgentId) escalationEffects.push({ kind: "answer_escalation_lead_card", companyId: row.companyId,
+            issueId, leadAgentId: escalation.leadAgentId, interactionId: escalation.interactionId, cause: escalation.cause,
+            idempotencyKey: escalation.clientRequestId, prompt: escalation.cardPrompt, detailsMarkdown: escalation.body });
+        }
+      }
+      // A run cancelled before its provider work started may carry an answer
+      // the delivery coalesced into it: hand that answer back to its delivery.
+      if (expectedStatus === "queued" || providerDispatchNotStarted)
+        await rearmAnswersCoalescedIntoCancelledRun(tx as unknown as Db, row);
       if (decision.errorCode === "issue_waiting_for_response" && context.connectionIntentResolution === "existing_connection"
         && context.source === "connection_intent.resolved" && context.interactionKind === "connection_intent"
         && typeof context.interactionId === "string") {
@@ -1265,7 +1306,7 @@ export function createPostgresRunDispatchAdapter(
         outcome: "cancelled",
         reason: decision.reason,
         errorCode: decision.errorCode,
-        postCommitEffects: [statusEffect(row, expectedStatus)],
+        postCommitEffects: [statusEffect(row, expectedStatus), ...escalationEffects],
       };
   }
 
