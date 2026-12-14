@@ -108,6 +108,89 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].assigneeAgentId).toBeNull();
     expect(await monitoringService(db).alerts(f.companyId)).toHaveLength(1);
   });
+  it("leaves the isolated parent asleep while delegated work runs", async () => {
+    const f = await seed(), child = randomUUID(), childRunId = randomUUID();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId,
+      paperclipWorkspace: { mode: "isolated_workspace" } } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(issues).values({ id: child, parentId: f.issueId, companyId: f.companyId,
+      title: "Delegated task", status: "in_progress", assigneeAgentId: f.agentId });
+    await db.insert(heartbeatRuns).values({ id: childRunId, companyId: f.companyId, agentId: f.agentId,
+      issueId: child, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: child } });
+    await recoveryService(db, { enqueueWakeup: vi.fn() }).reconcileLegacyContinuation(f.runId);
+    await settleMonitoringOwnerNudges();
+    expect(await monitoringService(db).alerts(f.companyId)).toHaveLength(0);
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+    execute.mockResolvedValue({ exitCode: 0, signal: null, timedOut: false, summary: "Observed", provider: "test", model: "test-model" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, childRunId));
+    await recoveryService(db, { enqueueWakeup: vi.fn() }).reconcileLegacyContinuation(f.runId);
+    await settleMonitoringOwnerNudges();
+    expect(await monitoringService(db).alerts(f.companyId)).toHaveLength(1);
+  }, 30000);
+
+  it("waits for the parent admission transaction before reading the skipped event", async () => {
+    const f = await seed(), child = randomUUID(), enqueueWakeup = vi.fn();
+    await db.insert(issues).values({ id: child, parentId: f.issueId, companyId: f.companyId,
+      title: "Finalizing", status: "done", completedAt: new Date(Date.now() - 10000) });
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: child, relatedIssueId: f.issueId, type: "blocks" });
+    const recovery = recoveryService(db, { enqueueWakeup });
+    let pending: Promise<unknown> | undefined;
+    await db.transaction(async tx => {
+      await tx.execute(sql`select id from issues where id = ${f.issueId} for update`);
+      pending = recovery.reconcileResolvedDependencyWakeBackstop({
+        companyId: f.companyId, blockerIssueId: child, source: "workspace.finalize" });
+      await vi.waitFor(async () => {
+        await tx.execute(sql`select pg_stat_clear_snapshot()`);
+        const waiting = await tx.execute(sql`select pid from pg_stat_activity
+          where pg_backend_pid() = any(pg_blocking_pids(pid))`);
+        expect(waiting.length).toBeGreaterThan(0);
+      }, { timeout: 5000 });
+      await tx.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+        source: "automation", reason: "issue_dependencies_blocked", status: "skipped",
+        payload: { issueId: f.issueId, completedChildIssueId: child, unresolvedBlockerIssueIds: [child],
+          _paperclipWakeContext: { wakeReason: "issue_children_completed" } } });
+    });
+    await pending;
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it.each([false, true])("resumes an in_progress parent once after settlement (already handled: %s)", async (handled) => {
+    const f = await seed(), children = [randomUUID(), randomUUID()], heartbeat = heartbeatService(db);
+    for (const child of children) {
+      await db.insert(issues).values({ id: child, parentId: f.issueId, companyId: f.companyId, title: "Delegated", status: "done", completedAt: new Date(Date.now() - 10000) });
+      await db.insert(issueRelations).values({ companyId: f.companyId, issueId: child, relatedIssueId: f.issueId, type: "blocks" });
+    }
+    const recovery = recoveryService(db, { enqueueWakeup: heartbeat.wakeup });
+    const finalize = (blockerIssueId: string) => recovery.reconcileResolvedDependencyWakeBackstop({
+      companyId: f.companyId, blockerIssueId, source: "workspace.finalize" });
+    const receipts = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "issue_blockers_resolved"));
+    await finalize(children[0]);
+    expect(await receipts()).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      source: "automation", reason: "issue_dependencies_blocked", status: "skipped",
+      payload: { issueId: f.issueId, completedChildIssueId: children[1], unresolvedBlockerIssueIds: children,
+        _paperclipWakeContext: { wakeReason: "issue_children_completed" } } });
+    await recovery.reconcileResolvedDependencyWakeBackstop({ companyId: f.companyId });
+    expect(await receipts()).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+    execute.mockImplementation(async () => {
+      await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3600000) }).where(eq(issues.id, f.issueId));
+      return { exitCode: 0, signal: null, timedOut: false, summary: "Accepted both children", provider: "test", model: "test-model" };
+    });
+    if (handled) {
+      await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: f.companyId, agentId: f.agentId,
+        issueId: f.issueId, invocationSource: "on_demand", status: "succeeded",
+        startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: f.issueId } });
+    }
+    await Promise.all(children.map(finalize));
+    await heartbeat.drainActiveRunExecutions();
+    await finalize(children[1]);
+    await recovery.reconcileResolvedDependencyWakeBackstop({ companyId: f.companyId });
+    expect(execute).toHaveBeenCalledTimes(handled ? 0 : 1);
+    expect(await receipts()).toHaveLength(handled ? 0 : 1);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("in_progress");
+  }, 30000);
+
   it("delivers a real finalization event once and preserves the source task", async () => {
     const f = await seed("blocked"), blocker = randomUUID(), heartbeat = heartbeatService(db);
     await db.insert(issues).values({ id: blocker, companyId: f.companyId, title: "Accepted review", status: "done" });

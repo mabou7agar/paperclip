@@ -157,6 +157,7 @@ import {
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
+  deferredParentCompletion,
   findExistingIssueBlockersResolvedWakeForReadyState,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -250,6 +251,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    statusVersion?: number;
   };
   allowRunCoalescing?: boolean;
 };
@@ -3889,7 +3891,12 @@ export function recoveryService(
       db.select({ status: agentTaskSessions.goalStatus }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, issue.companyId), eq(agentTaskSessions.agentId, run.agentId), eq(agentTaskSessions.taskKey, issue.id))).limit(1),
       getLatestIssueRun(issue.companyId, issue.id),
       hasPersistedDurableWaitPath(issue, run),
-      parseObject(context.paperclipWorkspace).mode === "shared_workspace" ? healthyOpenChildIssues(issue, true) : Promise.resolve([]),
+      // An isolated parent delegates to distinct checkouts. The child's
+      // active path is a legitimate wait even when the folders differ.
+      parseObject(context.paperclipWorkspace).mode === "isolated_workspace"
+        ? healthyOpenChildIssues(issue)
+        : parseObject(context.paperclipWorkspace).mode === "shared_workspace"
+          ? healthyOpenChildIssues(issue, true) : Promise.resolve([]),
     ]);
     const ownsRepair = active?.kind === "deliberate_wait_without_target" && active.ownerType === "agent";
     return decideLegacyContinuation({
@@ -5953,9 +5960,22 @@ export function recoveryService(
         : "issue_graph_liveness_reconciliation";
     const useCursor = !opts?.blockerIssueId && !opts?.issueId;
 
+    if (source === "workspace.finalize" && opts?.blockerIssueId && opts.companyId) {
+      // Queue admission locks the parent BEFORE reading dependency readiness
+      // and holds it through the skipped receipt insert. Wait for any such
+      // writer, then query in a separate statement with a fresh snapshot.
+      // A later writer already sees the committed workspace finalization.
+      await db.execute(sql`select parent.id from issues child
+        join issues parent on parent.id = child.parent_id and parent.company_id = child.company_id
+        where child.id = ${opts.blockerIssueId} and child.company_id = ${opts.companyId}
+        for update of parent`);
+    }
+
     const queryCandidates = (afterIssueId: string | null) => {
       const filters = [
-        eq(issues.status, "blocked"),
+        source === "workspace.finalize" && opts?.blockerIssueId
+          ? or(eq(issues.status, "blocked"), deferredParentCompletion(opts.blockerIssueId))!
+          : eq(issues.status, "blocked"),
         isNull(issues.conversationAgentId),
         visibleIssueCondition(),
         sql`${issues.assigneeAgentId} is not null`,
@@ -5977,6 +5997,7 @@ export function recoveryService(
             companyId: issues.companyId,
             identifier: issues.identifier,
             assigneeAgentId: issues.assigneeAgentId,
+            status: issues.status, statusVersion: issues.statusVersion,
             blockedTransitionAt: issues.blockedTransitionAt,
             totalCount: sql<number>`count(*) over()::int`,
           })
@@ -5993,6 +6014,7 @@ export function recoveryService(
           companyId: issues.companyId,
           identifier: issues.identifier,
           assigneeAgentId: issues.assigneeAgentId,
+          status: issues.status, statusVersion: issues.statusVersion,
           blockedTransitionAt: issues.blockedTransitionAt,
           totalCount: sql<number>`count(*) over()::int`,
         })
@@ -6144,6 +6166,9 @@ export function recoveryService(
           const wake = await deps.enqueueWakeup(agentId, {
             source: "automation",
             triggerDetail: "system",
+            ...(candidate.status === "in_progress" ? {
+              issueStateGuard: { statuses: ["in_progress"], assigneeAgentId: agentId, statusVersion: candidate.statusVersion },
+            } : {}),
             reason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
             payload: {
               issueId: candidate.id,
@@ -6159,6 +6184,7 @@ export function recoveryService(
               taskId: candidate.id,
               wakeReason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
               source,
+              ...(candidate.status === "in_progress" ? { parentCompletionStatusVersion: candidate.statusVersion } : {}),
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,
             },

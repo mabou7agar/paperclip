@@ -1,7 +1,7 @@
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerRunDispatchWork } from "./dispatch-work.js";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, executionWorkspaces, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, agentTaskSessions, executionWorkspaces, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
@@ -192,3 +192,24 @@ it("automatically resumes the original queued rows once, then sleeps", async () 
     await worker.stop(); await coordinator.stop(); sample.mockRestore(); vi.unstubAllEnvs();
   }
 }, 25000);
+
+it("skips a stale parent completion even when status changed back before claim", async () => {
+  const { agent, runs: [run] } = await seed("STALE", 1, 1);
+  const issueId = run.issueId!;
+  const [parent] = await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId)).returning();
+  const [wake] = await db.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId: agent.id,
+    status: "queued", source: "automation", reason: "issue_blockers_resolved", payload: { issueId } }).returning();
+  await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id, contextSnapshot: {
+    issueId, wakeReason: wake.reason, source: "workspace.finalize", parentCompletionStatusVersion: parent.statusVersion,
+  } }).where(eq(heartbeatRuns.id, run.id));
+  await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+  const [current] = await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId)).returning();
+  expect(current.statusVersion).toBeGreaterThan(parent.statusVersion);
+  const deps = createHeartbeatQueueTestDependencies(db);
+  deps.getAgent.mockResolvedValue(agent);
+  await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
+  expect(deps.executeRun).not.toHaveBeenCalled();
+  expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
+    .toMatchObject({ status: "cancelled", errorCode: "stale_parent_completion" });
+  expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0].status).toBe("skipped");
+});

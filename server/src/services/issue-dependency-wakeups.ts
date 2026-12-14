@@ -1,9 +1,40 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, issueRecoveryActions } from "@paperclipai/db";
+import { agentWakeupRequests, issueRecoveryActions, issues } from "@paperclipai/db";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
+
+/**
+ * An in-progress parent can miss its child-completion event when the child
+ * reports done before its worktree settles. Only resume a recorded wait for
+ * this child and assignee. Other in-progress tasks are not recovery targets.
+ */
+export function deferredParentCompletion(childId: string) {
+  return sql`${issues.status} = 'in_progress' and exists (
+    select 1 from issues child
+    join agent_wakeup_requests wake on wake.company_id = child.company_id
+    where child.id = ${childId} and child.parent_id = ${issues.id}
+      and child.company_id = ${issues.companyId} and child.status = 'done' and child.hidden_at is null
+      and wake.agent_id = ${issues.assigneeAgentId}
+      and wake.source = 'automation' and wake.reason = 'issue_dependencies_blocked'
+      and wake.status = 'skipped' and wake.payload->>'issueId' = ${issues.id}::text
+      and wake.payload #>> '{_paperclipWakeContext,wakeReason}' = 'issue_children_completed'
+      and wake.payload->'unresolvedBlockerIssueIds' @> jsonb_build_array(child.id::text)
+      and wake.requested_at >= child.completed_at
+      and not exists (
+        select 1 from heartbeat_runs handled
+        where handled.company_id = wake.company_id and handled.issue_id = ${issues.id}
+          and handled.agent_id = wake.agent_id and handled.started_at > wake.requested_at
+          and handled.status = 'succeeded'
+      )
+      and not exists (
+        select 1 from issues sibling where sibling.parent_id = child.parent_id
+          and sibling.company_id = child.company_id and sibling.hidden_at is null
+          and sibling.status not in ('done', 'cancelled')
+      )
+  )`;
+}
 
 /** Resolved task blockers do not clear an exhausted or board-escalated repair. */
 export async function findIssueDependencyRecoveryHold(
