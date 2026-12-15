@@ -74,6 +74,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // false builds the compact variant used for resume deltas, where the session
   // already received the description with the assignment.
   includeDescription?: boolean;
+  repeatedPlan?: boolean;
   // Current wake events are rendered by the structured wake prompt on
   // adapter lanes. Keep the legacy default for standalone callers.
   includeWakeComments?: boolean;
@@ -324,7 +325,9 @@ export function buildPaperclipTaskMarkdown(input: {
         "",
         `Task plan document ${input.taskPlan.documentId}, revision ${input.taskPlan.revisionNumber} (${input.taskPlan.revisionId}):`,
         "Use this plan as assignment context, including its outcome and acceptance criteria. Follow the current work mode and any required approvals.",
-        fenceTaskText(input.taskPlan.body.trim()),
+        input.repeatedPlan && input.includeDescription === false && !input.nativeRunner
+          ? `This session already received this unchanged plan. Keep its scope, acceptance criteria and approval gates. If any detail is missing, read the exact revision via GET /api/issues/${issue.id}/documents/plan/revisions/${input.taskPlan.revisionId} before acting. Stop if required context cannot be recovered.`
+          : fenceTaskText(input.taskPlan.body.trim()),
       );
     }
   }

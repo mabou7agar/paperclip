@@ -15,7 +15,7 @@ import { getIssueContinuationSummaryDocument } from "../issue-continuation-summa
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
-import { getTaskPlanContext } from "../task-plan-context.js";
+import { getTaskPlanContext, sessionReceivedPlan } from "../task-plan-context.js";
 import { caseExecutionMarkdown, getCaseExecutionContext } from "../case-context.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
@@ -36,7 +36,7 @@ export interface HeartbeatTaskContextInput {
       "conversationAgentId" | "description" | "projectId"> | null;
     issueContext: IssueContext | null;
     context: Record<string, unknown>;
-    taskSession: Pick<typeof agentTaskSessions.$inferSelect, "lastRunId"> | null;
+    taskSession: Pick<typeof agentTaskSessions.$inferSelect, "lastRunId"> & { sessionDisplayId?: string | null } | null;
   };
   policy: {
     recovering?: boolean;
@@ -333,6 +333,22 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         exposeLowTrustRaw,
       })
     : null;
+  // The adapter selects this variant only after a successful resume. A new
+  // or failed session always gets the full assignment, including plan text.
+  delete context.paperclipDeliveredPlanRevision;
+  let repeatedPlan = false;
+  if (agent.adapterType === "claude_local" && issueRef && taskPlan && taskPlan.body.length > 8192
+      && !context.contextCompactionRequestId && !exposeLowTrustRaw && !input.policy.recovering && !taskMarkdownInput.addressedInteraction
+      && !taskMarkdownInput.planReview && !taskMarkdownInput.acceptedPlan
+      && !taskMarkdownInput.acceptedPlanContinuation && issueRef.workMode !== "planning") {
+    context.paperclipDeliveredPlanRevision = taskPlan.revisionId;
+    if (taskSession?.lastRunId && taskSession.sessionDisplayId) {
+      repeatedPlan = await sessionReceivedPlan(db, {
+        companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id,
+        lastRunId: taskSession.lastRunId, sessionId: taskSession.sessionDisplayId, revisionId: taskPlan.revisionId,
+      }).catch(() => false);
+    }
+  }
   // Unlike the frozen initial communication preferences, live-call context
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
@@ -353,11 +369,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const taskMarkdownCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
+    repeatedPlan,
     includeDescription: false,
   }) + chatCompletionInstruction(context) + completionInstruction;
   const taskMarkdownAssignmentCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
+    repeatedPlan,
     includeDescription: false,
     includeWakeComments: false,
   }) + chatCompletionInstruction(context) + completionInstruction;

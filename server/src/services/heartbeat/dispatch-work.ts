@@ -9,9 +9,11 @@ export function registerRunDispatchWork(
     promoteDueScheduledRetries(): Promise<unknown>;
     nextScheduledRetryAt(): Promise<number | null>;
     resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
+    staleQueuedRuns?(ageMs: number): Promise<Array<{ id: string; companyId: string }>>;
     schedulingSuppressed(): Promise<boolean>;
   },
   canRun: () => boolean,
+  reconcileMs?: number,
 ) {
   let suppressed = false;
   const retries = registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
@@ -26,12 +28,28 @@ export function registerRunDispatchWork(
     next: () => suppressed ? Promise.resolve(null) : owner.nextScheduledRetryAt(),
   });
   const scopes = new Set<string>(["*"]);
+  // Standalone producers may have no shared LISTEN channel. Recover a missed
+  // hint once per unstarted run. Real capacity/hold changes still signal normally.
+  const interval = reconcileMs && owner.staleQueuedRuns ? Math.max(30_000, reconcileMs) : null;
+  let checkAt = interval ? Date.now() + interval : null;
+  let observed = new Set<string>();
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
     notificationCoalesceMs: 1_000,
     canRun,
     onSettled: hints => { for (const hint of hints ?? ["*"]) scopes.add(hint); },
     run: async signal => {
+      if (interval && checkAt !== null && Date.now() >= checkAt && owner.staleQueuedRuns) {
+        if (!signal.aborted && canRun() && !await owner.schedulingSuppressed()) {
+          const rows = await owner.staleQueuedRuns(interval);
+          if (signal.aborted || !canRun()) return;
+          for (const row of rows) {
+            if (!observed.has(row.id)) scopes.add(JSON.stringify({ companyId: row.companyId }));
+          }
+          observed = new Set(rows.map(row => row.id));
+        }
+        checkAt = Date.now() + interval;
+      }
       const requested = scopes.has("*") ? ["*"] : [...scopes];
       if (requested[0] === "*") scopes.clear();
       else for (const hint of requested) scopes.delete(hint);
@@ -48,7 +66,7 @@ export function registerRunDispatchWork(
         }
       }
     },
-    next: async () => null,
+    next: async () => checkAt,
   });
   // Use a distinct topic: PostgreSQL notifications omit local hint payloads.
   // A capacity hold must never signal immediate re-dispatch on another server.
