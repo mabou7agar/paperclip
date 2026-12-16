@@ -211,3 +211,15 @@ it("classifies a localized typed HTTP 429 without inventing a renewal date", asy
   expect(result).toMatchObject({errorCode:"provider_quota",errorFamily:"provider_quota",resultJson:{errorFamily:"provider_quota"}});
   expect(result.retryNotBefore).toBeUndefined();
 });
+
+it("routes typed Claude credit exhaustion to the next account without inventing a reset", async () => {
+  const { result } = await executeFailure("Credit balance is too low");
+  expect(result).toMatchObject({ errorCode: "provider_quota", errorFamily: "provider_quota" });
+  expect(result.retryNotBefore).toBeUndefined();
+  expect(classifyClaudeTerminalSessionFailure({ title: "Credit balance is too low", category: "access" }, now))
+    .toEqual({ errorCode: "acpx_auth_required" });
+});
+
+it("does not confuse an untitled ACP limit with credit exhaustion", () => {
+  expect(classifyClaudeTerminalSessionFailure({ category: "limit" }, now)).toBeNull();
+});

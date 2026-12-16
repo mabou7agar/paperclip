@@ -44,10 +44,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
-    if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+    const binding = parseObject(parseObject(agent.runtimeConfig).aiConnection);
+    if (binding.mode === "router") return false;
     const now = new Date();
     const cooldown = await agentProviderLimitCooldown(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+      // The dispatcher has already resolved the current phase before admission.
+      connectionId: typeof binding.connectionId === "string" ? binding.connectionId : undefined,
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");

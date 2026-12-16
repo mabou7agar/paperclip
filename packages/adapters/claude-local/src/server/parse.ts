@@ -603,6 +603,10 @@ export function isClaudeProviderQuotaError(input: {
   });
   if (loginMeta.requiresLogin) return false;
 
+  // Only the terminal error is authoritative. Tool output may quote billing errors.
+  if (/^(?:Claude run failed: subtype=success: )?Credit balance is too low[.]?$/i.test(input.errorMessage?.trim() ?? "")) {
+    return true;
+  }
   const haystack = buildClaudeTransientHaystack(input);
   if (!haystack) return false;
   return CLAUDE_PROVIDER_QUOTA_RE.test(haystack);
