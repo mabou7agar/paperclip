@@ -1,0 +1,10 @@
+[Unit]
+Description=Qualify Paperclip Codex runtime and align ACP and CLI
+After=docker.service
+[Service]
+Type=oneshot
+StateDirectory=paperclip-codex
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B /opt/paperclip/operators/codex-runtime/refresh.py
+TimeoutStartSec=600
+UMask=0077
