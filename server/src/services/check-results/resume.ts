@@ -6,11 +6,16 @@ import { heartbeatService } from "../heartbeat.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { phaseRoutingService, phaseRouteTaskKey } from "../phase-routing.js";
 import { recordEvidence } from "./publication.js";
-import { canResume, deliveryKey, failedCheck } from "./contract.js";
+import { registeredWait, resolveOrigin } from "./origin.js";
+import { matchesWait } from "./wait.js";
+import { callback, canResume, deliveryKey, failedCheck } from "./contract.js";
 
 // Internal trusted runner only. Scope comes from installation, never from test output.
 export async function resumeCheck(db: Db, scope: {companyId: string; projectId: string}, input: unknown) {
-  const result = failedCheck.parse(input);
+  const receipt = callback.parse(input);
+  const sourceRunId = receipt.sourceRunId ?? await resolveOrigin(db,scope,receipt);
+  if (!sourceRunId) return {state:"unmatched"};
+  const result = failedCheck.parse({...receipt,sourceRunId});
   const {companyId, projectId} = scope;
   const [run] = await db.select({id:heartbeatRuns.id, issueId:heartbeatRuns.issueId,
     agentId:heartbeatRuns.agentId, session:heartbeatRuns.sessionIdAfter, user:heartbeatRuns.responsibleUserId})
@@ -29,9 +34,9 @@ export async function resumeCheck(db: Db, scope: {companyId: string; projectId: 
     const [sent] = await tx.select({id:agentWakeupRequests.id}).from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.companyId,companyId),eq(agentWakeupRequests.idempotencyKey,key))).limit(1);
     if (sent) return {state:"duplicate",issueId,key};
+    const registered = await registeredWait(db,companyId,issueId);
     const [worker] = await tx.select().from(agents).where(and(eq(agents.id,run.agentId),eq(agents.companyId,companyId)));
-    if (!worker || worker.status!=="idle" || issue.conversationAgentId || issue.executionState ||
-        issue.executionPolicy || issue.unblockDescriptor || issue.assigneeUserId || issue.hiddenAt ||
+    if (!worker || worker.status!=="idle" || issue.conversationAgentId || !matchesWait(issue,result,Date.now(),registered) || issue.unblockDescriptor || issue.assigneeUserId || issue.hiddenAt ||
         await issueRecoveryActionService(db).getActiveForIssue(companyId,issueId,tx)) throw Error("check_held");
     const [dependency] = await tx.select({id:issues.id}).from(issueRelations)
       .innerJoin(issues,eq(issues.id,issueRelations.issueId)).where(and(eq(issueRelations.companyId,companyId),
@@ -58,6 +63,7 @@ export async function resumeCheck(db: Db, scope: {companyId: string; projectId: 
     const comment = await db.transaction(async write => {
       const [locked] = await write.select().from(issues).where(and(eq(issues.companyId,companyId),
         eq(issues.id,issueId))).for("update");
+      if (!locked || !matchesWait(locked,result,Date.now(),registered)) throw Error("check_wait_changed");
       return recordEvidence(locked,{agent:run.agentId,version:issue.statusVersion,project:projectId},result,async body => {
         const [prior] = await write.select({id:issueComments.id}).from(issueComments).where(and(
           eq(issueComments.companyId,companyId),eq(issueComments.issueId,issueId),

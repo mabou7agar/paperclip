@@ -19,3 +19,6 @@ await build({
     });
   }}]
 });
+await build({absWorkingDir:root,entryPoints:["server/src/services/check-results/wait.ts"],
+  bundle:true,platform:"node",format:"esm",target:"node22",
+  outfile:path.join(path.dirname(process.argv[2]),"assignment.mjs")});

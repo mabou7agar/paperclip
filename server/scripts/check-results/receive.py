@@ -23,6 +23,16 @@ def receive(raw, root):
     ], input=(root / "consume.mjs").read_bytes(), capture_output=True, timeout=120)
     for line in proc.stdout.splitlines():
         if line.startswith(b"CHECK_RESULT ") and proc.returncode == 0:
+            outcome = json.loads(line.split(b" ", 1)[1])
+            if outcome.get("state") == "unmatched":
+                if "sourceRunId" in event or "unmatchedHandler" not in scope:
+                    raise SystemExit("check_origin_missing")
+                # Only a validated negative lookup can reach the original triage path.
+                subprocess.run([sys.executable, "-B", str(root / scope["unmatchedHandler"])],
+                               input=raw, check=True, timeout=95)
+                return
+            if outcome.get("state") not in ("duplicate", "submitted"):
+                raise SystemExit("unconfirmed result")
             print(line.decode())
             return
     for line in proc.stderr.splitlines():
