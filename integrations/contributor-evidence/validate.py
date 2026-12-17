@@ -29,14 +29,49 @@ def facts(packet):
         '-U',os.environ['DB_USER'],'-d',os.environ['DB_NAME'],*variables], input=sql, timeout=25))
 
 
+# No Git invocation. Read only the expected linked-worktree metadata with
+# directory descriptors, refusing symlinks, devices, hard links and large files.
+READER = r"""
+import os, stat, sys, re
+from pathlib import Path
+work = Path(sys.argv[1])
+if not work.is_absolute() or '..' in work.parts:
+    raise ValueError('invalid path')
+if work.parent.parent.name != '.paperclip' or work.parent.name != 'worktrees':
+    raise ValueError('unsupported checkout')
+meta = work.parents[2] / '.git' / 'worktrees' / work.name
+def read(path, limit):
+    fd = os.open('/', os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            nxt = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        f = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(f,'rb') as stream:
+        st = os.fstat(f)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            raise ValueError('unsafe file')
+        data = stream.read(limit+1)
+        if len(data) != st.st_size:
+            raise ValueError('changed file')
+        return data
+if read(work / '.git',4096).strip() != b'gitdir: '+bytes(meta) or read(meta/'gitdir',4096).strip() != bytes(work/'.git'):
+    raise ValueError('wrong metadata')
+for line in read(meta/'logs'/'HEAD',1048576).split(b'\n'):
+    m = re.match(rb'^[0-9a-f]{40} ([0-9a-f]{40}) [^\t]*> (\d+) [+-]\d{4}\t', line)
+    if m:
+        print(m[1].decode(),m[2].decode())
+"""
+
+
 def history(path):
-    # Repository paths come from the live workspace, never a comment or event parameter.
-    need(path.startswith('/') and '..' not in Path(path).parts, 'invalid path')
     raw = subprocess.check_output([
-        'docker','exec','-u','node',os.environ['APP_CONTAINER'],'git','--no-replace-objects',
-        '-C',path,'-c','core.fsmonitor=false','reflog','--date=raw','--format=%H %gd',
-        '-1000','HEAD'], timeout=20, text=True)
-    return [(sha,int(ts)) for sha,ts in re.findall(r'^([0-9a-f]{40}) HEAD@\{(\d+) [+-]\d+\}$', raw, re.M)]
+        'docker','exec','-u','node','-w','/',os.environ['APP_CONTAINER'],'/usr/bin/python3',
+        '-ISB','-c',READER,path], timeout=20, text=True)
+    return [(sha,int(ts)) for sha,ts in re.findall(r'^([0-9a-f]{40}) (\d+)$', raw, re.M)]
 
 
 def attribute(packet, db, log):
@@ -44,7 +79,7 @@ def attribute(packet, db, log):
     repo = scope['repository']
     need(db['url'] in {prefix+repo+suffix for prefix in ('https://github.com/','git@github.com:')
                        for suffix in ('','.git')}, 'wrong project repository')
-    need(all(re.fullmatch('[a-f0-9]{%d}' % length, packet[k]) and packet[k] in db['answer']
+    need(all(re.fullmatch('[a-f0-9]{%d}' % length, packet[k]) and re.search(r'(?<![0-9A-Fa-f])'+packet[k]+r'(?![0-9A-Fa-f])', db['answer'])
              for k,length in [('head',40),('base',40),('diff',64)]), 'decision revision mismatch')
     changes = packet['changes']
     authors, syncs = [], []
@@ -77,12 +112,12 @@ def attribute(packet, db, log):
                             session=run['session'], provider=run['provider'], model=run['model'],
                             handoff=handoffs[0]['id']))
     need(authors and previous == packet['head'] and production == packet['base'], 'incomplete chain')
-    need(scope['reviewProvider'] in {'anthropic','openai','google'} and all(a['agent'] != scope['reviewer'] and
+    need(scope['reviewProvider'] in {'anthropic','openai','google'} and all(UUID(a['agent']) != UUID(scope['reviewer']) and
          a['provider'] in {'anthropic','openai','google'} and a['provider'].casefold() != scope['reviewProvider'].casefold() for a in authors),
          'reviewer overlap')
     return dict(status='corroborated', scope=scope, decisionRun=db['decisionRun'],
                 authors=authors, syncs=syncs, head=previous, base=production, diff=packet['diff'],
-                files=packet['files'], editDigest=packet['editDigest'], approval=False)
+                files=packet['files'], editDigest=packet['editDigest'], decisionCheck='mentions-only', approval=False)
 
 
 def process(root, file):

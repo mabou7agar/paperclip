@@ -38,3 +38,10 @@ grants approval, changes routing, invokes a provider or wakes an issue.
    The service uses the existing operator Docker boundary, reads no credentials
    from projects, and only queries structured run and handoff metadata plus
    worktree reflog transitions. Run python3 -B -m unittest in this directory.
+
+For legacy workflows verify the workflow at the production revision lacks a
+verification matrix. Supply the API run's workflow_id and path plus an independently
+trusted legacyWorkflow {id,path,revision} on that record. Conflicting jobs hold.
+Decision matching is mentions-only, including for rejections and mixed revisions.
+Read the actual decision separately. The application container must have Python 3
+and standard .paperclip/worktrees linked metadata. No Git or helpers run there.

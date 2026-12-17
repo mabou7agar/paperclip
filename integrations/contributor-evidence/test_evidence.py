@@ -13,11 +13,11 @@ class Evidence(unittest.TestCase):
     def setUp(self):
         self.head = 'a'*40
         self.base = 'b'*40
-        self.scope = dict(repository='example/demo', issue='issue', worker='engineer',
-                          reviewer='lead', reviewProvider='anthropic')
+        self.scope = dict(repository='example/demo', issue='issue', worker='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+                          reviewer='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', reviewProvider='anthropic')
         self.packet = dict(scope=self.scope, changes=[dict(timestamp=12, parents=[self.base], sha=self.head)],
                            base=self.base, head=self.head, diff='d'*64, files=['README'], editDigest='e'*64)
-        self.run = dict(start_at=10, end_at=14, agent_id='engineer', status='succeeded',
+        self.run = dict(start_at=10, end_at=14, agent_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', status='succeeded',
                         provider='openai', model='example', session='same', issue_id='issue',
                         id='run', handoffs=[dict(sha=self.head, time=13, id='handoff')])
         self.db = dict(windows=[self.run], branch='task', decisionRun='decision',
@@ -45,7 +45,7 @@ class Evidence(unittest.TestCase):
 
     def test_changed_head_or_reviewer(self):
         for item, key, value in [(self.db,'answer','other'),(self.db,'url','other'),
-                                 (self.scope,'reviewProvider','openai'),(self.scope,'reviewer','engineer')]:
+                                 (self.scope,'reviewProvider','openai'),(self.scope,'reviewer','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')]:
             with patch.dict(item, {key:value}), self.assertRaises(ValueError):
                 self.result()
 
@@ -62,10 +62,49 @@ class Evidence(unittest.TestCase):
                                  completed_at='1970-01-01T00:00:13+00:00')])
         with self.assertRaises(ValueError):
             chain.sync_job(record,self.head,self.base,12,1)
+        record['run'].update(workflow_id=44,path='legacy.yml')
+        record.update(legacyWorkflow=dict(id=44,path='legacy.yml',revision=self.base))
         record.update(updateJob=6,updateLine='- #1 updated')
         self.assertEqual(chain.sync_job(record,self.head,self.base,12,1)['binding'],'update-log')
         with self.assertRaises(ValueError):
             chain.sync_job(record,self.head,self.base,14,1)
+
+        record['jobs'].append(dict(name='verify (1, wrong, abc)',head_sha=self.base))
+        with self.assertRaisesRegex(ValueError,'conflicting'):
+            chain.sync_job(record,self.head,self.base,12,1)
+
+    def test_mentions(self):
+        self.db['answer'] = 'Rejected '+self.db['answer']
+        self.assertEqual(self.result()['decisionCheck'],'mentions-only')
+        self.assertFalse(self.result()['approval'])
+        self.db['answer'] += 'a'
+        with self.assertRaises(ValueError):
+            self.result()
+
+    def test_identity(self):
+        self.scope['reviewer']=self.scope['worker'].upper()
+        with self.assertRaises(ValueError):
+            self.result()
+
+    def test_reader(self):
+        import subprocess,sys
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            work=root/'.paperclip/worktrees/test'
+            meta=root/'.git/worktrees/test'
+            work.mkdir(parents=True)
+            (meta/'logs').mkdir(parents=True)
+            (work/'.git').write_text('gitdir: '+str(meta))
+            (meta/'gitdir').write_text(str(work/'.git'))
+            (root/'.git/config').write_text('[core]\n fsmonitor = !touch '+str(root/'called'))
+            log=meta/'logs/HEAD'
+            log.write_text(self.base+' '+self.head+' user <a> 12 +0000\tmsg\n')
+            cmd=[sys.executable,'-ISB','-c',validate.READER,str(work)]
+            self.assertEqual(subprocess.check_output(cmd,env={'PATH':''}).decode(),self.head+' 12\n')
+            self.assertFalse((root/'called').exists())
+            log.unlink()
+            log.symlink_to(work/'.git')
+            self.assertNotEqual(subprocess.run(cmd,capture_output=True).returncode,0)
 
     def test_duplicate_is_read_only(self):
         with TemporaryDirectory() as tmp, patch.object(validate,'facts',return_value=self.db) as read, \
@@ -102,3 +141,13 @@ class Evidence(unittest.TestCase):
                                  account='github-actions[bot]',verified=True)])
             with self.assertRaisesRegex(ValueError,'unverified automation'):
                 chain.compile_packet(tmp,packet)
+
+            with patch.object(chain,'verified_bot',return_value=True),patch.object(chain,'sync_job',return_value={}):
+                packet.update(workflows={head:{}},scope=dict(self.scope,pr=1))
+                with self.assertRaisesRegex(ValueError,'non-deterministic'):
+                    chain.compile_packet(tmp,packet)
+                exact=commit(b'b',work,prod)
+                packet.update(head=exact,workflows={exact:{}},diff=hashlib.sha256(subprocess.check_output(
+                    ['git','-C',tmp,'diff','--no-renames','--full-index','--binary',prod,exact])).hexdigest())
+                packet['commits'][1]['sha']=exact
+                self.assertEqual(chain.compile_packet(tmp,packet)['head'],exact)

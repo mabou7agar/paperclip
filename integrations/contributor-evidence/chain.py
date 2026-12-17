@@ -34,12 +34,23 @@ def sync_job(record, sha, production, timestamp, number):
             <= datetime.fromisoformat(sync['completed_at']).timestamp(), 'wrong sync window')
     match = [j for j in jobs if j['name'].startswith(f'verify ({number}, {sha}, ')
              and j['head_sha'] == production]
+    related = [j for j in jobs if j['name'].startswith(f'verify ({number},')]
+    require(related == match, 'conflicting verification matrix')
     if not match:
+        identity = record.get('legacyWorkflow', {})
+        require(identity.get('id') and identity['id'] == run.get('workflow_id')
+                and identity.get('path') and identity['path'] == run.get('path')
+                and identity.get('revision') == production
+                and not any(j['name'].startswith('verify') for j in jobs), 'unknown legacy workflow')
         # Legacy update-only job. A log line corroborates timing, never the resulting commit.
         require(record.get('updateJob') == sync['id'] and
                 record.get('updateLine') == f'- #{number} updated', 'missing PR update')
     return dict(run=run['id'], actor=run['actor'], job=sync['id'], conclusion=run['conclusion'],
                 binding='matrix' if match else 'update-log', verificationJobs=[j['id'] for j in match])
+
+
+def verified_bot(row, headers):
+    return row['verified'] is True and row['account'] == 'github-actions[bot]' and b'\ngpgsig ' in headers
 
 
 def compile_packet(repo, packet):
@@ -73,8 +84,7 @@ def compile_packet(repo, packet):
             require(not synced, 'new edits after sync need separate evidence')
             authored = sha
         else:
-            require(len(parents) == 2 and len(changes) and row['verified'] is True
-                    and row['account'] == 'github-actions[bot]' and b'\ngpgsig ' in headers,
+            require(len(parents) == 2 and len(changes) and verified_bot(row, headers),
                     'unverified automation')
             production = parents[1]
             require(production != fork and production not in seen, 'repeated production parent')
