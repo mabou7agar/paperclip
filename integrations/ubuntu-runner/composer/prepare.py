@@ -66,8 +66,23 @@ def installed(entry, lock):
     return dict(packages=len(wanted), installedSha256=digest(raw))
 
 
-def build(project, source, image, key):
-    network = 'bfrun-composer-' + secrets.token_hex(12)
+def sync_directory(directory):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def record(path, data):
+    with path.open('x') as stream:
+        json.dump(data, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+
+
+def build(project, source, image, key, network):
     run(BF, 'netcreate', network, 'paperclip.composer=' + key)
     try:
         run(BF, 'heavy', '--', DEPS, 'build', project, 'vendor', key, source, image, network,
@@ -111,6 +126,8 @@ def prepare(project, source, revision, expected, state):
     marker = entry.with_suffix('.ok')
     ledger = state / 'receipts' / project / key
     ledger.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory in (state, ledger.parent.parent, ledger.parent):
+        sync_directory(directory)
     with (ledger / 'lock').open('a') as mutex:
         fcntl.flock(mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
         receipt = ledger / 'ready.json'
@@ -119,21 +136,17 @@ def prepare(project, source, revision, expected, state):
             check(prior['imageId'] == pinned, 'image drift')
         raw = (source / 'composer.lock').read_bytes()
         lock = json.loads(raw)
-        if not receipt.exists():
-            check(not (ledger / 'attempt').exists() and not (ledger / 'validation').exists(),
-                  'unsettled preparation requires reconciliation')
+        check(not (ledger / 'attempt').exists() and not (ledger / 'validation').exists(),
+              'unsettled preparation requires reconciliation')
         if not marker.is_file():
             check(not entry.exists(), 'incomplete cache')
             # A failed/ambiguous attempt cannot be retried by another task or restart.
             claim = ledger / 'attempt'
             if receipt.exists():
-                check(not claim.exists(), 'unsettled attempt')
                 receipt.rename(ledger / 'evicted.json')
-            with claim.open('x') as stream:
-                stream.write(revision)
-                stream.flush()
-                os.fsync(stream.fileno())
-            build(project, source, image, key)
+            network = 'bfrun-composer-' + secrets.token_hex(12)
+            record(claim, dict(revision=revision, network=network, imageId=pinned))
+            build(project, source, image, key, network)
         check(not marker.is_symlink() and marker.is_file(), 'missing publication')
         metadata = installed(entry, lock)
         evidence = dict(project=project, key=key, image=image, imageId=pinned,
@@ -141,28 +154,58 @@ def prepare(project, source, revision, expected, state):
         if receipt.exists():
             check(all(prior[k] == v for k, v in evidence.items()), 'receipt drift')
             return dict(prior, revision=revision, reused=True)
-        with (ledger / 'validation').open('x') as claim:
-            claim.write(revision)
-            claim.flush()
-            os.fsync(claim.fileno())
+        record(ledger / 'validation', dict(revision=revision, imageId=pinned))
         evidence.update(platform(source, pinned))
         check(image_id() == pinned and verify_source(source) == expected and marker.is_file()
               and installed(entry, lock) == metadata, 'inputs changed')
         temp = ledger / 'ready.tmp'
-        temp.write_text(json.dumps(evidence, sort_keys=True))
+        record(temp, evidence)
         temp.replace(receipt)
+        sync_directory(ledger)
         for name in ('attempt', 'validation'):
             (ledger / name).unlink(missing_ok=True)
+        sync_directory(ledger)
         return dict(evidence, revision=revision, reused=False)
 
 
-if __name__ == '__main__':
-    os.umask(0o077)
-    check(os.geteuid() == 0 and len(sys.argv) == 4, 'operator only')
-    project, revision, expected = sys.argv[1:]
+def process(project, revision, expected):
     check(re.fullmatch('[0-9a-f]{64}', expected), 'bad manifest')
     with (ROOT / 'state/deploy.gate').open() as gate, (ROOT / 'state/deploy.lock').open() as lock:
         for handle in (gate, lock):
             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         gate.close()
-        print(json.dumps(prepare(project, STATE / 'inputs' / expected, revision, expected, STATE)))
+        return prepare(project, STATE / 'inputs' / expected, revision, expected, STATE)
+
+
+def consume(state):
+    # Only the operator writes here. Remove each event from the inbox BEFORE work.
+    for event in sorted((state / 'inbox').iterdir()):
+        check(re.fullmatch('[a-f0-9]{64}', event.name) and event.is_file()
+              and not event.is_symlink(), 'invalid event file')
+        job = state / 'jobs' / event.name
+        if job.exists():
+            event.unlink()
+            sync_directory(event.parent)
+            continue
+        job.mkdir()
+        sync_directory(job.parent)
+        request = job / 'request'
+        event.rename(request)
+        sync_directory(job)
+        sync_directory(event.parent)
+        try:
+            raw = request.read_bytes()
+            check(digest(raw) == job.name, 'event hash mismatch')
+            result = process(**json.loads(raw))
+            record(job / 'evidence.tmp', result)
+            (job / 'evidence.tmp').rename(job / 'ready.json')
+            sync_directory(job)
+        except Exception as error:
+            record(job / 'hold.json', dict(error=type(error).__name__))
+            print('held', job.name, type(error).__name__, file=sys.stderr)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    check(os.geteuid() == 0, 'operator only')
+    consume(STATE)

@@ -14,9 +14,16 @@ Never use agent paths, PR-supplied commands or credentials. Only trusted reviewe
 dependency sources are supported. Require the configured runner image tag to
 be immutable and the installed bf-deps version with plugins and scripts disabled.
 
-    python3 -IB /opt/paperclip-composer/current/prepare.py "$PROJECT" "$COMMIT" "$INPUTS"
+Point current at the reviewed release. Create inbox and jobs alongside inputs
+(mode 0700). Install both units and enable paperclip-composer.path. The protected
+operator publishes one JSON file with project, revision and expected (INPUTS)
+by atomic rename into inbox, named by SHA256 of its exact bytes. Use canonical
+sorted compact JSON. This directory is an authority boundary, never expose it
+to agents. There is no polling. Failed events produce hold.json, interrupted
+events stay claimed under jobs. Inspect the journal and reconcile before any
+new approval. Duplicate events cannot submit a second install.
 
-Attach successful stdout to the requesting issue as dependency evidence only.
+Attach jobs/<event>/ready.json to the requesting issue as dependency evidence only.
 The revision is operator attested. The cache stores packages only, not the
 application autoloader. The native workspace overlay handles script execution
 and autoloading after separate authorization. Receipt reuse requires matching

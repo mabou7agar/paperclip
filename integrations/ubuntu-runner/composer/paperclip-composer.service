@@ -1,0 +1,8 @@
+[Unit]
+Description=Prepare approved Ubuntu dependencies for Paperclip
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/paperclip-composer/current/prepare.py
+UMask=0077
+TimeoutStartSec=infinity
+Restart=no

@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch for approved Paperclip dependency requests
+[Path]
+DirectoryNotEmpty=/var/lib/paperclip-composer/inbox
+[Install]
+WantedBy=multi-user.target

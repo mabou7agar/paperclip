@@ -88,3 +88,50 @@ class ComposerEvent(unittest.TestCase):
         with patch.object(op, 'build', side_effect=lambda *args: op.prepare(*self.args)):
             with self.assertRaises(BlockingIOError):
                 op.prepare(*self.args)
+
+    def test_ready_with_open_claim_never_resumes(self):
+        self.publish()
+        ledger = self.args[-1] / 'receipts/demo' / self.key
+        ledger.mkdir(parents=True)
+        (ledger / 'ready.json').write_text(json.dumps(dict(imageId=self.image)))
+        for claim in ('validation', 'attempt'):
+            (ledger / claim).touch()
+            for present in (True, False):
+                self.publish()
+                if not present:
+                    self.entry.with_suffix('.ok').unlink()
+                    (self.entry / 'composer/installed.json').unlink()
+                    (self.entry / 'composer').rmdir()
+                    self.entry.rmdir()
+                with self.assertRaisesRegex(ValueError, 'unsettled'):
+                    op.prepare(*self.args)
+            (ledger / claim).unlink()
+        self.assertEqual((self.builds, self.validations), (0,0))
+
+    def test_cleanup_on_error(self):
+        def commands(*args, **kwargs):
+            if args[0] == op.DEPS: return self.key
+            if args[0] == "docker" and args[1] == "image": return self.image
+            if args[1] == 'heavy':
+                raise TimeoutError()
+        with patch.object(op, 'run', side_effect=commands) as command:
+            with self.assertRaises(TimeoutError):
+                op.prepare(*self.args)
+            network = next(c.args[2] for c in command.call_args_list if c.args[1] == "netcreate")
+            command.assert_called_with('docker', 'network', 'rm', network)
+            claim = self.args[-1] / 'receipts/demo' / self.key / 'attempt'
+            self.assertEqual(json.loads(claim.read_bytes())['network'], network)
+
+    def test_events(self):
+        state = self.args[-1]
+        (state / 'jobs').mkdir()
+        (state / 'inbox').mkdir()
+        with patch.object(op, 'process', side_effect=[ValueError(), {'ok': True}]) as handler:
+            for i, name in enumerate(('hold.json','ready.json')):
+                raw = json.dumps(dict(project='demo', revision=str(i), expected='x')).encode()
+                path = state / 'inbox' / op.digest(raw)
+                for _ in range(2):
+                    path.write_bytes(raw)
+                    op.consume(state)
+                self.assertTrue((state / 'jobs' / path.name / name).is_file())
+            self.assertEqual(handler.call_count, 2)
