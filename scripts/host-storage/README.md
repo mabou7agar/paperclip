@@ -1,0 +1,9 @@
+# Host storage maintenance
+
+Install the Python script as root-owned /opt/paperclip/operators/host-storage/cleanup.py and the two units in /etc/systemd/system. Run python3 -IB cleanup.py to inspect the local default Docker builder first. After reviewing the report, reload systemd and enable paperclip-host-storage.timer with --now. Disable that timer with --now to stop future checks. Use one instance per host. The service requires privileged Docker socket access. Never put the script in an agent-writable path.
+
+The timer checks root filesystem usage hourly. It sweeps daily or hourly from 39.5% usage. At 40% the journal records a warning. This is a target, not a disk quota. Missing or malformed builder responses stop the sweep. Only reclaimable, immutable, unshared regular cache older than seven days qualifies. Up to 16 individual IDs per sweep are rechecked before pruning and verified afterward. Preserve test evidence outside disposable BuildKit cache. No image, volume, container, workspace, database or session is selected for removal. Keep all rollback images. Cache deletion may require recompilation. Do not run this on builders that use cache as permanent storage.
+
+The standard Dockerfile uses package-manager cache mounts and packages the post-build root dependency tree before the application layer. Use a persistent trusted builder. Registry caching of regular layers does not guarantee persistence of cache mounts. The current sealed overlay deployment reuses its pinned image. No container restart is needed for housekeeping. To update the image use the existing reviewed release workflow.
+
+Run python3 -B -m unittest test_cleanup from this directory. From the repository root run bash scripts/host-storage/test-layers.sh with a Linux BuildKit builder. It tests the production copy instructions on a synthetic tree without publishing or loading an image.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly storage pressure check and daily cache cleanup
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

@@ -16,6 +16,7 @@ FROM base AS deps
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
 COPY cli/package.json cli/
+COPY packages/adapter-plugins/agy-local/package.json packages/adapter-plugins/agy-local/
 COPY server/package.json server/
 COPY ui/package.json ui/
 COPY packages/shared/package.json packages/shared/
@@ -55,7 +56,10 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 
 # CI owns repository lock updates. Resolve manifest changes in the image's
 # private build tree, then install from that exact generated lock.
-RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
+# Retain downloaded packages between lockfile changes without baking the
+# package store into the intermediate filesystem.
+RUN --mount=type=cache,id=paperclip-pnpm9,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
 
 FROM base AS rust-toolchain
 WORKDIR /app
@@ -185,7 +189,8 @@ WORKDIR /app
 # the app copy changes on every commit — ordered the other way around, this
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
-RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
+RUN --mount=type=cache,id=paperclip-cli-npm,target=/root/.npm,sharing=locked \
+    echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq \
@@ -196,7 +201,11 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-COPY --chown=node:node --from=build /app /app
+# Link the final root dependency tree separately. Use the post-build files so
+# generated modules and package patches are included. Workspace-local links
+# remain with their packages. Numeric IDs avoid a passwd lookup in --link.
+COPY --chown=${USER_UID}:${USER_GID} --from=build /app/node_modules/ /app/node_modules/
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build --exclude=node_modules /app/ /app/
 
 COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
 COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/

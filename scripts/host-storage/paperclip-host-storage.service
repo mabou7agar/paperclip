@@ -1,0 +1,22 @@
+[Unit]
+Description=Bounded Paperclip build cache cleanup
+After=docker.service
+ConditionPathExists=/var/run/docker.sock
+
+[Service]
+Type=oneshot
+StateDirectory=paperclip-host-storage
+StateDirectoryMode=0700
+RuntimeDirectory=paperclip-host-storage
+Environment=HOME=/run/paperclip-host-storage
+ExecStart=/usr/bin/python3 -I -B /opt/paperclip/operators/host-storage/cleanup.py --apply
+TimeoutStartSec=6min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+Nice=15
+IOSchedulingClass=idle
