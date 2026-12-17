@@ -360,6 +360,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { claimReviewReturn, reviewReturnClaim } from "../services/review-return-owner.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -14339,6 +14340,37 @@ export function issueRoutes(
       res.json(grant);
     },
   );
+
+  router.post("/v1/issues/:id/review-return", validate(reviewReturnClaim), async (req, res) => {
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId || req.actor.source === "mcp_oauth" || !req.actor.isInstanceAdmin || req.actor.runId) {
+      throw forbidden("Only the authenticated instance administrator who supplied the source can claim returns");
+    }
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    assertCompanyAccess(req, issue.companyId);
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const { auditId, statusVersion, state } = await claimReviewReturn(db, {
+      ...req.body, userId, companyId: issue.companyId, issueId: issue.id,
+    });
+    const wake = buildExecutionStageWakeup({
+      issueId: issue.id, previousState: null, nextState: state, interruptedRunId: null,
+      requestedByActorType: "user", requestedByActorId: userId,
+    });
+    let dispatched = false;
+    if (wake) {
+      try {
+        dispatched = Boolean(await enqueueStalledReviewDecisionWakeup(wake.agentId, {
+          ...wake.wakeup, idempotencyKey: "review-return:" + auditId,
+          contextSnapshot: { ...wake.wakeup.contextSnapshot, reviewReturnAuditId: auditId },
+        }));
+      } catch (error) {
+        logger.warn({ err: error, auditId }, "Review return committed but notification failed");
+      }
+    }
+    res.json({ auditId, statusVersion, dispatched });
+  });
 
   router.post(
     "/issues/:id/stalled-review-decision",
