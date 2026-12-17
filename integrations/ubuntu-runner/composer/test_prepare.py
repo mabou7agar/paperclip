@@ -135,3 +135,23 @@ class ComposerEvent(unittest.TestCase):
                     op.consume(state)
                 self.assertTrue((state / 'jobs' / path.name / name).is_file())
             self.assertEqual(handler.call_count, 2)
+
+    def test_orphan_and_malformed_do_not_starve_independent_event(self):
+        state = self.args[-1]
+        (state / 'jobs').mkdir()
+        inbox = state / 'inbox'
+        inbox.mkdir()
+        (inbox / '000').symlink_to(self.source)
+        raw = b'{"project":"demo"}'
+        job = state / 'jobs' / op.digest(raw)
+        job.mkdir()
+        (inbox / job.name).write_bytes(raw)
+        valid = b'{"project":"second"}'
+        (inbox / op.digest(valid)).write_bytes(valid)
+        with patch.object(op, 'process', return_value={}) as handler:
+            op.consume(state)
+            handler.assert_called_once_with(project='second')
+        self.assertEqual(next(job.glob('orphan-*')).read_bytes(), raw)
+        self.assertTrue((job / 'hold.json').is_file())
+        self.assertTrue(next((state / 'quarantine').iterdir()).is_symlink())
+        self.assertFalse(list(inbox.iterdir()))

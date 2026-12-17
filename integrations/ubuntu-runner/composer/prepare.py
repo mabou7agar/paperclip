@@ -180,18 +180,44 @@ def process(project, revision, expected):
 def consume(state):
     # Only the operator writes here. Remove each event from the inbox BEFORE work.
     for event in sorted((state / 'inbox').iterdir()):
-        check(re.fullmatch('[a-f0-9]{64}', event.name) and event.is_file()
-              and not event.is_symlink(), 'invalid event file')
+        if (not re.fullmatch('[a-f0-9]{64}', event.name) or event.is_symlink()
+                or not event.is_file()):
+            quarantine = state / 'quarantine'
+            quarantine.mkdir(exist_ok=True)
+            sync_directory(state)
+            token = secrets.token_hex(16)
+            event.rename(quarantine / token)
+            sync_directory(quarantine)
+            sync_directory(event.parent)
+            print('invalid event quarantined', token, file=sys.stderr)
+            continue
         job = state / 'jobs' / event.name
+        request = job / 'request'
         if job.exists():
-            event.unlink()
+            if (not request.is_symlink() and request.is_file()
+                    and request.read_bytes() == event.read_bytes()
+                    and digest(request.read_bytes()) == job.name):
+                sync_directory(job)
+                event.unlink()
+            else:
+                # A prior claim is ambiguous. Preserve the entire envelope, never dispatch.
+                token = secrets.token_hex(16)
+                event.rename(job / ('orphan-' + token))
+                sync_directory(job)
+                if not (job / 'hold.json').exists():
+                    record(job / 'hold.json', dict(error='ClaimMismatch'))
             sync_directory(event.parent)
             continue
         job.mkdir()
         sync_directory(job.parent)
-        request = job / 'request'
-        event.rename(request)
+        # Preserve the inbox copy until the exact request is durable.
+        raw = event.read_bytes()
+        with request.open('xb') as envelope:
+            envelope.write(raw)
+            envelope.flush()
+            os.fsync(envelope.fileno())
         sync_directory(job)
+        event.unlink()
         sync_directory(event.parent)
         try:
             raw = request.read_bytes()

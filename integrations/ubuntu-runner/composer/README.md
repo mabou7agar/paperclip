@@ -32,3 +32,10 @@ of native container, network, slot and logs before operator reconciliation. Do
 not retry automatically. No scheduler, issue release or permission grant.
 
 Run python3 -B -m unittest test_prepare in this folder for isolated fixtures.
+
+The receipt compares installed metadata, not a full content audit. It relies
+on intact native cache contents and private overlays. Never use it as proof
+that autoloading or the application passed. On malformed events inspect
+quarantine. An interrupted claim or orphan must be reconciled from jobs
+and the inbox. An operator must publish by rename on the same filesystem
+and fsync the file and inbox before considering submission acknowledged.
