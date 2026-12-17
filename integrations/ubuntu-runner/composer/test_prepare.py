@@ -155,3 +155,35 @@ class ComposerEvent(unittest.TestCase):
         self.assertTrue((job / 'hold.json').is_file())
         self.assertTrue(next((state / 'quarantine').iterdir()).is_symlink())
         self.assertFalse(list(inbox.iterdir()))
+
+    def test_duplicate_sync_failure_preserves_request(self):
+        state = self.args[-1]
+        raw = b'{"project":"demo"}'
+        job = state / 'jobs' / op.digest(raw)
+        job.mkdir(parents=True)
+        (job / 'request').write_bytes(raw)
+        event = state / 'inbox' / job.name
+        event.parent.mkdir()
+        event.write_bytes(raw)
+        import os
+        import stat
+        def fail_file(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError('durability unknown')
+        with patch.object(op.os, 'fsync', side_effect=fail_file):
+            with self.assertRaises(OSError):
+                op.consume(state)
+        self.assertEqual(event.read_bytes(), raw)
+
+    def test_network_create_timeout_holds_claim(self):
+        original = op.run
+        def interrupt(*args, **kwargs):
+            if args[1] == 'netcreate':
+                raise TimeoutError()
+            return original(*args, **kwargs)
+        with patch.object(op, 'run', side_effect=interrupt) as command:
+            with self.assertRaises(TimeoutError):
+                op.prepare(*self.args)
+            claim = self.args[-1] / 'receipts/demo' / self.key / 'attempt'
+            self.assertEqual(json.loads(claim.read_bytes())['network'],command.call_args.args[2])
+            self.assertEqual(command.call_args.args[1], 'netcreate')

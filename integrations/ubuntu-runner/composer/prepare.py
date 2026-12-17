@@ -143,7 +143,7 @@ def prepare(project, source, revision, expected, state):
             # A failed/ambiguous attempt cannot be retried by another task or restart.
             claim = ledger / 'attempt'
             if receipt.exists():
-                receipt.rename(ledger / 'evicted.json')
+                receipt.rename(ledger / ('evicted-' + secrets.token_hex(16) + '.json'))
             network = 'bfrun-composer-' + secrets.token_hex(12)
             record(claim, dict(revision=revision, network=network, imageId=pinned))
             build(project, source, image, key, network)
@@ -197,6 +197,8 @@ def consume(state):
             if (not request.is_symlink() and request.is_file()
                     and request.read_bytes() == event.read_bytes()
                     and digest(request.read_bytes()) == job.name):
+                with request.open('rb') as saved:
+                    os.fsync(saved.fileno())
                 sync_directory(job)
                 event.unlink()
             else:

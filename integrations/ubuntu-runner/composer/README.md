@@ -39,3 +39,7 @@ that autoloading or the application passed. On malformed events inspect
 quarantine. An interrupted claim or orphan must be reconciled from jobs
 and the inbox. An operator must publish by rename on the same filesystem
 and fsync the file and inbox before considering submission acknowledged.
+
+If netcreate times out, creation is uncertain. Use the attempt's network name,
+paperclip.composer label and attached containers to establish ownership before
+cleanup. No automatic removal or re-submission on uncertain ownership.
