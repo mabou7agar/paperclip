@@ -102,6 +102,25 @@ class Evidence(unittest.TestCase):
             cmd=[sys.executable,'-ISB','-c',validate.READER,str(work)]
             self.assertEqual(subprocess.check_output(cmd,env={'PATH':''}).decode(),self.base+' '+self.head+' 12\n')
             self.assertFalse((root/'called').exists())
+            def move(old,new,ts):
+                return f'{old} {new} user <a> {ts} +0000\n'
+            x='1'*40
+            second='c'*40
+            first=log.read_text()
+            last=move(self.head,second,13)
+            self.packet['changes'].append(dict(sha=second,parents=[self.head],timestamp=13))
+            self.packet['head']=second
+            self.db['answer']+=' '+second
+            self.run['handoffs'].append(dict(sha=second,time=13,id='next'))
+            log.write_text(first+move(self.head,x,12)+move(x,self.head,12)+last)
+            self.log=validate.parse_history(subprocess.check_output(cmd,text=True))
+            with self.assertRaisesRegex(ValueError,'parent transition'):
+                self.result()
+            log.write_text(first+'invalid record\n'+last)
+            self.assertNotEqual(subprocess.run(cmd,capture_output=True).returncode,0)
+            log.write_text(first+last)
+            self.log=validate.parse_history(subprocess.check_output(cmd,text=True))
+            self.assertEqual(len(self.result()['authors']),2)
             log.unlink()
             log.symlink_to(work/'.git')
             self.assertNotEqual(subprocess.run(cmd,capture_output=True).returncode,0)

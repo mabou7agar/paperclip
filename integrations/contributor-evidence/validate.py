@@ -61,9 +61,12 @@ def read(path, limit):
 if read(work / '.git',4096).strip() != b'gitdir: '+bytes(meta) or read(meta/'gitdir',4096).strip() != bytes(work/'.git'):
     raise ValueError('wrong metadata')
 for line in read(meta/'logs'/'HEAD',1048576).split(b'\n'):
-    m = re.match(rb'^([0-9a-f]{40}) ([0-9a-f]{40}) [^\t]*> (\d+) [+-]\d{4}\t', line)
-    if m:
-        print(m[1].decode(),m[2].decode(),m[3].decode())
+    if not line:
+        continue
+    m = re.match(rb'^([0-9a-f]{40}) ([0-9a-f]{40}) [^\t]*> (\d+) [+-]\d{4}(?:\t|$)', line)
+    if not m:
+        raise ValueError('unparseable movement')
+    print(m[1].decode(),m[2].decode(),m[3].decode())
 """
 
 
@@ -71,7 +74,16 @@ def history(path):
     raw = subprocess.check_output([
         'docker','exec','-u','node','-w','/',os.environ['APP_CONTAINER'],'/usr/bin/python3',
         '-ISB','-c',READER,path], timeout=20, text=True)
-    return [(old,sha,int(ts)) for old,sha,ts in re.findall(r'^([0-9a-f]{40}) ([0-9a-f]{40}) (\d+)$', raw, re.M)]
+    return parse_history(raw)
+
+
+def parse_history(raw):
+    rows = []
+    for line in raw.splitlines():
+        match = re.fullmatch(r'([0-9a-f]{40}) ([0-9a-f]{40}) (\d+)',line)
+        need(match, 'invalid movement')
+        rows.append((match[1],match[2],int(match[3])))
+    return rows
 
 
 def attribute(packet, db, log):

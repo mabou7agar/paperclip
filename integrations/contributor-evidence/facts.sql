@@ -17,17 +17,25 @@ with current_scope as (
     and t.id=:'decision' and t.status='answered' and t.addressee_agent_id=t.resolved_by_agent_id
     and h.agent_id::text=i.execution_state#>>'{currentParticipant,agentId}'
 ), relevant as materialized (
-  select r.* from heartbeat_runs r join current_scope s on s.company_id=r.company_id
+  select r.id,r.issue_id,r.agent_id,r.company_id,r.status,r.started_at,r.finished_at,r.session_id_after,
+    r.usage_json->>'provider' provider,r.usage_json->>'model' model,
+    r.usage_json->>'accountingReceiptReady' accounted,
+    r.context_snapshot#>>'{paperclipWorkspace,branchName}' branch,
+    r.context_snapshot#>>'{paperclipWorkspace,cwd}' cwd
+  from heartbeat_runs r join current_scope s on s.company_id=r.company_id
+ and
+   (r.context_snapshot->>'executionWorkspaceId'=s.workspace::text
+    or r.context_snapshot#>>'{paperclipWorkspace,cwd}'=s.cwd)
   where exists (select 1 from unnest(string_to_array(:'times', ',')::bigint[]) u(ts)
     where r.started_at < to_timestamp(u.ts+1) and (r.finished_at is null or r.finished_at > to_timestamp(u.ts)))
 ), windows as (
   select r.id, r.issue_id, r.agent_id, r.status, extract(epoch from r.started_at) start_at,
     extract(epoch from r.finished_at) end_at, r.session_id_after session,
-    r.usage_json->>'provider' provider, r.usage_json->>'model' model,
+    r.provider,r.model,
     case when r.issue_id=s.id and r.agent_id=s.assignee_agent_id and r.status='succeeded'
-      and r.usage_json->>'accountingReceiptReady'='true'
-      and r.context_snapshot#>>'{paperclipWorkspace,branchName}'=s.branch_name
-      and r.context_snapshot#>>'{paperclipWorkspace,cwd}'=s.cwd
+      and r.accounted='true'
+      and r.branch=s.branch_name
+      and r.cwd=s.cwd
       and exists (select 1 from workspace_operations w
         where w.heartbeat_run_id=r.id and w.issue_id=s.id and w.company_id=s.company_id
           and w.execution_workspace_id=s.workspace and w.phase='workspace_finalize'
@@ -42,9 +50,7 @@ with current_scope as (
         and c.created_at=c.updated_at and c.deleted_at is null
         and c.created_at between r.started_at and r.finished_at)
     end handoffs
-  from current_scope s join relevant r on r.company_id=s.company_id and
-   (r.context_snapshot->>'executionWorkspaceId'=s.workspace::text
-    or r.context_snapshot#>>'{paperclipWorkspace,cwd}'=s.cwd)
+  from current_scope s join relevant r on r.company_id=s.company_id
   where r.started_at is not null
 )
 select json_build_object('cwd',cwd,'url',repo_url,'branch',branch_name,
