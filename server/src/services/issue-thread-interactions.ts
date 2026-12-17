@@ -5613,9 +5613,13 @@ export function issueThreadInteractionService(
 
         if (!row) throw interactionAlreadyResolvedError();
         const answered = hydrateInteraction(row) as AskUserQuestionsInteraction;
-        // This answer updates conversation history only. It must not resume
-        // the completed source run or enqueue new work for the closed task.
-        if (!historicalAnswer) {
+        // A board question addressed directly to an agent may ask only for
+        // a record. Do not enqueue an assignee turn after it is answered.
+        // Run-bound questions still need the outbox to settle native input.
+        const recordOnly = row.continuationPolicy === "none" &&
+          row.createdByUserId != null && row.createdByAgentId == null &&
+          row.addresseeAgentId != null && row.sourceRunId == null;
+        if (!historicalAnswer && !recordOnly) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
           await tx
             .insert(issueQuestionResponseDeliveries)
