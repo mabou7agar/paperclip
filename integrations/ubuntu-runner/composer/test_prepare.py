@@ -229,7 +229,7 @@ class ComposerEvent(unittest.TestCase):
             def daemon(docker, action, *args, **kwargs):
                 steps.append(action)
                 if action == 'create':
-                    for token in ('--network=none','/usr/bin/timeout','--cpus=1','pc-validation-123'):
+                    for token in ('--network=none','--entrypoint=/usr/bin/timeout','--cpus=1','pc-validation-123'):
                         self.assertIn(token, args)
                     return cid
                 if action == 'ps':
