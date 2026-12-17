@@ -52,24 +52,33 @@ async function generation(resumeApplied=false) {
         stage='canvas';
         const generated=page.getByText('Writing course questions',{exact:true}).first();
         await generated.waitFor();
-        const workshops=page.getByText('A writing workshop for every level',{exact:true}).first();
-        await workshops.waitFor();
-        await workshops.scrollIntoViewIfNeeded();
-        await capture('03-applied');
-        stage='inline-edit';
-        await workshops.click();
-        const editable=page.locator('.theme-builder-inline-edit[contenteditable=true]')
-            .filter({hasText:'A writing workshop for every level'}).first();
         const marker='Our creative writing workshops';
-        const mutation=page.waitForResponse(r=>r.request().method()==='POST' &&
-            new URL(r.url()).origin===login.managerOrigin &&
-            /\/operation-previews\/[^/]+\/apply$/.test(new URL(r.url()).pathname),{timeout:45000});
-        const [applied]=await Promise.all([mutation,
-            post('save',p=>p.endsWith('/operation-previews/inline-edits'),async()=>{
-                await editable.fill(marker);await editable.blur();
-            })]);
-        if(!applied.ok() || await applied.finished()) throw Error();
-        steps.push(['edit-applied',applied.status()]);
+        const saved=page.getByText(marker,{exact:true}).first();
+        if(!await saved.isVisible()){
+            const workshops=page.getByText('A writing workshop for every level',{exact:true}).first();
+            await workshops.waitFor();
+            await workshops.scrollIntoViewIfNeeded();
+            await capture('03-applied');
+            stage='inline-edit';
+            await workshops.click();
+            const editable=page.locator('.theme-builder-inline-edit[contenteditable=true]')
+                .filter({hasText:'A writing workshop for every level'}).first();
+            const mutation=page.waitForResponse(r=>r.request().method()==='POST' &&
+                new URL(r.url()).origin===login.managerOrigin &&
+                /\/operation-previews\/[^/]+\/apply$/.test(new URL(r.url()).pathname),{timeout:45000});
+            const [applied,preview]=await Promise.all([mutation,
+                post('save',p=>p==='/api/v1/theme/builder/operation-previews',async()=>{
+                    await editable.fill(marker);
+                    await page.keyboard.press('Tab');
+                })]);
+            const data=await preview.json();
+            const token=data.data?.preview_id ?? data.preview_id ?? data.data?.data?.preview_id;
+            if(!token || !new URL(applied.url()).pathname.endsWith('/'+encodeURIComponent(token)+'/apply') ||
+                !applied.ok() || await applied.finished()) throw Error();
+            steps.push(['edit-applied',applied.status()]);
+        } else {
+            steps.push('existing-saved-marker');
+        }
         stage='reload';
         await page.reload({waitUntil:'domcontentloaded'});
         await page.getByText(marker,{exact:true}).first().waitFor();
