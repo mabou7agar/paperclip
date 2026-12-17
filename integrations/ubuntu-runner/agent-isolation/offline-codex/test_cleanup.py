@@ -6,6 +6,18 @@ from pathlib import Path
 
 
 class CleanupTest(unittest.TestCase):
+    def test_wait_receipt(self):
+        launcher = Path(__file__).with_name('qualify.sh').read_text()
+        wait = launcher[launcher.index('status=$(timeout 10 docker wait'):]
+        for output, exit_code, ok in [('0', 124, False), ('1', 0, False), ('', 0, False), ('0', 0, True)]:
+            with self.subTest(output=output, exit_code=exit_code):
+                result = subprocess.run(['bash', '-c', """
+cid=test
+timeout() { echo "$value"; return "$code"; }
+value=$1; code=$2
+""" + wait, 'test', output, str(exit_code)])
+                self.assertEqual(result.returncode == 0, ok)
+
     def test_ownership_and_settlement(self):
         launcher = Path(__file__).with_name('qualify.sh').read_text()
         functions = launcher[launcher.index('retain()'):launcher.index('trap cleanup')]

@@ -12,7 +12,7 @@ cd "$work"
 name="pc-codex-${work##*.}"
 image=""
 retain() {
-    echo "Unconfirmed cleanup. Preserve $work and inspect $name before recovery." >&2
+    echo "Unconfirmed cleanup. Preserve $work. Inspect image.id and AppArmor prefix $name. Never delete without a verified container ID." >&2
     exit 1
 }
 cleanup() {
@@ -100,4 +100,5 @@ timeout --kill-after=10 60 docker create --cidfile "$work/container.id" --pull n
 cid=$(<container.id)
 [[ $cid =~ ^[a-f0-9]{64}$ ]]
 timeout --kill-after=10 60 docker start -a "$cid"
-[[ $(timeout 10 docker wait "$cid") == 0 ]]
+status=$(timeout 10 docker wait "$cid") || exit 1
+[[ $status == 0 ]]
