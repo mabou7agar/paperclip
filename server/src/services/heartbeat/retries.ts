@@ -1,3 +1,4 @@
+import { isAddressedInteractionWakeContext } from "../addressed-interaction-wake.js";
 import { freshSourceMemoryRetryContext } from "./source-memory-run-state.js";
 import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
@@ -715,7 +716,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...freshSourceMemoryRetryContext(contextSnapshot),
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, { quotaRenewalWait }),
         retryOfRunId: run.id,
-        wakeReason,
+        // Keep the original answer-only role for the live card validator.
+        // The wake receipt and scheduledRetryReason still record the provider fallback.
+        wakeReason: issueId && retryReason === PHASE_QUOTA_FALLBACK_RETRY_REASON
+          && isAddressedInteractionWakeContext(contextSnapshot) && contextSnapshot.issueId === issueId
+          ? "interaction_pending" : wakeReason,
         retryReason,
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON

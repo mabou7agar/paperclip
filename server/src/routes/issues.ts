@@ -1,3 +1,4 @@
+import { deferRestoredReview } from "../services/recovery/restored-review.js";
 import { ordinaryChatConversation } from "../services/owner-card-push.js";
 import { assertCanCreateProgressReview } from "../services/issue-review-progress.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -10909,6 +10910,19 @@ export function issueRoutes(
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
+        if (sourceStatusChanged && lockedIssue.status === "blocked" && issue.status === "in_review"
+            && outcome === "restored" && activeRecoveryAction.kind === "configuration_validation"
+            && activeRecoveryAction.cause === "configuration_incomplete" && !executionReconciliation
+            && req.actor.type === "board" && actionId === activeRecoveryAction.id) {
+          const wake = buildExecutionStageWakeup({
+            issueId: issue.id, previousState: null, nextState: parseIssueExecutionState(issue.executionState),
+            interruptedRunId: null, requestedByActorType: "user", requestedByActorId: actor.actorId,
+          });
+          if (wake && wake.wakeup.contextSnapshot.source === "issue.execution_stage") {
+            await deferRestoredReview(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+              actionId, userId: actor.actorId, context: wake.wakeup.contextSnapshot });
+          }
+        }
         return { issue, recoveryAction, chatRetry };
       });
       if (result.replayed) {

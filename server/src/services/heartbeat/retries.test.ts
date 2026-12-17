@@ -1,3 +1,6 @@
+import { issueThreadInteractions, issueRecoveryActions } from "@paperclipai/db";
+import { deferRestoredReview } from "../recovery/restored-review.js";
+import { addressedInteractionWakeState } from "../addressed-interaction-wake.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
@@ -294,6 +297,65 @@ describePostgres("heartbeat retry module database wiring", () => {
     await db.update(issues).set({ executionRunId: run.id, checkoutRunId: run.id }).where(eq(issues.id, issue.id));
     return { companyId, agent, issue, run };
   }
+
+  it("retains addressed fallback scope across a saved retry and checks the current addressee", async () => {
+    const { companyId, agent, issue, run } = await fixture();
+    const [worker] = await db.insert(agents).values({ companyId, name: "Worker", status: "idle" }).returning();
+    await db.update(issues).set({ assigneeAgentId: worker.id, status: "blocked" }).where(eq(issues.id, issue.id));
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id,
+      kind: "request_confirmation", createdByAgentId: worker.id, addresseeAgentId: agent.id,
+      effectiveResolverPolicy: "not_creator", payload: { version: 1, prompt: "Clarify scope" } }).returning();
+    const [failed] = await db.update(heartbeatRuns).set({ contextSnapshot: {
+      issueId: issue.id, wakeReason: "interaction_pending", source: "issue.interaction.created",
+      interactionId: card.id, interactionKind: card.kind } }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const retry = () => boundRetries().retries.scheduleBoundedRetryForRun(failed, agent, {
+      now, random: () => 0, retryReason: "phase_quota_fallback", wakeReason: "phase_quota_fallback", maxAttempts: 2,
+    });
+    await Promise.all([retry(), retry()]);
+    const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ scheduledRetryReason: "phase_quota_fallback",
+      contextSnapshot: { wakeReason: "interaction_pending", interactionId: card.id, retryOfRunId: run.id } });
+    const scope = { companyId, agentId: agent.id, issueId: issue.id, contextSnapshot: rows[0].contextSnapshot! };
+    expect(await addressedInteractionWakeState(db, scope)).toBe("pending");
+    const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(current.assigneeAgentId).toBe(worker.id);
+    await db.update(issueThreadInteractions).set({ addresseeAgentId: worker.id }).where(eq(issueThreadInteractions.id, card.id));
+    expect(await addressedInteractionWakeState(db, scope)).toBe("stale");
+    await db.update(issueThreadInteractions).set({ status: "accepted", addresseeAgentId: agent.id }).where(eq(issueThreadInteractions.id, card.id));
+    expect(await addressedInteractionWakeState(db, scope)).toBe("stale");
+  });
+
+  it("saves only one restored review wake and refuses stale configuration evidence", async () => {
+    const { companyId, agent, issue, run } = await fixture();
+    const stageId = randomUUID();
+    const state = { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: agent.id, userId: null },
+      returnAssignee: { type: "user", userId: "board", agentId: null },
+      completedStageIds: [], changesRequestedCount: 0, lastDecisionId: null, lastDecisionOutcome: null };
+    await db.update(issues).set({ status: "in_review", executionState: state, executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issue.id));
+    const context = { issueId: issue.id, source: "issue.execution_stage", wakeReason: "execution_review_requested",
+      executionStage: { stageId, currentParticipant: state.currentParticipant } };
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", contextSnapshot: context }).where(eq(heartbeatRuns.id, run.id));
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue.id,
+      kind: "configuration_validation", cause: "configuration_incomplete", status: "resolved", outcome: "restored",
+      fingerprint: randomUUID(), nextAction: "Resume", returnOwnerAgentId: agent.id,
+      evidence: { previousStatus: "in_review", latestRunId: run.id } }).returning();
+    const restore = () => db.transaction(tx => deferRestoredReview(tx as unknown as Db,
+      { companyId, issueId: issue.id, actionId: action.id, userId: "board", context }));
+    const [a,b] = await Promise.all([restore(), restore()]);
+    expect(a).toBe(b);
+    const rows = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: "deferred_issue_execution", payload: { _paperclipWakeContext: context } });
+    await db.update(agentWakeupRequests).set({ status: "finished" }).where(eq(agentWakeupRequests.id, a));
+    await expect(restore()).rejects.toThrow(/already finished/);
+    await db.update(issues).set({ executionState: { ...state, currentStageId: randomUUID() } }).where(eq(issues.id, issue.id));
+    await expect(restore()).rejects.toThrow(/stage changed/);
+    await db.update(issues).set({ executionState: state }).where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({ errorCode: "other" }).where(eq(heartbeatRuns.id, run.id));
+    await expect(restore()).rejects.toThrow(/no longer matches/);
+  });
 
   it.each([false, true])("records a workspace wait only for the deferral's workspace (task moved after cancel: %s)", async (moved) => {
     const { run, agent, issue, companyId } = await fixture();
