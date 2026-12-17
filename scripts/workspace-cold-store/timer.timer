@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily workspace archival
+[Timer]
+OnCalendar=*-*-* 03:45:00
+Persistent=false
+[Install]
+WantedBy=timers.target

@@ -89,13 +89,26 @@ const CHECKOUT_RESTORE_POINT_RELAXABLE = new Set(["dirty_or_untracked_files", "u
 
 type CheckoutRestorePointNeed = { headOnRemote: boolean; path: string; repoUrl: string };
 
+export function uniqueTrackingHint(hints: string) {
+  const exact = hints.trim().split("\n").filter(line =>
+    /^[a-f0-9]{40} refs\/remotes\/origin\/(main|master)$/.test(line));
+  return exact.length === 1 ? exact[0]!.slice(0, 40) : "";
+}
+
 async function restorePointBoundary(cwd: string, repoUrl: string, headOnRemote: boolean, auth: GitRemoteAuthProvider, signal?: AbortSignal) {
   const head = (await gitCacheCommand(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
   if (headOnRemote) return [head];
   const upstream = await gitCacheCommand(cwd, ["rev-parse", "--verify", "-q", "refs/remotes/origin/HEAD"], signal)
     .catch(() => "");
-  const tip = upstream.trim();
-  if (!tip) return [];
+  let tip = upstream.trim();
+  if (!tip) {
+    // Single-branch checkouts may lack origin/HEAD. Use a unique conventional
+    // branch only as a hint. The remote must still prove the merge base.
+    const hints = await gitCacheCommand(cwd, ["for-each-ref", "--format=%(objectname) %(refname)",
+      "refs/remotes/origin/main", "refs/remotes/origin/master"], signal);
+    tip = uniqueTrackingHint(hints);
+    if (!tip) return [];
+  }
   const base = (await gitCacheCommand(cwd, ["merge-base", "HEAD", tip], signal).catch(() => "")).trim();
   if (!/^[a-f0-9]{40}$/.test(base)) return [];
   try { await verifyRemoteGitCommit(repoUrl, base, auth, signal); return [base]; }
