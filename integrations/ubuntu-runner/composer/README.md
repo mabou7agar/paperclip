@@ -43,3 +43,9 @@ and fsync the file and inbox before considering submission acknowledged.
 If netcreate times out, creation is uncertain. Use the attempt's network name,
 paperclip.composer label and attached containers to establish ownership before
 cleanup. No automatic removal or re-submission on uncertain ownership.
+
+Duplicate events confer no new readiness. Verify current native marker,
+package metadata and image identity before using any historic evidence.
+Validation runs entirely inside heavy admission with an internal deadline,
+CPU and memory caps. When daemon cleanup is uncertain, consult the validation
+claim and check the exact container name and label. Never resubmit a hold.

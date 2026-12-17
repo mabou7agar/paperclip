@@ -92,16 +92,35 @@ def build(project, source, image, key, network):
         run('docker', 'network', 'rm', network)
 
 
-def platform(source, image_id):
+def validate_container(source, image_id, name):
+    # Inside bf heavy. Create only; no process starts on an ambiguous create.
     # Check the actual extensions, ignoring config.platform. No project code or network.
-    cmd = ['docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
+    cmd = ['docker', 'create', '--name', name, '--label', 'paperclip.validation=' + name,
+           '--cpus=1', '--pull=never', '--network=none', '--read-only',
            '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory=512m',
            '--pids-limit=64', '--tmpfs=/tmp:rw,nosuid,nodev,size=64m', '-e', 'HOME=/tmp',
-           '-v', str(source) + ':/app:ro', '-w', '/app', '--entrypoint=/bin/sh', image_id,
+           '-v', str(source) + ':/app:ro', '-w', '/app', '--entrypoint=/usr/bin/timeout', image_id,
+           '-k', '5', '60', '/bin/sh',
            '-ec', 'php -r \'echo PHP_VERSION, PHP_EOL;\'; exec composer --no-plugins '
                   '--no-scripts --no-interaction check-platform-reqs --lock --format=json']
-    result = run(BF, 'heavy', '--', 'timeout', '-k', '5', '60', *cmd,
-                 BF_HEAVY_WAIT='120', BF_HEAVY_LABEL='composer-platform', timeout=240)
+    cid = run(*cmd, timeout=25)
+    check(re.fullmatch('[0-9a-f]{64}', cid), 'ambiguous container creation')
+    try:
+        output = run('docker', 'start', '-a', cid, timeout=80)
+        status = run('docker', 'inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}',
+                     cid, timeout=10)
+        check(status == 'exited 0', 'platform command failed')
+    finally:
+        run('docker', 'rm', '-fv', cid, timeout=25)
+        check(not run('docker', 'ps', '-aq', '--filter', 'id=' + cid, timeout=10),
+              'container cleanup uncertain')
+    return output
+
+
+def platform(source, image_id, name):
+    result = run(BF, 'heavy', '--', sys.executable, '-IB', str(Path(__file__).resolve()),
+                 'validate', source, image_id, name, BF_HEAVY_WAIT='120',
+                 BF_HEAVY_LABEL=name, timeout=360)
     version, requirements = result.split('\n', 1)
     checks = json.loads(requirements)
     check(re.fullmatch(r'\d+\.\d+\.\d+.*', version) and checks and
@@ -154,8 +173,9 @@ def prepare(project, source, revision, expected, state):
         if receipt.exists():
             check(all(prior[k] == v for k, v in evidence.items()), 'receipt drift')
             return dict(prior, revision=revision, reused=True)
-        record(ledger / 'validation', dict(revision=revision, imageId=pinned))
-        evidence.update(platform(source, pinned))
+        name = 'pc-validation-' + secrets.token_hex(16)
+        record(ledger / 'validation', dict(revision=revision, imageId=pinned, container=name))
+        evidence.update(platform(source, pinned, name), validationContainer=name)
         check(image_id() == pinned and verify_source(source) == expected and marker.is_file()
               and installed(entry, lock) == metadata, 'inputs changed')
         temp = ledger / 'ready.tmp'
@@ -244,4 +264,9 @@ def consume(state):
 if __name__ == '__main__':
     os.umask(0o077)
     check(os.geteuid() == 0, 'operator only')
-    consume(STATE)
+    if len(sys.argv) == 5 and sys.argv[1] == 'validate':
+        check(os.environ.get('BF_HEAVY_SLICE'), 'requires heavy admission')
+        print(validate_container(*sys.argv[2:]))
+    else:
+        check(len(sys.argv) == 1, 'unexpected arguments')
+        consume(STATE)

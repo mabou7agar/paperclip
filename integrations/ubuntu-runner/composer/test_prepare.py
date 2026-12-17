@@ -37,7 +37,7 @@ class ComposerEvent(unittest.TestCase):
                 self.builds += 1
                 self.publish()
                 return ''
-            self.assertIn('--network=none', args)
+            self.assertIn('validate', args)
             self.validations += 1
             return '8.4.1\n[{"name":"php","version":"8.4.1","status":"success"}]'
         mock = patch.multiple(op, ROOT=root, run=fake_run)
@@ -221,3 +221,30 @@ class ComposerEvent(unittest.TestCase):
         self.assertTrue((job / 'hold.json').exists())
         self.assertTrue((job / 'disputed.json').exists())
         self.assertFalse((job / 'ready.json').exists())
+
+    def test_daemon_lifecycle_inside_admission(self):
+        for mode in ('timeout', 'uncertain', 'success'):
+            cid = 'f'*64
+            steps = []
+            def daemon(docker, action, *args, **kwargs):
+                steps.append(action)
+                if action == 'create':
+                    for token in ('--network=none','/usr/bin/timeout','--cpus=1','pc-validation-123'):
+                        self.assertIn(token, args)
+                    return cid
+                if action == 'ps':
+                    self.assertIn('id='+cid, args)
+                    return cid if mode == 'uncertain' else ''
+                self.assertIn(cid, args)
+                if action == 'start' and mode != 'success':
+                    raise TimeoutError()
+                return 'exited 0' if action == 'inspect' else 'receipt'
+            with patch.object(op, 'run', side_effect=daemon):
+                def execute():
+                    return op.validate_container(self.source, self.image, 'pc-validation-123')
+                if mode == 'success':
+                    self.assertEqual(execute(), 'receipt')
+                else:
+                    with self.assertRaises(TimeoutError if mode == 'timeout' else ValueError):
+                        execute()
+                self.assertEqual(steps[-2:], ['rm','ps'])
