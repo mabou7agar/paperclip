@@ -1,0 +1,13 @@
+[Unit]
+Description=Corroborate approved Paperclip revision history against run evidence
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/contributor-evidence.conf
+ExecStart=/usr/bin/python3 -IB /opt/paperclip/operators/contributor-evidence/current/validate.py
+UMask=0077
+Restart=no
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/paperclip-contributors/results

@@ -1,0 +1,8 @@
+[Unit]
+Description=Observe trusted Paperclip contributor evidence publications
+
+[Path]
+PathChanged=/var/lib/paperclip-contributors/approved
+
+[Install]
+WantedBy=multi-user.target
