@@ -84,13 +84,33 @@ def record(path, data):
 
 
 def build(project, source, image, key, network):
+    run(BF, 'heavy', '--', sys.executable, '-IB', str(Path(__file__).resolve()),
+        'build', project, source, image, key, network, BF_HEAVY_LABEL='composer=' + key[:12],
+        BF_HEAVY_WAIT='120', timeout=None)
+
+
+def admitted_build(project, source, image, key, network):
     run(BF, 'netcreate', network, 'paperclip.composer=' + key)
     try:
-        run(BF, 'heavy', '--', DEPS, 'build', project, 'vendor', key, source, image, network,
-            BF_HEAVY_LABEL='composer=' + key[:12], BF_HEAVY_WAIT='120',
-            BF_DEPS_BUILD_WAIT='120', BF_DEPS_BUILD_TIMEOUT='900', timeout=1350)
+        run(DEPS, 'build', project, 'vendor', key, source, image, network,
+            BF_HEAVY_SLICE=os.environ['BF_HEAVY_SLICE'], BF_DEPS_BUILD_WAIT='120',
+            BF_DEPS_BUILD_TIMEOUT='900', timeout=None)
     finally:
-        run('docker', 'network', 'rm', network)
+        # A private Docker network cannot be removed with active endpoints.
+        # Keep bf heavy alive if the daemon cannot confirm teardown.
+        try:
+            run('docker', 'network', 'rm', network)
+        except (OSError, subprocess.SubprocessError):
+            while True:
+                print('Capacity held for network reconciliation', network, os.getpid(),
+                      file=sys.stderr, flush=True)
+                signal.sigwait({signal.SIGUSR1})
+                try:
+                    if not run('docker', 'network', 'ls', '-q', '--filter', 'name=^' + network + '$'):
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    continue
+            raise
 
 
 def reconcile_container(cid):
@@ -292,7 +312,11 @@ def consume(state):
 if __name__ == '__main__':
     os.umask(0o077)
     check(os.geteuid() == 0, 'operator only')
-    if len(sys.argv) == 5 and sys.argv[1] == 'validate':
+    if len(sys.argv) == 7 and sys.argv[1] == 'build':
+        check(os.environ.get('BF_HEAVY_SLICE'), 'requires heavy admission')
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        admitted_build(*sys.argv[2:])
+    elif len(sys.argv) == 5 and sys.argv[1] == 'validate':
         check(os.environ.get('BF_HEAVY_SLICE'), 'requires heavy admission')
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
         print(validate_container(*sys.argv[2:]))

@@ -57,3 +57,9 @@ absent, verify the same worker process, then send that worker SIGUSR1 for an
 absence check. A hold remains even after cleanup. Do not stop the service
 or force-kill the supervisor while admission is active. Native slot locks
 are process-scoped and cannot survive host death.
+
+The heavy worker also owns the private build network through native builder
+exit and removal. Its outer supervisor has no killing deadline. Native queue,
+lock and installer deadlines remain. On ambiguous teardown check the claim,
+network and builder identity, reconcile them, then signal the named build
+worker with SIGUSR1 only after absence. This releases capacity with a hold.

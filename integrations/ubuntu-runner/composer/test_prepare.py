@@ -33,7 +33,7 @@ class ComposerEvent(unittest.TestCase):
             if args[1] == 'netcreate' or args[1] == 'network':
                 return ''
             self.assertEqual(args[1:3], ('heavy', '--'))
-            if args[3] == op.DEPS:
+            if 'build' in args:
                 self.builds += 1
                 self.publish()
                 return ''
@@ -110,11 +110,13 @@ class ComposerEvent(unittest.TestCase):
 
     def test_cleanup_on_error(self):
         def commands(*args, **kwargs):
-            if args[0] == op.DEPS: return self.key
+            if args[0] == op.DEPS:
+                if args[1] == 'build': raise TimeoutError()
+                return self.key
             if args[0] == "docker" and args[1] == "image": return self.image
             if args[1] == 'heavy':
-                raise TimeoutError()
-        with patch.object(op, 'run', side_effect=commands) as command:
+                return op.admitted_build(*args[7:])
+        with patch.dict(op.os.environ, BF_HEAVY_SLICE='example'), patch.object(op, 'run', side_effect=commands) as command:
             with self.assertRaises(TimeoutError):
                 op.prepare(*self.args)
             network = next(c.args[2] for c in command.call_args_list if c.args[1] == "netcreate")
@@ -178,6 +180,7 @@ class ComposerEvent(unittest.TestCase):
     def test_network_create_timeout_holds_claim(self):
         original = op.run
         def interrupt(*args, **kwargs):
+            if args[1] == 'heavy': return op.admitted_build(*args[7:])
             if args[1] == 'netcreate':
                 raise TimeoutError()
             return original(*args, **kwargs)
@@ -283,3 +286,45 @@ class ComposerEvent(unittest.TestCase):
                 release.set()
                 thread.join(4)
             self.assertTrue(finished.is_set())
+
+    def test_build_scope_survives_uncertain_network_teardown(self):
+        import fcntl
+        import signal
+        from threading import Event, Thread
+        admission = self.source.parent / 'admission'
+        waiting, signal_received, done = Event(), Event(), Event()
+        sequence = []
+        def command(*args, **kwargs):
+            if args[1] == 'heavy':
+                self.assertIsNone(kwargs['timeout'])
+                with admission.open('a') as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    return op.admitted_build(*args[7:])
+            if args[1] == 'build':
+                self.assertIsNone(kwargs['timeout'])
+                sequence.append('builder ended')
+            if args[1:3] == ('network', 'rm'):
+                sequence.append('remove')
+                raise TimeoutError()
+            return ''
+        def reconcile(signals):
+            waiting.set()
+            signal_received.wait(5)
+        def build():
+            with self.assertRaises(TimeoutError):
+                op.build('demo',self.source,self.image,self.key,'example')
+            done.set()
+        with patch.dict(op.os.environ, BF_HEAVY_SLICE='example'), patch.object(
+                op,'run',side_effect=command), patch.object(signal,'sigwait',reconcile):
+            thread = Thread(target=build)
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.assertEqual(sequence, ['builder ended','remove'])
+                with admission.open('a') as competitor:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(competitor,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                signal_received.set()
+                thread.join(4)
+            self.assertTrue(done.is_set())
