@@ -1,5 +1,5 @@
 // Appended to the reviewed browser driver. Reuse its login and browser confinement.
-async function generation(resumeApplied=false) {
+async function generation(resumeApplied=false,publishOnly=false) {
     const login=parseLogin(await readStdin(LOGIN_STDIN_MAX));
     const browser=await launch();
     const steps=[];
@@ -54,7 +54,10 @@ async function generation(resumeApplied=false) {
         await generated.waitFor();
         const marker='Our creative writing workshops';
         const saved=page.getByText(marker,{exact:true}).first();
-        if(!await saved.isVisible()){
+        if(publishOnly) {
+            await saved.waitFor();
+            steps.push('saved-draft-verified');
+        } else if(!await saved.isVisible()){
             const workshops=page.getByText('A writing workshop for every level',{exact:true}).first();
             await workshops.waitFor();
             await workshops.scrollIntoViewIfNeeded();
@@ -71,7 +74,7 @@ async function generation(resumeApplied=false) {
             steps.push('existing-saved-marker');
         }
         stage='reload';
-        await page.reload({waitUntil:'domcontentloaded'});
+        if(!publishOnly) await page.reload({waitUntil:'domcontentloaded'});
         await page.getByText(marker,{exact:true}).first().waitFor();
         await capture('04-reloaded');
         stage='publish-confirm';

@@ -14,6 +14,7 @@ def render(original, driver, here):
         if runner.count(old)!=1:
             raise ValueError(old)
         runner=runner.replace(old,new)
+    edit('APP_ENV=preview\n','APP_ENV=preview\nTHEME_BUILDER_SSR_MODE=runtime\n')
     edit('SELF="$BF_ROOT/tools/bf-preview-runner"','SELF="$(realpath "$0")"')
     edit('^(none|429|500)$','^(200)$')
     edit('  phase build\n','''  /usr/bin/python3 -IB /opt/paperclip-preview-jobs/hook.py restore "$BF_ROOT" "$(meta_get "$id" PROJECT)" "$full" "$id" || die "template restore failed"
@@ -48,3 +49,6 @@ if __name__=='__main__':
     with (here/'resume.mjs').open('x') as out:
         out.write(driver.replace(call,'return generation(true);'))
     (here/'runner').chmod(0o700)
+
+    with (here/'publish.mjs').open('x') as out:
+        out.write(driver.replace(call,'return generation(true,true);'))
