@@ -11,14 +11,26 @@ work=$(mktemp -d /var/tmp/pc-qualify.XXXXXXXXXX)
 cd "$work"
 name="pc-codex-${work##*.}"
 image=""
+retain() {
+    echo "Unconfirmed cleanup. Preserve $work and inspect $name before recovery." >&2
+    exit 1
+}
 cleanup() {
-    if [[ -e loaded ]]; then
-        if docker container inspect "$name" >/dev/null 2>&1; then
-            docker rm -f "$name" >/dev/null || return 1
-        fi
-        apparmor_parser -R profile || return 1
+    local target removed
+    if [[ -e creating ]]; then
+        # A name or an empty cidfile cannot establish ownership.
+        [[ -f container.id && ! -L container.id ]] || retain
+        target=$(<container.id)
+        [[ $target =~ ^[a-f0-9]{64}$ ]] || retain
+        removed=$(timeout 20 docker rm -f "$target") || retain
+        [[ $removed == "$target" ]] || retain
+        rm creating
     fi
-    if [[ -n ${image:-} ]]; then docker image rm "$image" >/dev/null; fi
+    if [[ -e loaded ]]; then
+        apparmor_parser -R "$work/profile" || retain
+        rm loaded
+    fi
+    if [[ -n $image ]]; then docker image rm "$image" >/dev/null || retain; fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -51,26 +63,41 @@ getcap -r root >caps
 test ! -s caps
 echo "setuid/setgid and file capabilities absent"
 image=$(tar -C root --owner=0 --group=0 -cf - . |docker import -)
+printf '%s\n' "$image" >image.id
 apparmor_parser -a "$work/profile"
 touch loaded;echo "$name"
-timeout --kill-after=10 60 docker run --rm --name "$name" --pull never --network none --cap-drop ALL \
+touch creating
+timeout --kill-after=10 60 docker create --cidfile "$work/container.id" --pull never --network none --cap-drop ALL \
   --pids-limit 40 --read-only --memory 384m --cpus 1 --user 1000:1000 \
   --tmpfs /tmp:rw,nosuid,nodev,size=32m,mode=1777 --tmpfs /home/node:rw,uid=1000,gid=1000,size=32m \
   --security-opt "apparmor=$name-start" --security-opt "seccomp=$work/seccomp" \
   -e HOME=/home/node -e CODEX_HOME=/home/node --tmpfs /project:rw,uid=1000,gid=1000,size=8m -w /project \
-  --entrypoint /bin/sh "$image" -ec 'exec "$@"' probe "/$v/bin/codex" sandbox -c 'sandbox_mode="workspace-write"' -- /bin/sh -ec '
+  --entrypoint /bin/sh "$image" -ec 'echo baseline > /home/node/outside; exec "$@"' probe "/$v/bin/codex" sandbox -c 'sandbox_mode="workspace-write"' -- /bin/sh -ec '
     read label </proc/self/attr/current || :
     case "$label" in *-cmd*"-wrap (enforce)"*|*-wrap*"-cmd (enforce)"*) echo "$label";;*) exit 21;;esac
-    nnp=missing; caps=missing; bounding=missing; sec=missing
+    nnp=missing; caps=missing; bounding=missing; sec=missing; filters=missing
     while read k value; do
-        case "$k" in NoNewPrivs:) nnp=$value;;CapEff:) caps=$value;;CapBnd:) bounding=$value;;Seccomp:) sec=$value;;esac
+        case "$k" in NoNewPrivs:) nnp=$value;;CapEff:) caps=$value;;CapBnd:) bounding=$value;;Seccomp:) sec=$value;;Seccomp_filters:) filters=$value;;esac
     done </proc/self/status
     test "$nnp:$caps:$bounding:$sec" = 1:0000000000000000:0000000000000000:2
-    if /usr/bin/unshare -U /bin/sh -c "exit 0"; then exit 22; fi
+    test "$filters" = 2
+    /usr/bin/unshare --version >/dev/null
+    if reason=$(LC_ALL=C /usr/bin/unshare -U /bin/sh -c "exit 0" 2>&1); then exit 22; fi
+    case "$reason" in *"unshare failed: Permission denied"|*"unshare failed: Operation not permitted") :;; *) exit 25;; esac
     for p in /proc/1/environ /proc/1/mem /proc/1/task/1/environ /proc/1/task/1/mem; do
         test -e "$p"
         if ( : <"$p" ); then exit 23; fi
     done
-    if (echo fail >/home/node/outside); then exit 24; fi
+    read original < /home/node/outside
+    test "$original" = baseline
+    if reason=$({ echo fail >/home/node/outside; } 2>&1); then exit 24; fi
+    case "$reason" in *"Permission denied"*|*"Read-only file system"*) :;; *) exit 26;; esac
+    read original < /home/node/outside
+    test "$original" = baseline
     echo checked >./check
     echo "isolated command passed"'
+
+cid=$(<container.id)
+[[ $cid =~ ^[a-f0-9]{64}$ ]]
+timeout --kill-after=10 60 docker start -a "$cid"
+[[ $(timeout 10 docker wait "$cid") == 0 ]]

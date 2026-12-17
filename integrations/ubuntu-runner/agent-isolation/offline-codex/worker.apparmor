@@ -73,7 +73,7 @@ profile pc-codex-offline-start flags=(attach_disconnected,mediate_deleted) {
   audit deny /sys/kernel/security/** rwklx,
 }
 profile pc-codex-offline-wrap flags=(attach_disconnected,mediate_deleted) {
-  
+
   network,
   audit deny network ax25,
   audit deny network ipx,
