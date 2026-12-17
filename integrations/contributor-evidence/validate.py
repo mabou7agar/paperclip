@@ -10,9 +10,13 @@ from uuid import UUID
 ROOT = Path('/var/lib/paperclip-contributors')
 
 
+class EvidenceHold(ValueError):
+    pass
+
+
 def need(ok, reason):
     if not ok:
-        raise ValueError(reason)
+        raise EvidenceHold(reason)
 
 
 def facts(packet):
@@ -60,10 +64,11 @@ def read(path, limit):
         return data
 if read(work / '.git',4096).strip() != b'gitdir: '+bytes(meta) or read(meta/'gitdir',4096).strip() != bytes(work/'.git'):
     raise ValueError('wrong metadata')
-for line in read(meta/'logs'/'HEAD',1048576).split(b'\n'):
-    if not line:
-        continue
-    m = re.match(rb'^([0-9a-f]{40}) ([0-9a-f]{40}) [^\t]*> (\d+) [+-]\d{4}(?:\t|$)', line)
+data = read(meta/'logs'/'HEAD',1048576)
+if not data.endswith(b'\n') or b'\x00' in data:
+    raise ValueError('invalid log framing')
+for line in data[:-1].split(b'\n'):
+    m = re.match(rb'^([0-9a-f]{40}) ([0-9a-f]{40}) [^\t\r<>]*<[^\t\r<>]*> (\d+) [+-](?:0\d|1[0-4])[0-5]\d(?:\t|$)', line)
     if not m:
         raise ValueError('unparseable movement')
     print(m[1].decode(),m[2].decode(),m[3].decode())
@@ -150,7 +155,7 @@ def process(root, file):
         db = facts(packet)
         evidence = attribute(packet, db, history(db['cwd']))
     except (OSError, ValueError, IndexError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-        evidence = dict(status='hold', approval=False, reason=type(exc).__name__)
+        evidence = dict(status='hold', approval=False, reason=str(exc) if isinstance(exc, EvidenceHold) else type(exc).__name__)
     temp = result.with_suffix('.tmp')
     temp.write_text(json.dumps(dict(evidence, packet=key), sort_keys=True))
     temp.replace(result)

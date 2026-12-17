@@ -118,6 +118,10 @@ class Evidence(unittest.TestCase):
                 self.result()
             log.write_text(first+'invalid record\n'+last)
             self.assertNotEqual(subprocess.run(cmd,capture_output=True).returncode,0)
+            for broken in (first+'\n'+last,first+last.rstrip('\n'),first+last+'\n',first+'\x00'+last):
+                log.write_text(broken)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    validate.parse_history(subprocess.check_output(cmd,stderr=subprocess.PIPE,text=True))
             log.write_text(first+last)
             self.log=validate.parse_history(subprocess.check_output(cmd,text=True))
             self.assertEqual(len(self.result()['authors']),2)

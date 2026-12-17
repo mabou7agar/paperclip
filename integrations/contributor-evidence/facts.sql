@@ -16,18 +16,20 @@ with current_scope as (
     and e.id=:'workspace' and i.assignee_agent_id=:'worker'
     and t.id=:'decision' and t.status='answered' and t.addressee_agent_id=t.resolved_by_agent_id
     and h.agent_id::text=i.execution_state#>>'{currentParticipant,agentId}'
+), overlapping as materialized (
+  select r.id from heartbeat_runs r join current_scope s on r.company_id=s.company_id
+  where exists (select 1 from unnest(string_to_array(:'times', ',')::bigint[]) u(ts)
+    where r.started_at < to_timestamp(u.ts+1) and (r.finished_at is null or r.finished_at > to_timestamp(u.ts)))
 ), relevant as materialized (
   select r.id,r.issue_id,r.agent_id,r.company_id,r.status,r.started_at,r.finished_at,r.session_id_after,
     r.usage_json->>'provider' provider,r.usage_json->>'model' model,
     r.usage_json->>'accountingReceiptReady' accounted,
     r.context_snapshot#>>'{paperclipWorkspace,branchName}' branch,
     r.context_snapshot#>>'{paperclipWorkspace,cwd}' cwd
-  from heartbeat_runs r join current_scope s on s.company_id=r.company_id
- and
+  from overlapping o join heartbeat_runs r on r.id=o.id
+  join current_scope s on s.company_id=r.company_id and
    (r.context_snapshot->>'executionWorkspaceId'=s.workspace::text
     or r.context_snapshot#>>'{paperclipWorkspace,cwd}'=s.cwd)
-  where exists (select 1 from unnest(string_to_array(:'times', ',')::bigint[]) u(ts)
-    where r.started_at < to_timestamp(u.ts+1) and (r.finished_at is null or r.finished_at > to_timestamp(u.ts)))
 ), windows as (
   select r.id, r.issue_id, r.agent_id, r.status, extract(epoch from r.started_at) start_at,
     extract(epoch from r.finished_at) end_at, r.session_id_after session,
