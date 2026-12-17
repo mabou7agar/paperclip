@@ -42,4 +42,9 @@ if __name__=='__main__':
     for name,data in [('runner',runner),('scenario.mjs',driver)]:
         with (here/name).open('x') as out:
             out.write(data)
+    call='return generation();'
+    if driver.count(call)!=1:
+        raise ValueError('resume entry')
+    with (here/'resume.mjs').open('x') as out:
+        out.write(driver.replace(call,'return generation(true);'))
     (here/'runner').chmod(0o700)

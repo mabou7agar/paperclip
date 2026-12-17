@@ -1,5 +1,5 @@
 // Appended to the reviewed browser driver. Reuse its login and browser confinement.
-async function generation() {
+async function generation(resumeApplied=false) {
     const login=parseLogin(await readStdin(LOGIN_STDIN_MAX));
     const browser=await launch();
     const steps=[];
@@ -33,36 +33,43 @@ async function generation() {
         page=await context.newPage();
         page.setDefaultTimeout(30000);
         await page.goto(login.managerOrigin+'/cp/theme-builder?page_key=home&lang=en',{waitUntil:'domcontentloaded'});
-        const composer=page.getByRole('textbox',{name:COMPOSER_NAME.en,exact:true});
-        if(!await composer.waitFor({timeout:12000}).then(()=>true,()=>false)){
-            if(await page.getByRole('textbox',{name:COMPOSER_NAME.ar,exact:true}).isVisible())
-                await page.getByRole('button',{name:/Switch interface language|تبديل لغة الواجهة/}).first().click();
-            else await page.getByRole('button',{name:'ASER',exact:true}).first().click();
+        if(!resumeApplied) {
+            const composer=page.getByRole('textbox',{name:COMPOSER_NAME.en,exact:true});
+            if(!await composer.waitFor({timeout:12000}).then(()=>true,()=>false)){
+                if(await page.getByRole('textbox',{name:COMPOSER_NAME.ar,exact:true}).isVisible())
+                    await page.getByRole('button',{name:/Switch interface language|تبديل لغة الواجهة/}).first().click();
+                else await page.getByRole('button',{name:'ASER',exact:true}).first().click();
+            }
+            await composer.fill('Replace my entire homepage with a complete creative writing academy landing page with a hero, a feature grid and FAQ. Use the title Creative Writing Academy.');
+            await capture('01-prompt');
+            await post('generation',p=>p===AI_ERROR_PATH,()=>page.getByRole('button',{name:SEND_NAME.en,exact:true}).first().click());
+            stage='proposal';
+            const approve=page.getByRole('button',{name:/Approve Batch|تطبيق التغييرات/i}).first();
+            await approve.waitFor({timeout:90000});
+            await capture('02-proposal');
+            await post('apply',p=>p.includes('/operation-previews/')&&p.endsWith('/apply'),()=>approve.click());
         }
-        await composer.fill('Replace my entire homepage with a complete creative writing academy landing page with a hero, a feature grid and FAQ. Use the title Creative Writing Academy.');
-        await capture('01-prompt');
-        await post('generation',p=>p===AI_ERROR_PATH,()=>page.getByRole('button',{name:SEND_NAME.en,exact:true}).first().click());
-        stage='proposal';
-        const approve=page.getByRole('button',{name:/Approve Batch|تطبيق التغييرات/i}).first();
-        await approve.waitFor({timeout:90000});
-        await capture('02-proposal');
-        await post('apply',p=>p.includes('/operation-previews/')&&p.endsWith('/apply'),()=>approve.click());
         stage='canvas';
-        const layers=page.getByRole('tab',{name:/الطبقات|Layers/}).first();
-        if(!await layers.isVisible() && await page.getByRole('button',{name:'Advanced',exact:true}).isVisible())
-            await page.getByRole('button',{name:'Advanced',exact:true}).click();
-        await layers.click();
-        const rows=page.locator('[data-builder-widget-layer-node]');
-        await rows.nth(2).waitFor();
-        const generated=/^(A writing workshop for every level|Writing course questions)$/;
-        await page.getByText(generated).first().waitFor();
+        const generated=page.getByText('Writing course questions',{exact:true}).first();
+        await generated.waitFor();
+        const workshops=page.getByText('A writing workshop for every level',{exact:true}).first();
+        await workshops.waitFor();
+        await workshops.scrollIntoViewIfNeeded();
         await capture('03-applied');
-        const editable=page.locator('.theme-builder-inline-edit[contenteditable=true]').first();
-        for(let i=1;i<Math.min(12,await rows.count())&&!await editable.isVisible();i++) await rows.nth(i).click();
+        stage='inline-edit';
+        await workshops.click();
+        const editable=page.locator('.theme-builder-inline-edit[contenteditable=true]')
+            .filter({hasText:'A writing workshop for every level'}).first();
         const marker='Our creative writing workshops';
-        await post('save',p=>p.includes('/operation-previews')||p.includes('/pages/'),async()=>{
-            await editable.fill(marker);await editable.blur();
-        });
+        const mutation=page.waitForResponse(r=>r.request().method()==='POST' &&
+            new URL(r.url()).origin===login.managerOrigin &&
+            /\/operation-previews\/[^/]+\/apply$/.test(new URL(r.url()).pathname),{timeout:45000});
+        const [applied]=await Promise.all([mutation,
+            post('save',p=>p.endsWith('/operation-previews/inline-edits'),async()=>{
+                await editable.fill(marker);await editable.blur();
+            })]);
+        if(!applied.ok() || await applied.finished()) throw Error();
+        steps.push(['edit-applied',applied.status()]);
         stage='reload';
         await page.reload({waitUntil:'domcontentloaded'});
         await page.getByText(marker,{exact:true}).first().waitFor();
@@ -75,7 +82,7 @@ async function generation() {
         stage='storefront';
         const storefront=await page.goto('http://'+PREVIEW_HOSTS[0]+'/en',{waitUntil:'domcontentloaded'});
         if(!storefront.ok() || new URL(page.url()).origin!=='http://'+PREVIEW_HOSTS[0]) throw Error();
-        await page.getByText(generated).first().waitFor();
+        await generated.waitFor();
         await page.getByText(marker,{exact:true}).first().waitFor();
         await capture('05-storefront');
         stage='passed';
