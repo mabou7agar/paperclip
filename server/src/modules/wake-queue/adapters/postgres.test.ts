@@ -297,6 +297,27 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect((await db.select().from(issueComments).where(eq(issueComments.id, comment.id)))[0].body).toBe(comment.body);
   });
 
+  it.each(["queued", "running"])("protects a %s lead question on duplicate worker release", async status => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const lead = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "blocked" });
+    const runId = await seedRun({ companyId, agentId, status: "succeeded", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const question = await seedRun({ companyId, agentId: lead, status,
+      contextSnapshot: { issueId, wakeReason: "interaction_pending", source: "issue.interaction.created" } });
+    const wakeId = await seedDeferredWake({ companyId, agentId, issueId });
+    const drain = vi.fn(async () => ({ outcome: { kind: "released" as const }, postCommitEffects: [] }));
+    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+    await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, drain);
+    expect(drain).not.toHaveBeenCalled();
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await db.update(heartbeatRuns).set({ status:"succeeded", finishedAt:new Date() }).where(eq(heartbeatRuns.id, question));
+    await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, drain);
+    expect(drain).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["queued", "running", "scheduled_retry", "cancelled"])("preserves a stranded queue when another agent has a newer %s turn", async status => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });
