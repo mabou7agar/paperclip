@@ -1,3 +1,4 @@
+import { stagingObserver } from "./staging-scan.mjs";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -26,14 +27,17 @@ export async function scanRepositoryPullRequests(policy, repository, {
     Number.isSafeInteger(number) && number > 0)) {
     throw new Error("The PR list could not be verified.");
   }
+  const observe = stagingObserver(policy.staging,repository,read);
   const results = [];
   for (const number of numbers) {
     try {
       const pr = await fetchPullRequest(repository, number, read);
       const target = policy.targets.find((entry) => entry.repository.toLowerCase() === repository
         && entry.baseRef === pr.baseRef);
-      results.push(evaluateMergePolicy(policy, pr, target ? await evidence(number) : undefined,
-        { requireConfiguredTarget }));
+      const saved = target ? await evidence(number) : undefined;
+      const result = evaluateMergePolicy(policy, pr, saved, { requireConfiguredTarget });
+      if (target && observe) result.staging = await observe(pr, saved?.stagingBundle);
+      results.push(result);
     } catch {
       results.push({ mode: "dry_run", repository, number, decision: "owner_approval_required",
         reasons: ["github_read_or_evidence_unavailable"], ownerApprovalRequired: true });

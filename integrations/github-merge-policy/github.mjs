@@ -15,7 +15,7 @@ const MAX_PR_FILES = 3000;
 // Keep repository contents out of process output except the bounded text
 // patches required for low-risk document qualification.
 const PR_FILE_FIELDS = String.raw`map(
-  {filename, status, additions, deletions}
+  {filename, status, additions, deletions, sha, hasTextPatch: (.patch | type == "string")}
   + (if has("previous_filename") then {previous_filename} else {} end)
   + (if (.filename | test("\\.(md|txt)$"; "i"))
       and (.patch | type == "string" and length <= 32768)
@@ -187,6 +187,9 @@ export async function fetchPullRequest(repository, number, request = gh) {
   ]);
   const files = entries.map((file) => ({
     path: file.filename,
+    status: file.status,
+    blobSha: file.sha,
+    binary: file.hasTextPatch === true || typeof file.patch === "string" ? false : undefined,
     ...(file.previous_filename !== undefined ? { previousPath: file.previous_filename } : {}),
     documentPatchSafe: safeDocumentModes(file, baseTree, headTree) && safeDocumentPatch(file),
   }));

@@ -1,14 +1,14 @@
 const REPOSITORY = /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i;
-const SHA = /^[a-f\d]{40}$/;
+export const SHA = /^[a-f\d]{40}$/;
 export const PLAIN_DOCUMENT_EXTENSION = /\.(?:md|txt)$/i;
-const PROVIDERS = new Set(["anthropic", "openai", "google", "zai", "deepseek", "mistral", "xai"]);
+export const PROVIDERS = new Set(["anthropic", "openai", "google", "zai", "deepseek", "mistral", "xai"]);
 const RISK_TERMS = new Map([
   ["auth", /(?:^|[^a-z\d])(?:auth|oauth\d*|authentication|authorization|login|logout|session|sessions|jwt|sso|saml|mfa|otp|credential|credentials|password|token|tokens|security|permission|permissions|polic(?:y|ies)|middleware)(?:[^a-z\d]|$)/i],
   ["migration", /(?:^|[^a-z\d])(?:migrate|migration|migrations|schema|schemas|ddl)(?:[^a-z\d]|$)/i],
   ["database", /(?:^|[^a-z\d])(?:database|databases|db|sql|mysql|postgres|sqlite|seeder|seeders|models?|repositories|repository|tenant|tenancy|tenants)(?:[^a-z\d]|$)/i],
 ]);
 
-function isPath(value) {
+export function isPath(value) {
   return typeof value === "string" && /^[a-z\d_.@+/-]+$/i.test(value)
     && value.split("/").every((part) => part && part !== "." && part !== "..");
 }
@@ -18,7 +18,7 @@ function isList(values, predicate) {
     && new Set(values).size === values.length;
 }
 
-function isText(value) {
+export function isText(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
@@ -104,7 +104,7 @@ function checkEvidence(pr, target, evidence) {
   return blockers;
 }
 
-function githubCheckBlockers(pr) {
+export function githubCheckBlockers(pr) {
   if (!Array.isArray(pr.githubChecks) || !Array.isArray(pr.requiredGithubChecks)
       || pr.githubChecks.some((check) => check.conclusion !== "success")) {
     return ["github_checks_unavailable_or_not_successful"];
