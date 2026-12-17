@@ -1,0 +1,168 @@
+"""Operator-only, event-driven Composer preparation for the Ubuntu integration."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+
+ROOT = Path('/srv/buildfarm')
+STATE = Path('/var/lib/paperclip-composer')
+BF = ROOT / 'tools/bf'
+DEPS = ROOT / 'tools/bf-deps'
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(*args, timeout=60, **env):
+    return subprocess.check_output(args, timeout=timeout, text=True, stdin=subprocess.DEVNULL,
+                                   env=dict(PATH='/usr/sbin:/usr/bin:/sbin:/bin', HOME='/root',
+                                            LC_ALL='C', **env)).strip()
+
+
+def verify_source(source):
+    # Private immutable operator staging only. Never read an agent workspace.
+    check(source.is_dir() and not source.is_symlink(), 'invalid staging root')
+    paths = [source / 'composer.json', source / 'composer.lock']
+    packages = source / 'packages'
+    check(set(p.name for p in source.iterdir()) <= {'composer.json','composer.lock','packages'},
+          'only dependency inputs allowed')
+    check(not packages.is_symlink(), 'linked packages')
+    if packages.exists():
+        check(packages.is_dir(), 'invalid packages')
+        for p in packages.rglob('*'):
+            check(not p.is_symlink(), 'linked package')
+            if not p.is_dir():
+                paths.append(p)
+    manifest = {}
+    for path in sorted(paths):
+        name = str(path.relative_to(source))
+        check(re.fullmatch(r'[a-zA-Z0-9_@+./-]+', name) and not path.is_symlink()
+              and path.is_file(), 'invalid input')
+        manifest[name] = digest(path.read_bytes())
+    return digest(json.dumps(manifest, sort_keys=True).encode())
+
+
+def installed(entry, lock):
+    metadata = entry / 'composer/installed.json'
+    check(not entry.is_symlink() and not metadata.parent.is_symlink()
+          and not metadata.is_symlink() and metadata.is_file(), 'unsafe installed metadata')
+    raw = metadata.read_bytes()
+    def identities(packages):
+        return sorted((p['name'], p['version'], (p.get('source') or {}).get('reference'),
+                       (p.get('dist') or {}).get('reference')) for p in packages)
+    wanted = identities(lock['packages'] + lock['packages-dev'])
+    check(wanted and identities(json.loads(raw)['packages']) == wanted, 'package mismatch')
+    return dict(packages=len(wanted), installedSha256=digest(raw))
+
+
+def build(project, source, image, key):
+    network = 'bfrun-composer-' + secrets.token_hex(12)
+    run(BF, 'netcreate', network, 'paperclip.composer=' + key)
+    try:
+        run(BF, 'heavy', '--', DEPS, 'build', project, 'vendor', key, source, image, network,
+            BF_HEAVY_LABEL='composer=' + key[:12], BF_HEAVY_WAIT='120',
+            BF_DEPS_BUILD_WAIT='120', BF_DEPS_BUILD_TIMEOUT='900', timeout=1350)
+    finally:
+        run('docker', 'network', 'rm', network)
+
+
+def platform(source, image_id):
+    # Check the actual extensions, ignoring config.platform. No project code or network.
+    cmd = ['docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
+           '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory=512m',
+           '--pids-limit=64', '--tmpfs=/tmp:rw,nosuid,nodev,size=64m', '-e', 'HOME=/tmp',
+           '-v', str(source) + ':/app:ro', '-w', '/app', '--entrypoint=/bin/sh', image_id,
+           '-ec', 'php -r \'echo PHP_VERSION, PHP_EOL;\'; exec composer --no-plugins '
+                  '--no-scripts --no-interaction check-platform-reqs --lock --format=json']
+    result = run(BF, 'heavy', '--', 'timeout', '-k', '5', '60', *cmd,
+                 BF_HEAVY_WAIT='120', BF_HEAVY_LABEL='composer-platform', timeout=240)
+    version, requirements = result.split('\n', 1)
+    checks = json.loads(requirements)
+    check(re.fullmatch(r'\d+\.\d+\.\d+.*', version) and checks and
+          all(c['status'] == 'success' for c in checks), 'platform mismatch')
+    return dict(php=version, requirements={c['name']: c['version'] for c in checks})
+
+
+def prepare(project, source, revision, expected, state):
+    check(re.fullmatch('[a-z0-9][a-z0-9-]{0,31}', project) and
+          re.fullmatch('[0-9a-f]{40}', revision), 'invalid scope')
+    check(verify_source(source) == expected, 'source mismatch')
+    config = (ROOT / 'projects' / project / 'project.env').read_text()
+    images = re.findall(r'^BF_TEST_IMAGE=([a-zA-Z0-9./:_-]+)$', config, re.M)
+    check(len(images) == 1 and images[0][0].isalnum(), 'invalid project image')
+    image = images[0]
+    def image_id():
+        return run('docker', 'image', 'inspect', '--format', '{{.Id}}', image)
+    pinned = image_id()
+    key = run(DEPS, 'key', 'vendor', source, image)
+    check(re.fullmatch('[0-9a-f]{64}', key), 'invalid key')
+    entry = ROOT / 'cache' / project / 'vendor' / key
+    marker = entry.with_suffix('.ok')
+    ledger = state / 'receipts' / project / key
+    ledger.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (ledger / 'lock').open('a') as mutex:
+        fcntl.flock(mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        receipt = ledger / 'ready.json'
+        if receipt.exists():
+            prior = json.loads(receipt.read_bytes())
+            check(prior['imageId'] == pinned, 'image drift')
+        raw = (source / 'composer.lock').read_bytes()
+        lock = json.loads(raw)
+        if not receipt.exists():
+            check(not (ledger / 'attempt').exists() and not (ledger / 'validation').exists(),
+                  'unsettled preparation requires reconciliation')
+        if not marker.is_file():
+            check(not entry.exists(), 'incomplete cache')
+            # A failed/ambiguous attempt cannot be retried by another task or restart.
+            claim = ledger / 'attempt'
+            if receipt.exists():
+                check(not claim.exists(), 'unsettled attempt')
+                receipt.rename(ledger / 'evicted.json')
+            with claim.open('x') as stream:
+                stream.write(revision)
+                stream.flush()
+                os.fsync(stream.fileno())
+            build(project, source, image, key)
+        check(not marker.is_symlink() and marker.is_file(), 'missing publication')
+        metadata = installed(entry, lock)
+        evidence = dict(project=project, key=key, image=image, imageId=pinned,
+                        inputs=expected, lockSha256=digest(raw), **metadata)
+        if receipt.exists():
+            check(all(prior[k] == v for k, v in evidence.items()), 'receipt drift')
+            return dict(prior, revision=revision, reused=True)
+        with (ledger / 'validation').open('x') as claim:
+            claim.write(revision)
+            claim.flush()
+            os.fsync(claim.fileno())
+        evidence.update(platform(source, pinned))
+        check(image_id() == pinned and verify_source(source) == expected and marker.is_file()
+              and installed(entry, lock) == metadata, 'inputs changed')
+        temp = ledger / 'ready.tmp'
+        temp.write_text(json.dumps(evidence, sort_keys=True))
+        temp.replace(receipt)
+        for name in ('attempt', 'validation'):
+            (ledger / name).unlink(missing_ok=True)
+        return dict(evidence, revision=revision, reused=False)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    check(os.geteuid() == 0 and len(sys.argv) == 4, 'operator only')
+    project, revision, expected = sys.argv[1:]
+    check(re.fullmatch('[0-9a-f]{64}', expected), 'bad manifest')
+    with (ROOT / 'state/deploy.gate').open() as gate, (ROOT / 'state/deploy.lock').open() as lock:
+        for handle in (gate, lock):
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        gate.close()
+        print(json.dumps(prepare(project, STATE / 'inputs' / expected, revision, expected, STATE)))

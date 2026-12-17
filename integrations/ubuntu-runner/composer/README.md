@@ -1,0 +1,27 @@
+# Ubuntu dependency preparation
+
+Call this operator hook on an authorized dependency-readiness event, even before
+test admission. Standard builds already call bf-deps on cache misses. This hook
+uses the same cache and does not change the buildfarm manifest or start tests.
+
+Install prepare.py root-owned under /opt/paperclip-composer/<revision>. Only the
+trusted operator may stage inputs or invoke the hook. From a verified full Git
+revision copy only composer.json, composer.lock and packages/ relative to the
+application directory. Verify each blob against the pinned repository tree.
+Use verify_source on this private directory to calculate INPUTS, publish it
+immutably at /var/lib/paperclip-composer/inputs/$INPUTS (root-only parents).
+Never use agent paths, PR-supplied commands or credentials. Only trusted reviewed
+dependency sources are supported. Require the configured runner image tag to
+be immutable and the installed bf-deps version with plugins and scripts disabled.
+
+    python3 -IB /opt/paperclip-composer/current/prepare.py "$PROJECT" "$COMMIT" "$INPUTS"
+
+Attach successful stdout to the requesting issue as dependency evidence only.
+The revision is operator attested. The cache stores packages only, not the
+application autoloader. The native workspace overlay handles script execution
+and autoloading after separate authorization. Receipt reuse requires matching
+metadata, inputs and runtime. A claim left after interruption requires inspection
+of native container, network, slot and logs before operator reconciliation. Do
+not retry automatically. No scheduler, issue release or permission grant.
+
+Run python3 -B -m unittest test_prepare in this folder for isolated fixtures.
