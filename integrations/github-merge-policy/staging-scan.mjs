@@ -1,4 +1,5 @@
 // Read-only observations. A branch or check run cannot attest the served deployment.
+import { servedRevision } from "./served-revision.mjs";
 import { SHA } from "./policy.mjs";
 import { evaluateStagingApproval, validateStagingPolicy } from "./staging-approval.mjs";
 import { githubChecksSource } from "./staging-sources.mjs";
@@ -21,10 +22,12 @@ export function stagingObserver(config, repository, read) {
     if (!/^[a-z0-9_-]{1,100}$/i.test(ref)) throw Error("invalid staging ref");
     const sha = await revision("branches/" + ref, ".commit.sha");
     const checks = await get("commits/" + sha + "/check-runs?per_page=100",
-      "{total:.total_count,success:([.check_runs[] | select(.conclusion==\"success\")]|length)}");
+      `{total:.total_count,success:([.check_runs[] | select(.conclusion=="success")]|length),
+        jobs:[.check_runs[] | select(.app.slug=="github-actions" and .head_sha=="${sha}") |
+          {name,passed:(.conclusion=="success" and .status=="completed")}]}`);
     if (![checks.total,checks.success].every(x=>Number.isSafeInteger(x) && x>=0) || checks.success>checks.total)
       throw Error("invalid checks");
-    return { sha, total: checks.total, succeededOnFirstPage: checks.success, servedRevisionVerified: false };
+    return { sha, total: checks.total, succeededOnFirstPage: checks.success, ...await servedRevision({host:config.stagingHost,repository,ref,sha},checks) };
   }
   return async (pr, bundle) => {
     let stage;
@@ -61,7 +64,7 @@ export function stagingObserver(config, repository, read) {
         receipts:{github_checks:githubChecksSource({repository,request:read})}
       });
       return {mode:"dry_run",stage,decision:result.decision,reasons:result.reasons,
-        hasBundle:Boolean(bundle),servedRevisionVerified:false};
+        hasBundle:Boolean(bundle),servedRevisionVerified:stage.servedRevisionVerified};
     } catch {
       return {...refused("staging_evidence_unavailable"),stage};
     }

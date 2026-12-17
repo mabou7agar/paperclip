@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish staging checkout identity
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/var/www/xyz_docker
+Environment=REVISION_KEY=/home/ubuntu/.config/paperclip/revision.pem REVISION_CONFIG=/etc/paperclip-revision.json
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/paperclip-revision.py
+TimeoutStartSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/www/xyz_docker/source/public
+PrivateTmp=true
