@@ -23,7 +23,7 @@ class Evidence(unittest.TestCase):
         self.db = dict(windows=[self.run], branch='task', decisionRun='decision',
                        url='https://github.com/example/demo.git', cwd='/work',
                        answer=' '.join([self.base,self.head,self.packet['diff']]))
-        self.log = [(self.head,12)]
+        self.log = [(self.base,self.head,12)]
 
     def result(self):
         return validate.attribute(self.packet,self.db,self.log)
@@ -100,7 +100,7 @@ class Evidence(unittest.TestCase):
             log=meta/'logs/HEAD'
             log.write_text(self.base+' '+self.head+' user <a> 12 +0000\tmsg\n')
             cmd=[sys.executable,'-ISB','-c',validate.READER,str(work)]
-            self.assertEqual(subprocess.check_output(cmd,env={'PATH':''}).decode(),self.head+' 12\n')
+            self.assertEqual(subprocess.check_output(cmd,env={'PATH':''}).decode(),self.base+' '+self.head+' 12\n')
             self.assertFalse((root/'called').exists())
             log.unlink()
             log.symlink_to(work/'.git')
@@ -151,3 +151,21 @@ class Evidence(unittest.TestCase):
                     ['git','-C',tmp,'diff','--no-renames','--full-index','--binary',prod,exact])).hexdigest())
                 packet['commits'][1]['sha']=exact
                 self.assertEqual(chain.compile_packet(tmp,packet)['head'],exact)
+
+    def test_parent_chain(self):
+        self.log=[('1'*40,self.head,12)]
+        with self.assertRaisesRegex(ValueError,'parent transition'):
+            self.result()
+        second='c'*40
+        self.packet['changes'].append(dict(sha=second,parents=[self.head],timestamp=13))
+        self.packet['head']=second
+        self.db['answer']+=' '+second
+        self.run['handoffs'].append(dict(sha=second,time=13,id='next'))
+        self.log=[(self.head,second,13),(self.base,self.head,12)]
+        with self.assertRaisesRegex(ValueError,'discontinuous'):
+            self.result()
+        self.log.reverse()
+        self.assertEqual(len(self.result()['authors']),2)
+        self.log.append(self.log[0])
+        with self.assertRaisesRegex(ValueError,'parent transition'):
+            self.result()

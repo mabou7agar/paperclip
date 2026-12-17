@@ -61,9 +61,9 @@ def read(path, limit):
 if read(work / '.git',4096).strip() != b'gitdir: '+bytes(meta) or read(meta/'gitdir',4096).strip() != bytes(work/'.git'):
     raise ValueError('wrong metadata')
 for line in read(meta/'logs'/'HEAD',1048576).split(b'\n'):
-    m = re.match(rb'^[0-9a-f]{40} ([0-9a-f]{40}) [^\t]*> (\d+) [+-]\d{4}\t', line)
+    m = re.match(rb'^([0-9a-f]{40}) ([0-9a-f]{40}) [^\t]*> (\d+) [+-]\d{4}\t', line)
     if m:
-        print(m[1].decode(),m[2].decode())
+        print(m[1].decode(),m[2].decode(),m[3].decode())
 """
 
 
@@ -71,7 +71,7 @@ def history(path):
     raw = subprocess.check_output([
         'docker','exec','-u','node','-w','/',os.environ['APP_CONTAINER'],'/usr/bin/python3',
         '-ISB','-c',READER,path], timeout=20, text=True)
-    return [(sha,int(ts)) for sha,ts in re.findall(r'^([0-9a-f]{40}) (\d+)$', raw, re.M)]
+    return [(old,sha,int(ts)) for old,sha,ts in re.findall(r'^([0-9a-f]{40}) ([0-9a-f]{40}) (\d+)$', raw, re.M)]
 
 
 def attribute(packet, db, log):
@@ -86,6 +86,7 @@ def attribute(packet, db, log):
     seen = set()
     previous = changes[0]['parents'][0]
     production = previous
+    last = None
     for step in changes:
         sha, ts = step['sha'], step['timestamp']
         need(sha not in seen and step['parents'][0] == previous, 'invalid chain')
@@ -97,7 +98,12 @@ def attribute(packet, db, log):
             syncs.append(step)
             continue
         need(not syncs and len(step['parents']) == 1, 'unsupported history')
-        need(log.count((sha,ts)) == 1, 'no unique local transition')
+        indices = [i for i, entry in enumerate(log) if entry[1] == sha]
+        need(len(indices) == 1 and log[indices[0]] == (step['parents'][0],sha,ts),
+             'no unique parent transition')
+        index = indices[0]
+        need(last is None or (index == last+1 and ts >= log[last][2]), 'discontinuous transitions')
+        last = index
         # Include other agents sharing the worktree before testing the assignee.
         candidates = [w for w in db['windows'] if w['start_at'] < ts+1 and
                       (w['end_at'] is None or ts < w['end_at'])]

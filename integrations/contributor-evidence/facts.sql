@@ -38,6 +38,7 @@ with current_scope as (
           'sha',substring(c.body from '^HANDOFF ([a-f0-9]{40})(?:[[:space:]]|$)')))
         from issue_comments c where c.issue_id=s.id and c.company_id=s.company_id
         and c.author_agent_id=r.agent_id and c.created_by_run_id=r.id
+        and c.body ~ '^HANDOFF [a-f0-9]{40}(?:[[:space:]]|$)'
         and c.created_at=c.updated_at and c.deleted_at is null
         and c.created_at between r.started_at and r.finished_at)
     end handoffs

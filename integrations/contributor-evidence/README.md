@@ -45,3 +45,5 @@ trusted legacyWorkflow {id,path,revision} on that record. Conflicting jobs hold.
 Decision matching is mentions-only, including for rejections and mixed revisions.
 Read the actual decision separately. The application container must have Python 3
 and standard .paperclip/worktrees linked metadata. No Git or helpers run there.
+
+Use Python 3.11+ for GitHub UTC timestamps. Authored commits require unique, contiguous first-parent HEAD movements in chronological order. Repeated checkouts or gaps require manual attribution.
