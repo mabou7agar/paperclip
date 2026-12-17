@@ -239,7 +239,7 @@ class ComposerEvent(unittest.TestCase):
                 if action == 'start' and mode != 'success':
                     raise TimeoutError()
                 return 'exited 0' if action == 'inspect' else 'receipt'
-            with patch.object(op, 'run', side_effect=daemon):
+            with patch.object(op, 'run', side_effect=daemon), patch.object(op, 'reconcile_container'):
                 def execute():
                     return op.validate_container(self.source, self.image, 'pc-validation-123')
                 if mode == 'success':
@@ -248,3 +248,38 @@ class ComposerEvent(unittest.TestCase):
                     with self.assertRaises(TimeoutError if mode == 'timeout' else ValueError):
                         execute()
                 self.assertEqual(steps[-2:], ['rm','ps'])
+
+    def test_ambiguous_remove_retains_slot_until_operator_signal(self):
+        import fcntl
+        import signal
+        from threading import Event, Thread
+        lock = self.source.parent / 'fake-heavy-slot'
+        waiting, release, finished = Event(), Event(), Event()
+        def daemon(docker, action, *args, **kwargs):
+            if action == 'create':
+                return 'a'*64
+            if action in ('start', 'rm'):
+                raise TimeoutError()
+            return '' if release.is_set() else 'a'*64
+        def operator(signals):
+            self.assertEqual(signals, {signal.SIGUSR1})
+            waiting.set()
+            release.wait(5)
+        def worker():
+            with lock.open('a') as fd:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, 'reconciliation'):
+                    op.validate_container(self.source, self.image, 'held')
+            finished.set()
+        with patch.object(op, 'run', side_effect=daemon), patch.object(signal, 'sigwait', operator):
+            thread = Thread(target=worker)
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+                with lock.open('a') as other:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                release.set()
+                thread.join(4)
+            self.assertTrue(finished.is_set())

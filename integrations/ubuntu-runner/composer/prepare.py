@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 
@@ -92,6 +93,33 @@ def build(project, source, image, key, network):
         run('docker', 'network', 'rm', network)
 
 
+def reconcile_container(cid):
+    # Still inside bf heavy. Never retry a command or return capacity on a timer.
+    # Operator signals only after resolving a daemon outage or removing this CID.
+    while True:
+        print('Capacity held for operator reconciliation', cid, os.getpid(), file=sys.stderr, flush=True)
+        signal.sigwait({signal.SIGUSR1})
+        try:
+            if not run('docker', 'ps', '-aq', '--filter', 'id=' + cid, timeout=10):
+                return
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+
+def remove_container(cid):
+    try:
+        run('docker', 'rm', '-fv', cid, timeout=25)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        if not run('docker', 'ps', '-aq', '--filter', 'id=' + cid, timeout=10):
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    reconcile_container(cid)
+    raise ValueError('container cleanup required reconciliation')
+
+
 def validate_container(source, image_id, name):
     # Inside bf heavy. Create only; no process starts on an ambiguous create.
     # Check the actual extensions, ignoring config.platform. No project code or network.
@@ -103,6 +131,8 @@ def validate_container(source, image_id, name):
            '-k', '5', '60', '/bin/sh',
            '-ec', 'php -r \'echo PHP_VERSION, PHP_EOL;\'; exec composer --no-plugins '
                   '--no-scripts --no-interaction check-platform-reqs --lock --format=json']
+    if os.environ.get('BF_HEAVY_SLICE'):
+        cmd.insert(2, '--cgroup-parent=' + os.environ['BF_HEAVY_SLICE'])
     cid = run(*cmd, timeout=25)
     check(re.fullmatch('[0-9a-f]{64}', cid), 'ambiguous container creation')
     try:
@@ -111,16 +141,14 @@ def validate_container(source, image_id, name):
                      cid, timeout=10)
         check(status == 'exited 0', 'platform command failed')
     finally:
-        run('docker', 'rm', '-fv', cid, timeout=25)
-        check(not run('docker', 'ps', '-aq', '--filter', 'id=' + cid, timeout=10),
-              'container cleanup uncertain')
+        remove_container(cid)
     return output
 
 
 def platform(source, image_id, name):
     result = run(BF, 'heavy', '--', sys.executable, '-IB', str(Path(__file__).resolve()),
                  'validate', source, image_id, name, BF_HEAVY_WAIT='120',
-                 BF_HEAVY_LABEL=name, timeout=360)
+                 BF_HEAVY_LABEL=name, timeout=None)
     version, requirements = result.split('\n', 1)
     checks = json.loads(requirements)
     check(re.fullmatch(r'\d+\.\d+\.\d+.*', version) and checks and
@@ -266,6 +294,7 @@ if __name__ == '__main__':
     check(os.geteuid() == 0, 'operator only')
     if len(sys.argv) == 5 and sys.argv[1] == 'validate':
         check(os.environ.get('BF_HEAVY_SLICE'), 'requires heavy admission')
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
         print(validate_container(*sys.argv[2:]))
     else:
         check(len(sys.argv) == 1, 'unexpected arguments')

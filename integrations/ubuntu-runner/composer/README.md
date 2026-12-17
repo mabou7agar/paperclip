@@ -49,3 +49,11 @@ package metadata and image identity before using any historic evidence.
 Validation runs entirely inside heavy admission with an internal deadline,
 CPU and memory caps. When daemon cleanup is uncertain, consult the validation
 claim and check the exact container name and label. Never resubmit a hold.
+
+If the Docker daemon cannot confirm removal, the validation worker retains
+the native heavy slot. No automatic polling, timeout release or resubmission.
+Read its journal for the exact CID and worker PID. Confirm the container is
+absent, verify the same worker process, then send that worker SIGUSR1 for an
+absence check. A hold remains even after cleanup. Do not stop the service
+or force-kill the supervisor while admission is active. Native slot locks
+are process-scoped and cannot survive host death.
