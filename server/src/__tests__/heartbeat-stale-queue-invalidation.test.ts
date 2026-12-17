@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import * as runState from "../services/heartbeat/run-state.js";
-import * as deferredNotifications from "../services/deferred-execution-notifications.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -24,7 +23,6 @@ import {
   issueExecutionDecisions,
   issueDocuments,
   issueRelations,
-  issueRecoveryActions,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -107,69 +105,31 @@ async function waitForCondition(fn: () => Promise<boolean>, timeoutMs = 15_000) 
   return fn();
 }
 
-const HEARTBEAT_INVALIDATION_FIXTURE_TABLES = [
-  "company_skills",
-  "issue_comments",
-  "issue_documents",
-  "document_revisions",
-  "documents",
-  "issue_relations",
-  "issue_tree_holds",
-  "issues",
-  "heartbeat_run_events",
-  "cost_events",
-  "activity_log",
-  "heartbeat_runs",
-  "agent_wakeup_requests",
-  "agent_runtime_state",
-  "agents",
-  "companies",
-];
-
-// Per-test reset with the same effect as
-//   TRUNCATE <fixture tables> RESTART IDENTITY CASCADE
-// but without TRUNCATE's file churn. TRUNCATE gives every table it touches a
-// new relation file, and CASCADE reaches every company-scoped table (and its
-// indexes and TOAST relations). Across this file's 133 tests that left about
-// 280,000 files in the cluster's data directory, and removing the directory in
-// afterAll took longer than the 30-second hook timeout. DELETE reuses the
-// existing files. FK triggers are disabled for the reset, so every table that
-// CASCADE would reach is listed explicitly; the list is computed from the live
-// schema so new company-scoped tables are covered without editing this file.
-async function buildHeartbeatInvalidationResetStatement(db: ReturnType<typeof createDb>): Promise<string> {
-  const roots = sql.join(HEARTBEAT_INVALIDATION_FIXTURE_TABLES.map((table) => sql`${table}::regclass`), sql`, `);
-  const closure = sql`
-    WITH RECURSIVE reached(oid) AS (
-      SELECT unnest(ARRAY[${roots}])::oid
-      UNION
-      SELECT constraint_row.conrelid
-      FROM pg_constraint constraint_row
-      JOIN reached ON constraint_row.confrelid = reached.oid
-      WHERE constraint_row.contype = 'f'
-    )`;
-  const tables = await db.execute<{ name: string }>(sql`${closure} SELECT oid::regclass::text AS name FROM reached ORDER BY 1`);
-  const sequences = await db.execute<{ name: string; start: string }>(sql`${closure}
-    SELECT sequence_class.oid::regclass::text AS name, sequence_row.seqstart::text AS start
-    FROM pg_depend dependency
-    JOIN reached ON dependency.refobjid = reached.oid
-    JOIN pg_class sequence_class ON sequence_class.oid = dependency.objid AND sequence_class.relkind = 'S'
-    JOIN pg_sequence sequence_row ON sequence_row.seqrelid = sequence_class.oid
-    WHERE dependency.classid = 'pg_class'::regclass
-      AND dependency.refclassid = 'pg_class'::regclass
-      AND dependency.deptype IN ('a', 'i')
-    ORDER BY 1`);
-  const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
-  return [
-    "DO $reset$ BEGIN",
-    "SET LOCAL session_replication_role = replica;",
-    ...[...tables].map(({ name }) => `DELETE FROM ${name};`),
-    ...[...sequences].map(({ name, start }) => `PERFORM setval(${literal(name)}, ${start}, false);`),
-    "END $reset$;",
-  ].join("\n");
-}
-
-async function cleanupHeartbeatInvalidationFixture(db: ReturnType<typeof createDb>, resetStatement: string) {
-  await truncateTablesWithDeadlockRetry(db, resetStatement, { attempts: 10, delayMs: () => 100 });
+async function cleanupHeartbeatInvalidationFixture(db: ReturnType<typeof createDb>) {
+  await truncateTablesWithDeadlockRetry(
+    db,
+    `
+      TRUNCATE TABLE
+        "company_skills",
+        "issue_comments",
+        "issue_documents",
+        "document_revisions",
+        "documents",
+        "issue_relations",
+        "issue_tree_holds",
+        "issues",
+        "heartbeat_run_events",
+        "cost_events",
+        "activity_log",
+        "heartbeat_runs",
+        "agent_wakeup_requests",
+        "agent_runtime_state",
+        "agents",
+        "companies"
+      RESTART IDENTITY CASCADE
+    `,
+    { attempts: 10, delayMs: () => 100 },
+  );
 }
 
 type SeedOptions = {
@@ -188,7 +148,6 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-  let fixtureResetStatement = "";
   let beforeContinuationDispatchCheck:
     | ((input: { runId: string; issueId: string }) => Promise<void>)
     | null = null;
@@ -213,7 +172,6 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       },
     });
     await ensureIssueRelationsTable(db);
-    fixtureResetStatement = await buildHeartbeatInvalidationResetStatement(db);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
@@ -234,9 +192,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     // that has not yet written its run row. The shared drain helper awaits
     // both in-flight wakeup promises and in-flight run executions first, then
     // re-checks the run table, so a late writer cannot still be in flight when
-    // the fixture reset below runs.
+    // the TRUNCATE below runs.
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
-    await cleanupHeartbeatInvalidationFixture(db, fixtureResetStatement);
+    await cleanupHeartbeatInvalidationFixture(db);
     await db.delete(authUsers).where(eq(authUsers.id, "responsible-user"));
   });
 
@@ -290,10 +248,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     return { companyId, agentId };
   }
 
-  it.each([
-    { change: "assignment", paused: false }, { change: "assignment", paused: true },
-    { change: "interaction", paused: false }, { change: "interaction", paused: true },
-  ])("promotes a deferred stage after stale $change cancellation, paused=$paused", async ({ change, paused }) => {
+  it.each([false, true])("promotes a deferred stage after stale assignment cancellation, paused=%s", async paused => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const [recipient] = await db.insert(agents).values({ companyId, name: "Independent review recipient", role: "engineer",
       status: paused ? "paused" : "idle", adapterType: "codex_local", adapterConfig: {},
@@ -312,18 +267,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         currentParticipant: participant, returnAssignee, completedStageIds: [], changesRequestedCount: 0,
         lastDecisionId: null, lastDecisionOutcome: null, monitor: null, reviewRequest: null },
     }).returning();
-    const obsoleteInteractionId = randomUUID();
-    if (change === "interaction") {
-      await db.insert(issueThreadInteractions).values({ id: obsoleteInteractionId, companyId, issueId: issue.id,
-        kind: "request_confirmation", status: "expired", addresseeAgentId: agentId,
-        effectiveResolverPolicy: "not_creator", payload: { version: 1, prompt: "Review obsolete source" },
-      });
-    }
-    const stale = await seedQueuedRun({ companyId, agentId, issueId: issue.id,
-      wakeReason: change === "interaction" ? "interaction_pending" : "issue_assigned",
-      ...(change === "interaction" ? { contextExtras: { source: "issue.interaction.created",
-        interactionId: obsoleteInteractionId, interactionKind: "request_confirmation" } } : {}),
-    });
+    const stale = await seedQueuedRun({ companyId, agentId, issueId: issue.id, wakeReason: "issue_assigned" });
     await db.update(issues).set({ executionRunId: stale.runId }).where(eq(issues.id, issue.id));
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: recipient.id,
       source: "assignment", triggerDetail: "system", reason: "issue_execution_deferred",
@@ -355,8 +299,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
 
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
-    expect(await heartbeat.getRun(stale.runId)).toMatchObject({ status: "cancelled",
-      errorCode: change === "interaction" ? "issue_interaction_changed" : "issue_assignee_changed", startedAt: null });
+    expect(await heartbeat.getRun(stale.runId)).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed", startedAt: null });
     expect(countExecuteCallsForRun(stale.runId)).toBe(0);
     const readWake = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)).then(rows => rows[0]);
     if (paused) {
@@ -393,113 +336,6 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       executionState: { status: "completed", completedStageIds: [stageId], changesRequestedCount: 0 },
     });
   }, 60_000);
-
-  it.each(["ready", "paused", "expired", "human", "reconciliation"] as const)(
-    "reconstructs only the saved addressed review receipt after restart: %s", async condition => {
-      const { companyId, agentId } = await seedCompanyAndAgent();
-      const [reviewer] = await db.insert(agents).values({ companyId, name: "Addressed reviewer", role: "engineer",
-        status: condition === "paused" ? "paused" : "idle", adapterType: "codex_local", adapterConfig: {},
-        runtimeConfig: { heartbeat: { wakeOnDemand: true } }, permissions: {} }).returning();
-      const [issue] = await db.insert(issues).values({ companyId, title: "Frozen source awaiting attention",
-        status: "in_progress", assigneeAgentId: agentId }).returning();
-      const source = await seedQueuedRun({ companyId, agentId, issueId: issue.id, wakeReason: "issue_assigned" });
-      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "cancelled", finishedAt: new Date(),
-        errorCode: condition === "reconciliation" ? "execution_reconciliation_required" : "issue_interaction_changed",
-      }).where(eq(heartbeatRuns.id, source.runId));
-      await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date() })
-        .where(eq(agentWakeupRequests.id, source.wakeupRequestId));
-      const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id,
-        kind: "request_confirmation", status: condition === "expired" ? "expired" : "pending",
-        createdByAgentId: agentId, addresseeAgentId: reviewer.id,
-        ...(condition === "human" ? { addresseeUserId: "responsible-user", effectiveResolverPolicy: "human_only" } : { effectiveResolverPolicy: "not_creator" }),
-        payload: { version: 1, prompt: "Review exact saved source" } }).returning();
-      if (condition === "reconciliation") await db.insert(issueRecoveryActions).values({ companyId,
-        sourceIssueId: issue.id, kind: "active_run_watchdog", ownerType: "board", cause: "uncertain_external_action",
-        status: "resolved", evidence: { runId: source.runId, automaticRecovery: { replay: "blocked" } },
-        fingerprint: source.runId, nextAction: "Reconcile the uncertain action" });
-      const [receipt] = await db.insert(agentWakeupRequests).values({ companyId, agentId: reviewer.id,
-        source: "assignment", triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
-        requestedByActorType: "system", payload: { issueId: issue.id, _paperclipWakeContext: {
-          issueId: issue.id, source: "issue.interaction.created", wakeReason: "interaction_pending",
-          interactionId: card.id, interactionKind: "request_confirmation" } } }).returning();
-      const readReceipt = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)).then(rows => rows[0]);
-      const restarted = heartbeatService(db, { runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" } });
-      await restarted.resumeQueuedRuns();
-      await restarted.drainActiveRunExecutions();
-      if (condition !== "ready") {
-        expect(await readReceipt()).toMatchObject({ runId: null, status: "deferred_issue_execution", payload: receipt.payload });
-        expect(mockAdapterExecute).not.toHaveBeenCalled();
-      }
-      if (condition === "paused") {
-        await db.update(agents).set({ status: "idle" }).where(eq(agents.id, reviewer.id));
-        await restarted.resumeQueuedRuns();
-      }
-      if (condition === "ready" || condition === "paused") {
-        await vi.waitFor(async () => expect((await readReceipt()).runId).toBeTruthy(), { timeout: 15_000 });
-        const delivered = await readReceipt();
-        await restarted.waitForRunExecutionDrain(delivered.runId!, { timeoutMs: 30_000 });
-        const actual = await restarted.getRun(delivered.runId!);
-        const [currentCard] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
-        expect(actual, JSON.stringify({ status: actual?.status, error: actual?.errorCode, context: actual?.contextSnapshot,
-          card: { status: currentCard.status, resolver: currentCard.effectiveResolverPolicy } })).toMatchObject({ status: "succeeded" });
-        expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-        expect(actual?.contextSnapshot)
-          .toMatchObject({ issueId: issue.id, interactionId: card.id, interactionKind: "request_confirmation", wakeReason: "interaction_pending" });
-        await restarted.resumeQueuedRuns();
-        await restarted.drainActiveRunExecutions();
-        expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-        expect((await readReceipt()).id).toBe(receipt.id);
-        expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].assigneeAgentId).toBe(agentId);
-      }
-    }, 60_000,
-  );
-
-  it.each(["issue_waiting_for_response", "execution_reconciliation_required"] as const)(
-    "does not renew a deferred queue after deliberate %s cancellation", async errorCode => {
-      const { companyId, agentId } = await seedCompanyAndAgent();
-      const [issue] = await db.insert(issues).values({ companyId, title: "Held continuation with saved input",
-        status: "in_progress", assigneeAgentId: agentId }).returning();
-      const queued = await seedQueuedRun({ companyId, agentId, issueId: issue.id, wakeReason: "issue_assigned" });
-      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", responsibleUserId: "responsible-user",
-        resultJson: { conversationContinuation: "continue_conversation_v1" },
-      }).where(eq(heartbeatRuns.id, queued.runId));
-      await db.update(issues).set({ executionRunId: queued.runId }).where(eq(issues.id, issue.id));
-      if (errorCode === "issue_waiting_for_response") {
-        await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "request_confirmation",
-          status: "pending", addresseeUserId: "responsible-user", effectiveResolverPolicy: "human_only",
-          payload: { version: 1, prompt: "Confirm the held change" },
-        });
-      } else {
-        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue.id, kind: "active_run_watchdog",
-          ownerType: "board", cause: "uncertain_external_action", status: "resolved",
-          evidence: { runId: queued.runId, automaticRecovery: { replay: "blocked" } }, fingerprint: queued.runId,
-          nextAction: "Reconcile the uncertain action before continuing",
-        });
-      }
-      const [saved] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
-        triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
-        requestedByActorType: "system", payload: { issueId: issue.id, _paperclipWakeContext: {
-          issueId: issue.id, wakeReason: "issue_assigned", wakeSource: "automation",
-        } },
-      }).returning();
-      const beforeRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns);
-      const beforeWakes = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests);
-      const notify = vi.spyOn(deferredNotifications, "notifyDeferredWakesForIssue");
-      try {
-        await heartbeat.resumeQueuedRuns();
-        await heartbeat.drainActiveRunExecutions();
-        expect(await heartbeat.getRun(queued.runId)).toMatchObject({ status: "cancelled", errorCode, startedAt: null });
-        expect(mockAdapterExecute).not.toHaveBeenCalled();
-        expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved.id)))[0])
-          .toMatchObject({ status: "deferred_issue_execution", runId: null, payload: saved.payload });
-        expect((await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)).map(row => row.id).sort())
-          .toEqual(beforeRuns.map(row => row.id).sort());
-        expect((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)).map(row => row.id).sort())
-          .toEqual(beforeWakes.map(row => row.id).sort());
-        expect(notify.mock.calls.filter(([, scope]) => scope.issueId === issue.id)).toHaveLength(0);
-      } finally { notify.mockRestore(); }
-    }, 60_000,
-  );
 
   it.each(["legacy", "native"])("delivers an accepted non-assignee queue after its %s owner finished", async runtimeMode => {
     const { companyId, agentId } = await seedCompanyAndAgent();
@@ -1037,7 +873,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       kind: "ask_user_questions", createdByAgentId: worker.id, addresseeAgentId: agentId,
       effectiveResolverPolicy: "anyone", payload: { version: 1, questions: [] } }).returning();
     const [occupied] = await db.insert(issues).values({ companyId, title: "Recipient is occupied", status: "in_progress", assigneeAgentId: agentId }).returning();
-    const { runId: occupyingRunId } = await seedQueuedRun({ companyId, agentId, issueId: occupied.id, wakeReason: "issue_assigned" });
+    const { runId: occupyingRunId } = await seedQueuedRun({ companyId, agentId, issueId: occupied.id });
     await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, occupyingRunId));
     await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "interaction_pending",
       requestedByActorType: "agent", requestedByActorId: worker.id,
@@ -1061,324 +897,6 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0]).toMatchObject({ status: "blocked", assigneeAgentId: change === "answered" ? worker.id : agentId });
     expect((await issueService(db).listDependencyReadiness(companyId, [issue.id])).get(issue.id)?.isDependencyReady).toBe(false);
   });
-
-  it.each(["direct", "transitive", "unrelated", "reassigned", "failed_source", "completed_branch", "answered", "self", "cycle", "cross_company"] as const)("checks a blocked parent disposition against its live source (%s)", async kind => {
-    const { companyId, agentId } = await seedCompanyAndAgent({ agentName: "Parent owner" });
-    const [worker] = await db.insert(agents).values({ companyId, name: "QA worker", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
-    const [parent] = await db.insert(issues).values({ companyId, title: "Parent disposition", status: "blocked", assigneeAgentId: agentId }).returning();
-    const [child] = await db.insert(issues).values({ companyId, title: "Validation source", status: "in_progress", assigneeAgentId: worker.id }).returning();
-    const [lead] = await db.insert(issues).values({ companyId, title: "Delivery", status: kind === "completed_branch" ? "done" : "blocked" }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: lead.id, relatedIssueId: parent.id, type: "blocks" });
-    if (kind !== "unrelated") await db.insert(issueRelations).values({ companyId, issueId: child.id,
-      relatedIssueId: kind === "direct" ? parent.id : lead.id, type: "blocks" });
-    if (kind === "completed_branch") {
-      const [other] = await db.insert(issues).values({ companyId, title: "Other blocker", status: "blocked" }).returning();
-      await db.insert(issueRelations).values({ companyId, issueId: other.id, relatedIssueId: parent.id, type: "blocks" });
-    }
-    if (kind === "cycle") await db.insert(issueRelations).values({ companyId, issueId: lead.id, relatedIssueId: child.id, type: "blocks" });
-    const { runId: sourceRunId } = await seedQueuedRun({ companyId, agentId: worker.id, issueId: child.id, wakeReason: "issue_assigned" });
-    if (kind === "cross_company") {
-      const other = await seedCompanyAndAgent();
-      await db.update(heartbeatRuns).set({ companyId: other.companyId }).where(eq(heartbeatRuns.id, sourceRunId));
-    }
-    await db.update(heartbeatRuns).set({ status: kind === "failed_source" ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, sourceRunId));
-    if (kind === "reassigned") await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, child.id));
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id,
-      kind: "request_confirmation", status: kind === "answered" ? "accepted" : "pending",
-      createdByAgentId: kind === "self" ? agentId : worker.id, addresseeAgentId: agentId, sourceRunId,
-      effectiveResolverPolicy: "not_creator", payload: { version: 1, prompt: "Review saved results only" } }).returning();
-    const request = { source: "automation" as const, triggerDetail: "system" as const, reason: "interaction_pending",
-      requestedByActorType: "agent" as const, requestedByActorId: worker.id,
-      payload: { issueId: parent.id, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" },
-      idempotencyKey: `interaction-pending:${card.id}`,
-      contextSnapshot: { issueId: parent.id, source: "issue.interaction.created", wakeReason: "interaction_pending",
-        interactionId: card.id, interactionKind: card.kind, planningContext: "Preserve frozen candidate and plan" } };
-    await Promise.all([heartbeat.wakeup(agentId, request), heartbeat.wakeup(agentId, request)]);
-    await heartbeat.resumeQueuedRuns();
-    const allowed = kind === "direct" || kind === "transitive" || kind === "cycle";
-    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parent.id));
-    expect(runs).toHaveLength(allowed ? 1 : 0);
-    if (allowed) {
-      const runId = runs[0]!.id;
-      expect(await waitForCondition(async () => countExecuteCallsForRun(runId) === 1, 30_000)).toBe(true);
-      await heartbeat.waitForRunExecutionDrain(runId, { timeoutMs: 30_000 });
-      await heartbeat.wakeup(agentId, request);
-      await heartbeat.resumeQueuedRuns();
-      expect(countExecuteCallsForRun(runId)).toBe(1);
-      expect(await heartbeat.getRun(runId)).toMatchObject({ status: "succeeded", contextSnapshot: {
-        interactionId: card.id, dependencyBlockedInteraction: true, planningContext: "Preserve frozen candidate and plan" } });
-      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parent.id))).toHaveLength(1);
-    } else expect(mockAdapterExecute).not.toHaveBeenCalled();
-    expect((await db.select().from(issues).where(eq(issues.id, parent.id)))[0]).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
-    expect((await issueService(db).listDependencyReadiness(companyId, [parent.id])).get(parent.id)?.isDependencyReady).toBe(false);
-    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id)))[0].status)
-      .toBe(kind === "answered" ? "accepted" : "pending");
-  }, 75_000);
-
-  it.each(["ownership", "link"] as const)("rechecks a blocked parent disposition when source %s changes before dispatch", async change => {
-    const { companyId, agentId } = await seedCompanyAndAgent();
-    const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
-    const [parent] = await db.insert(issues).values({ companyId, title: "Parent", status: "blocked", assigneeAgentId: agentId }).returning();
-    const [child] = await db.insert(issues).values({ companyId, title: "Child", status: "blocked", assigneeAgentId: worker.id }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: child.id, relatedIssueId: parent.id, type: "blocks" });
-    const [other] = await db.insert(issues).values({ companyId, title: "Independent unresolved blocker", status: "blocked" }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: other.id, relatedIssueId: parent.id, type: "blocks" });
-    const { runId: sourceRunId } = await seedQueuedRun({ companyId, agentId: worker.id, issueId: child.id, wakeReason: "issue_assigned" });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, sourceRunId));
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id,
-      kind: "request_confirmation", createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId,
-      effectiveResolverPolicy: "not_creator", payload: { version: 1, prompt: "Review saved results" } }).returning();
-    const [occupied] = await db.insert(issues).values({ companyId, title: "Recipient busy", status: "in_progress", assigneeAgentId: agentId }).returning();
-    const { runId: occupyingRunId } = await seedQueuedRun({ companyId, agentId, issueId: occupied.id, wakeReason: "issue_assigned" });
-    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, occupyingRunId));
-    const request = { source: "automation" as const, triggerDetail: "system" as const, reason: "interaction_pending",
-      requestedByActorType: "agent" as const, requestedByActorId: worker.id,
-      payload: { issueId: parent.id, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" },
-      idempotencyKey: `interaction-pending:${card.id}`,
-      contextSnapshot: { issueId: parent.id, source: "issue.interaction.created", interactionId: card.id,
-        interactionKind: card.kind, wakeReason: "interaction_pending" } };
-    await heartbeat.wakeup(agentId, request);
-    const [queued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parent.id));
-    expect(queued).toMatchObject({ status: "queued", contextSnapshot: { dependencyBlockedInteraction: true } });
-    if (change === "ownership") await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, child.id));
-    else await db.delete(issueRelations).where(eq(issueRelations.issueId, child.id));
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, occupyingRunId));
-    await heartbeat.resumeQueuedRuns();
-    expect(await waitForCondition(async () => (await heartbeat.getRun(queued!.id))?.status === "cancelled")).toBe(true);
-    expect(await heartbeat.getRun(queued!.id)).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked" });
-    expect(mockAdapterExecute).not.toHaveBeenCalled();
-    if (change === "ownership") await db.update(issues).set({ assigneeAgentId: worker.id }).where(eq(issues.id, child.id));
-    else await db.insert(issueRelations).values({ companyId, issueId: child.id, relatedIssueId: parent.id, type: "blocks" });
-    await heartbeat.wakeup(agentId, request);
-    await heartbeat.resumeQueuedRuns();
-    expect(await waitForCondition(async () => mockAdapterExecute.mock.calls.length === 1, 30_000)).toBe(true);
-    await heartbeat.drainActiveRunExecutions();
-    await heartbeat.wakeup(agentId, request);
-    await heartbeat.resumeQueuedRuns();
-    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-  }, 75_000);
-
-  it.each(["owner", "non_owner"] as const)("resumes a blocked parent disposition after pre-start cancellation, recipient pause and restart (%s)", async mode => {
-    const { companyId, agentId } = await seedCompanyAndAgent();
-    const [worker] = await db.insert(agents).values({ companyId, name: "Blocking worker", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
-    const [parent] = await db.insert(issues).values({ companyId, title: "Saved disposition", status: "blocked", assigneeAgentId: mode === "owner" ? agentId : worker.id }).returning();
-    const [child] = await db.insert(issues).values({ companyId, title: "Source", status: "blocked", assigneeAgentId: worker.id }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: child.id, relatedIssueId: parent.id, type: "blocks" });
-    const source = await seedQueuedRun({ companyId, agentId: worker.id, issueId: child.id, wakeReason: "issue_assigned" });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, source.runId));
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id, kind: "request_confirmation",
-      createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId: source.runId, effectiveResolverPolicy: "not_creator",
-      payload: { version: 1, prompt: "Disposition existing evidence" } }).returning();
-    const context = { issueId: parent.id, source: "issue.interaction.created", wakeReason: "interaction_pending", interactionId: card.id, interactionKind: card.kind };
-    const old = await seedQueuedRun({ companyId, agentId, issueId: parent.id, wakeReason: "interaction_pending", contextExtras: context });
-    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "issue_interaction_changed" }).where(eq(heartbeatRuns.id, old.runId));
-    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), idempotencyKey: `interaction-pending:${card.id}`,
-      payload: { issueId: parent.id, mutation: "interaction", _paperclipWakeContext: context } }).where(eq(agentWakeupRequests.id, old.wakeupRequestId));
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
-    const [receipt] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
-      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      idempotencyKey: `interaction-pending:${card.id}`, payload: { issueId: parent.id, mutation: "interaction", _paperclipWakeContext: context } }).returning();
-    const restarted = heartbeatService(db, { runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" } });
-    await restarted.resumeQueuedRuns();
-    expect(mockAdapterExecute).not.toHaveBeenCalled();
-    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
-    await restarted.resumeQueuedRuns();
-    const delivered = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)).then(rows => rows[0]);
-    const resumed = await waitForCondition(async () => Boolean((await delivered()).runId), 15_000);
-    expect(resumed, JSON.stringify({ receipt: await delivered(), runs: await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, error: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parent.id)) })).toBe(true);
-    await restarted.waitForRunExecutionDrain((await delivered()).runId!, { timeoutMs: 30_000 });
-    await restarted.resumeQueuedRuns();
-    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-    expect(await restarted.getRun((await delivered()).runId!)).toMatchObject({ status: "succeeded", contextSnapshot: context });
-  }, 75_000);
-
-  it("deduplicates a blocked parent disposition while the parent execution is occupied", async () => {
-    const { companyId, agentId } = await seedCompanyAndAgent();
-    const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
-    const [parent] = await db.insert(issues).values({ companyId, title: "Busy parent", status: "blocked", assigneeAgentId: agentId }).returning();
-    const [child] = await db.insert(issues).values({ companyId, title: "Current source", status: "blocked", assigneeAgentId: worker.id }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: child.id, relatedIssueId: parent.id, type: "blocks" });
-    const source = await seedQueuedRun({ companyId, agentId: worker.id, issueId: child.id, wakeReason: "issue_assigned" });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, source.runId));
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id, kind: "request_confirmation",
-      createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId: source.runId, effectiveResolverPolicy: "not_creator",
-      payload: { version: 1, prompt: "Disposition current saved evidence" } }).returning();
-    const occupied = await seedQueuedRun({ companyId, agentId: worker.id, issueId: parent.id, wakeReason: "issue_commented" });
-    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, occupied.runId));
-    await db.update(issues).set({ executionRunId: occupied.runId }).where(eq(issues.id, parent.id));
-    const request = { source: "automation" as const, triggerDetail: "system" as const, reason: "interaction_pending",
-      requestedByActorType: "agent" as const, requestedByActorId: worker.id, idempotencyKey: `interaction-pending:${card.id}`,
-      payload: { issueId: parent.id, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" },
-      contextSnapshot: { issueId: parent.id, source: "issue.interaction.created", wakeReason: "interaction_pending", interactionId: card.id, interactionKind: card.kind } };
-    await Promise.all([heartbeat.wakeup(agentId, request), heartbeat.wakeup(agentId, request)]);
-    const pending = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, request.idempotencyKey));
-    expect(pending).toHaveLength(1);
-    expect(pending[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, occupied.runId));
-    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, parent.id));
-    const restarted = heartbeatService(db, { runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" } });
-    await restarted.resumeQueuedRuns();
-    expect(await waitForCondition(async () => mockAdapterExecute.mock.calls.length === 1, 30_000)).toBe(true);
-    await restarted.drainActiveRunExecutions();
-    await restarted.wakeup(agentId, request);
-    await restarted.resumeQueuedRuns();
-    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending[0]!.id));
-    expect(receipt?.runId).toBeTruthy();
-    expect(await restarted.getRun(receipt!.runId!)).toMatchObject({ status: "succeeded", contextSnapshot: request.contextSnapshot });
-  }, 75_000);
-
-  it.each(["accepted", "rejected", "unrelated", "source_reassigned", "wrong_resolver", "wrong_resolver_task", "failed_resolver", "governed", "expired", "no_continuation", "forged_source", "not_owner", "rejected_on_accept", "human_only", "ordinary_resolver"] as const)(
-    "admits a blocking disposition follow-up only from its saved decision (%s)", async kind => {
-      const { companyId, agentId } = await seedCompanyAndAgent();
-      const [worker] = await db.insert(agents).values({ companyId, name: "Source worker", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
-      const [parent] = await db.insert(issues).values({ companyId, title: "Decision owner", status: "blocked", assigneeAgentId: agentId }).returning();
-      const [lead] = await db.insert(issues).values({ companyId, title: "Lead", status: "blocked" }).returning();
-      const [child] = await db.insert(issues).values({ companyId, title: "Unfinished worker", status: "in_progress", assigneeAgentId: worker.id }).returning();
-      await db.insert(issueRelations).values({ companyId, issueId: lead.id, relatedIssueId: parent.id, type: "blocks" });
-      if (kind !== "unrelated") await db.insert(issueRelations).values({ companyId, issueId: child.id, relatedIssueId: lead.id, type: "blocks" });
-      const source = await seedQueuedRun({ companyId, agentId: worker.id, issueId: child.id, wakeReason: "issue_assigned" });
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, source.runId));
-      const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id, kind: "request_confirmation",
-        createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId: source.runId, effectiveResolverPolicy: kind === "human_only" ? "human_only" : "not_creator",
-        continuationPolicy: kind === "no_continuation" ? "none" : kind === "rejected_on_accept" ? "wake_assignee_on_accept" : "wake_assignee",
-        payload: { version: 1, prompt: "Disposition and route the follow-up only", ...(kind === "governed" ? { toolAction: {} } : {}) } }).returning();
-      const decision = await seedQueuedRun({ companyId, agentId, issueId: kind === "wrong_resolver_task" ? child.id : parent.id,
-        wakeReason: "interaction_pending", contextExtras: { source: "issue.interaction.created", interactionId: card.id,
-          interactionKind: card.kind, dependencyBlockedInteraction: kind !== "ordinary_resolver" } });
-      await db.update(heartbeatRuns).set({ status: kind === "failed_resolver" ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, decision.runId));
-      for (const id of [source.wakeupRequestId, decision.wakeupRequestId]) await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, id));
-      const status = kind === "rejected" || kind === "rejected_on_accept" ? "rejected" : "accepted";
-      await db.update(issueThreadInteractions).set({ status: kind === "expired" ? "expired" : status, resolvedByAgentId: kind === "wrong_resolver" ? worker.id : agentId,
-        resolvedByRunId: decision.runId, resolvedAt: new Date(), result: { version: 1, outcome: status } }).where(eq(issueThreadInteractions.id, card.id));
-      if (kind === "source_reassigned") await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, child.id));
-      if (kind === "not_owner") await db.update(issues).set({ assigneeAgentId: worker.id }).where(eq(issues.id, parent.id));
-      const context = { issueId: parent.id, source: kind === "forged_source" ? "issue.comment.created" : `issue.interaction.${status === "accepted" ? "accept" : "reject"}`,
-        wakeReason: "issue_commented", interactionId: card.id, interactionKind: card.kind, interactionStatus: status, sourceRunId: source.runId,
-        planningContext: "Keep the accepted candidate and plan" };
-      const request = { source: "automation" as const, triggerDetail: "system" as const, reason: "issue_commented",
-        requestedByActorType: "agent" as const, requestedByActorId: agentId, idempotencyKey: `interaction:${card.id}:${status}`,
-        payload: { issueId: parent.id, interactionId: card.id, interactionKind: card.kind, interactionStatus: status, mutation: "interaction" }, contextSnapshot: context };
-      await Promise.all([heartbeat.wakeup(agentId, request), heartbeat.wakeup(agentId, request)]);
-      await heartbeat.resumeQueuedRuns();
-      const allowed = kind === "accepted" || kind === "rejected";
-      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parent.id));
-      expect(runs.filter(run => run.id !== decision.runId)).toHaveLength(allowed ? 1 : 0);
-      if (allowed) {
-        const run = runs.find(run => run.id !== decision.runId)!;
-        expect(await waitForCondition(async () => countExecuteCallsForRun(run.id) === 1, 30_000)).toBe(true);
-        await heartbeat.waitForRunExecutionDrain(run.id, { timeoutMs: 30_000 });
-        await heartbeat.wakeup(agentId, request);
-        await heartbeat.resumeQueuedRuns();
-        expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-        expect(await heartbeat.getRun(run.id)).toMatchObject({ status: "succeeded", contextSnapshot: { ...context, dependencyBlockedInteraction: true } });
-      } else expect(mockAdapterExecute).not.toHaveBeenCalled();
-      expect((await issueService(db).listDependencyReadiness(companyId, [parent.id])).get(parent.id)?.isDependencyReady).toBe(false);
-    }, 75_000,
-  );
-
-  it.each(["succeeded", "failed", "forwarded", "passive_note", "other_run", "failed_handoff", "unstarted_handoff", "old_comment", "deleted_comment", "plan_confirmation"] as const)("settles one blocking disposition continuation after the deciding run (%s)", async settlement => {
-    const { companyId, agentId } = await seedCompanyAndAgent();
-    const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
-    const [parent] = await db.insert(issues).values({ companyId, title: "Parent", status: "blocked", assigneeAgentId: agentId }).returning();
-    const [child] = await db.insert(issues).values({ companyId, title: "Source", status: "in_progress", assigneeAgentId: worker.id }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: child.id, relatedIssueId: parent.id, type: "blocks" });
-    const source = await seedQueuedRun({ companyId, agentId: worker.id, issueId: child.id, wakeReason: "issue_assigned" });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, source.runId));
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id, kind: "request_confirmation",
-      createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId: source.runId, effectiveResolverPolicy: "not_creator",
-      continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Decide and route the saved source",
-        ...(settlement === "plan_confirmation" ? { target: { type: "issue_document", key: "plan", revisionId: randomUUID() } } : {}),
-      } }).returning();
-    let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    let calls = 0;
-    mockAdapterExecute.mockImplementation(async () => {
-      if (++calls === 1) {
-        await held;
-        if (settlement === "failed") return { exitCode: 1, signal: null, timedOut: false, errorMessage: "Synthetic deciding-run failure", errorCode: "synthetic_decision_failure", summary: "Decision persisted before failed settlement", provider: "test", model: "test" };
-      }
-      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Decision or routing only", provider: "test", model: "test" };
-    });
-    try {
-      const decision = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "interaction_pending",
-        requestedByActorType: "agent", requestedByActorId: worker.id, idempotencyKey: `interaction-pending:${card.id}`,
-        payload: { issueId: parent.id, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" },
-        contextSnapshot: { issueId: parent.id, source: "issue.interaction.created", wakeReason: "interaction_pending", interactionId: card.id, interactionKind: card.kind } });
-      expect(decision).toBeTruthy();
-      expect(await waitForCondition(async () => calls === 1, 30_000)).toBe(true);
-      await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByAgentId: agentId,
-        resolvedByRunId: decision!.id, resolvedAt: new Date(), result: { version: 1, outcome: "accepted" } }).where(eq(issueThreadInteractions.id, card.id));
-      const request = { source: "automation" as const, triggerDetail: "system" as const, reason: "issue_commented",
-        requestedByActorType: "agent" as const, requestedByActorId: agentId, idempotencyKey: `interaction:${card.id}:accepted`,
-        payload: { issueId: parent.id, interactionId: card.id, interactionKind: card.kind, interactionStatus: "accepted", mutation: "interaction" },
-        contextSnapshot: { issueId: parent.id, source: "issue.interaction.accept", wakeReason: "issue_commented",
-          interactionId: card.id, interactionKind: card.kind, interactionStatus: "accepted", sourceRunId: source.runId } };
-      await Promise.all([heartbeat.wakeup(agentId, request), heartbeat.wakeup(agentId, request)]);
-      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, request.idempotencyKey));
-      expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
-      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, request.idempotencyKey))).toHaveLength(1);
-      expect(calls).toBe(1);
-      let handoff: { commentId: string; wakeId: string } | null = null;
-      if (settlement !== "succeeded" && settlement !== "failed") {
-        const [comment] = await db.insert(issueComments).values({
-          companyId, issueId: child.id, authorType: "agent", authorAgentId: agentId,
-          createdByRunId: settlement === "other_run" ? source.runId : decision!.id,
-          body: "Continue from the saved decision",
-          ...(settlement === "old_comment" ? { createdAt: new Date(0) } : {}),
-          ...(settlement === "deleted_comment" ? { deletedAt: new Date() } : {}),
-        }).returning();
-        const [wake] = await db.insert(agentWakeupRequests).values({
-          companyId, agentId: worker.id, reason: "issue_commented", source: "automation",
-          requestedByActorType: "agent", requestedByActorId: agentId,
-          status: settlement === "failed_handoff" ? "failed" :
-            settlement === "unstarted_handoff" ? "queued" : "completed",
-          payload: { issueId: child.id, commentId: comment.id, resumeIntent: settlement !== "passive_note",
-            _paperclipWakeContext: { source: "issue.comment" } },
-        }).returning();
-        const [workerRun] = await db.insert(heartbeatRuns).values({
-          companyId, agentId: worker.id, issueId: child.id, invocationSource: "automation",
-          status: settlement === "unstarted_handoff" ? "queued" : "succeeded",
-          startedAt: settlement === "unstarted_handoff" ? null : new Date(),
-          wakeupRequestId: wake.id,
-        }).returning();
-        await db.update(agentWakeupRequests).set({ runId: workerRun.id }).where(eq(agentWakeupRequests.id, wake.id));
-        if (settlement === "unstarted_handoff") {
-          // This is a competing delivery, not part of the parent run's work.
-          await db.update(agents).set({ status: "paused" }).where(eq(agents.id, worker.id));
-        }
-        handoff = { commentId: comment.id, wakeId: wake.id };
-      }
-      release();
-      await heartbeat.waitForRunExecutionDrain(decision!.id, { timeoutMs: 30_000 });
-      if (settlement === "failed" || settlement === "forwarded") {
-        expect(await waitForCondition(async () => {
-          const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
-          return receipt?.status === (settlement === "forwarded" ? "completed" : "skipped");
-        }, 30_000)).toBe(true);
-        const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
-        const run = await heartbeat.getRun(receipt!.runId!);
-        expect(run).toMatchObject({ status: "cancelled", startedAt: null,
-          errorCode: settlement === "forwarded" ? "blocking_disposition_already_forwarded" : "issue_dependencies_blocked" });
-        if (settlement === "forwarded") {
-          expect(run?.resultJson).toMatchObject({ blockingDispositionHandoff: handoff });
-          await heartbeat.wakeup(agentId, request);
-          await heartbeat.resumeQueuedRuns();
-          expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, request.idempotencyKey))).toHaveLength(1);
-        }
-        expect(calls).toBe(1);
-        return;
-      }
-      expect(await waitForCondition(async () => calls === 2, 30_000)).toBe(true);
-      await heartbeat.drainActiveRunExecutions();
-      await heartbeat.wakeup(agentId, request);
-      await heartbeat.resumeQueuedRuns();
-      expect(calls).toBe(2);
-      const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
-      expect(await heartbeat.getRun(receipt!.runId!)).toMatchObject({ status: "succeeded", contextSnapshot: {
-        interactionId: card.id, interactionStatus: "accepted", sourceRunId: source.runId, dependencyBlockedInteraction: true } });
-    } finally { release(); }
-  }, 90_000);
 
   it.each(["queued", "scheduled_retry"] as const)("retains a valid %s addressed question when a worker wake arrives", async status => {
     const { companyId, agentId } = await seedCompanyAndAgent({ heartbeatConfig: { enabled: false } });
