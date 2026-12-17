@@ -1,0 +1,14 @@
+--- a/tools/bf-preview-runner
++++ b/tools/bf-preview-runner
+@@ -2256,2 +2256,5 @@
+   # --- 5. install, build, migrate, seed (bf-test's install path + OSA-64) ---
++  if [ -f "$BF_ROOT/state/template-policy" ]; then
++    /usr/bin/python3 -IB /opt/paperclip-preview-jobs/hook.py restore "$BF_ROOT" "$(meta_get "$id" PROJECT)" "$full" "$id" || die "template restore failed"
++  fi
+   phase build
+@@ -2282,2 +2285,5 @@
+
++  if [ -f "$BF_ROOT/state/template-policy" ]; then
++    /usr/bin/python3 -IB /opt/paperclip-preview-jobs/hook.py save "$BF_ROOT" "$(meta_get "$id" PROJECT)" "$full" "$id" || die "template save failed"
++  fi
+   # --- 5b. the academy MCP allowlist (managed only; OSA-639) -----------------
