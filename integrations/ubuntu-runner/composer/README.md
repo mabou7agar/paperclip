@@ -63,3 +63,7 @@ exit and removal. Its outer supervisor has no killing deadline. Native queue,
 lock and installer deadlines remain. On ambiguous teardown check the claim,
 network and builder identity, reconcile them, then signal the named build
 worker with SIGUSR1 only after absence. This releases capacity with a hold.
+
+A failed netcreate retains admission too. Wait for definitive daemon settlement
+before signaling the worker. A late network still listed keeps the hold.
+The operator must never signal from elapsed time or absence of a receipt.

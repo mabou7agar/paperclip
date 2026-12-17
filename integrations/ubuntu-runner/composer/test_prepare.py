@@ -184,7 +184,7 @@ class ComposerEvent(unittest.TestCase):
             if args[1] == 'netcreate':
                 raise TimeoutError()
             return original(*args, **kwargs)
-        with patch.object(op, 'run', side_effect=interrupt) as command:
+        with patch.object(op, 'run', side_effect=interrupt) as command, patch.object(op, 'reconcile_network'):
             with self.assertRaises(TimeoutError):
                 op.prepare(*self.args)
             claim = self.args[-1] / 'receipts/demo' / self.key / 'attempt'
@@ -328,3 +328,25 @@ class ComposerEvent(unittest.TestCase):
                 signal_received.set()
                 thread.join(4)
             self.assertTrue(done.is_set())
+
+    def test_late_network_allocation(self):
+        import fcntl
+        import signal
+        lock = self.source.parent / 'slot'
+        events = []
+        def command(*args, **kwargs):
+            if args[1] == 'netcreate':
+                self.assertIsNone(kwargs['timeout'])
+                raise TimeoutError()
+            self.assertEqual(args[:3], ('docker','network','ls'))
+            return 'late' if len(events) == 1 else 'other'
+        def inspect(signals):
+            with lock.open('a') as second:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(second,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append('signal')
+        with patch.object(op,'run',side_effect=command), patch.object(signal,'sigwait',inspect), lock.open('a') as fd:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            with self.assertRaises(TimeoutError):
+                op.admitted_build('demo', self.source, self.image, self.key, 'late')
+            self.assertEqual(len(events), 2)

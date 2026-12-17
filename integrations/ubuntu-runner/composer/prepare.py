@@ -89,8 +89,24 @@ def build(project, source, image, key, network):
         BF_HEAVY_WAIT='120', timeout=None)
 
 
+def reconcile_network(network):
+    while True:
+        print('Capacity held for network reconciliation', network, os.getpid(),
+              file=sys.stderr, flush=True)
+        signal.sigwait({signal.SIGUSR1})
+        try:
+            if network not in run('docker', 'network', 'ls', '--format', '{{.Name}}').splitlines():
+                return
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+
 def admitted_build(project, source, image, key, network):
-    run(BF, 'netcreate', network, 'paperclip.composer=' + key)
+    try:
+        run(BF, 'netcreate', network, 'paperclip.composer=' + key, timeout=None)
+    except (OSError, subprocess.SubprocessError):
+        reconcile_network(network)
+        raise
     try:
         run(DEPS, 'build', project, 'vendor', key, source, image, network,
             BF_HEAVY_SLICE=os.environ['BF_HEAVY_SLICE'], BF_DEPS_BUILD_WAIT='120',
@@ -101,15 +117,7 @@ def admitted_build(project, source, image, key, network):
         try:
             run('docker', 'network', 'rm', network)
         except (OSError, subprocess.SubprocessError):
-            while True:
-                print('Capacity held for network reconciliation', network, os.getpid(),
-                      file=sys.stderr, flush=True)
-                signal.sigwait({signal.SIGUSR1})
-                try:
-                    if not run('docker', 'network', 'ls', '-q', '--filter', 'name=^' + network + '$'):
-                        break
-                except (OSError, subprocess.SubprocessError):
-                    continue
+            reconcile_network(network)
             raise
 
 
