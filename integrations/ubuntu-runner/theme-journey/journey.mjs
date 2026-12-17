@@ -63,19 +63,10 @@ async function generation(resumeApplied=false) {
             await workshops.click();
             const editable=page.locator('.theme-builder-inline-edit[contenteditable=true]')
                 .filter({hasText:'A writing workshop for every level'}).first();
-            const mutation=page.waitForResponse(r=>r.request().method()==='POST' &&
-                new URL(r.url()).origin===login.managerOrigin &&
-                /\/operation-previews\/[^/]+\/apply$/.test(new URL(r.url()).pathname),{timeout:45000});
-            const [applied,preview]=await Promise.all([mutation,
-                post('save',p=>p==='/api/v1/theme/builder/operation-previews',async()=>{
-                    await editable.fill(marker);
-                    await page.keyboard.press('Tab');
-                })]);
-            const data=await preview.json();
-            const token=data.data?.preview_id ?? data.preview_id ?? data.data?.data?.preview_id;
-            if(!token || !new URL(applied.url()).pathname.endsWith('/'+encodeURIComponent(token)+'/apply') ||
-                !applied.ok() || await applied.finished()) throw Error();
-            steps.push(['edit-applied',applied.status()]);
+            await editable.fill(marker);
+            await page.keyboard.press('Tab');
+            await post('save',p=>p==='/api/v1/theme/builder/pages/home/meta',()=>
+                page.getByRole('button',{name:'Save changes',exact:true}).click());
         } else {
             steps.push('existing-saved-marker');
         }
