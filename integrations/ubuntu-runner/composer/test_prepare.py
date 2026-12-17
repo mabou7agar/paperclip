@@ -350,3 +350,20 @@ class ComposerEvent(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 op.admitted_build('demo', self.source, self.image, self.key, 'late')
             self.assertEqual(len(events), 2)
+
+    def test_disconnected_journal_cannot_release_admission(self):
+        import fcntl
+        import signal
+        lock = self.source.parent / 'slot'
+        def confirm(signals):
+            with lock.open('a') as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for wait in (op.reconcile_network, op.reconcile_container):
+            with lock.open('a') as slot, patch.object(op.sys,'stderr') as log, patch.object(
+                    op,'run',side_effect=['busy','']) as inspect, patch.object(
+                    signal,'sigwait',side_effect=confirm) as approval:
+                fcntl.flock(slot,fcntl.LOCK_EX)
+                log.flush.side_effect = BrokenPipeError()
+                wait('busy')
+                self.assertEqual((log.flush.call_count,approval.call_count,inspect.call_count),(2,2,2))

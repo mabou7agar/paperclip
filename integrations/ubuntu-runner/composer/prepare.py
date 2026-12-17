@@ -89,10 +89,17 @@ def build(project, source, image, key, network):
         BF_HEAVY_WAIT='120', timeout=None)
 
 
+def diagnostic(*fields):
+    # Logging must never determine the outcome of resource settlement.
+    try:
+        print(*fields, file=sys.stderr, flush=True)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
 def reconcile_network(network):
     while True:
-        print('Capacity held for network reconciliation', network, os.getpid(),
-              file=sys.stderr, flush=True)
+        diagnostic('Capacity held for network reconciliation', network, os.getpid())
         signal.sigwait({signal.SIGUSR1})
         try:
             if network not in run('docker', 'network', 'ls', '--format', '{{.Name}}').splitlines():
@@ -125,7 +132,7 @@ def reconcile_container(cid):
     # Still inside bf heavy. Never retry a command or return capacity on a timer.
     # Operator signals only after resolving a daemon outage or removing this CID.
     while True:
-        print('Capacity held for operator reconciliation', cid, os.getpid(), file=sys.stderr, flush=True)
+        diagnostic('Capacity held for operator reconciliation', cid, os.getpid())
         signal.sigwait({signal.SIGUSR1})
         try:
             if not run('docker', 'ps', '-aq', '--filter', 'id=' + cid, timeout=10):
@@ -265,7 +272,7 @@ def consume(state):
             event.rename(quarantine / token)
             sync_directory(quarantine)
             sync_directory(event.parent)
-            print('invalid event quarantined', token, file=sys.stderr)
+            diagnostic('invalid event quarantined', token)
             continue
         job = state / 'jobs' / event.name
         request = job / 'request'
@@ -314,7 +321,7 @@ def consume(state):
             if (job / 'ready.json').exists():
                 (job / 'ready.json').rename(job / 'disputed.json')
                 sync_directory(job)
-            print('held', job.name, type(error).__name__, file=sys.stderr)
+            diagnostic('held', job.name, type(error).__name__)
 
 
 if __name__ == '__main__':

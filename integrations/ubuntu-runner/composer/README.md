@@ -67,3 +67,8 @@ worker with SIGUSR1 only after absence. This releases capacity with a hold.
 A failed netcreate retains admission too. Wait for definitive daemon settlement
 before signaling the worker. A late network still listed keeps the hold.
 The operator must never signal from elapsed time or absence of a receipt.
+
+If docker create was interrupted before it returned an ID, no start was
+requested and no worker may remain. Once the daemon settles, reconcile
+stopped containers by the saved validation name and exact matching
+paperclip.validation label. No automatic removal by name.
