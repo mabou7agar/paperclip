@@ -103,3 +103,37 @@ class Tests(unittest.TestCase):
                     snapshot(Path(d),'key',db,capture=True)
                 with self.assertRaisesRegex(ValueError,'unsupported template'):
                     snapshot(Path(d),'key',Unsupported('bfprev-job-mysql'),capture=capture)
+
+class RestoreComparison(unittest.TestCase):
+    def test_implicit_charset_only(self):
+        from snapshot import restored_matches
+        for kind in (b"enum('pending','done')", b'char(8)', b'varchar(80)', b'mediumtext'):
+            original = b"CREATE TABLE `a` (\n  `v` "+kind+b" COLLATE utf8mb4_unicode_ci DEFAULT NULL\n) ENGINE=InnoDB;\nINSERT INTO `a` VALUES ('x');"
+            new = original.replace(b' COLLATE',b' CHARACTER SET utf8mb4 COLLATE')
+            self.assertTrue(restored_matches(original,new))
+            for bad in [new.replace(b'utf8mb4_unicode_ci',b'utf8mb4_bin'),new.replace(b"'x'",b"'y'"),
+                        new.replace(b' DEFAULT NULL',b' NOT NULL'),new+b'\n',new.replace(b'SET utf8mb4',b'SET latin1')]:
+                self.assertFalse(restored_matches(original,bad))
+            self.assertFalse(restored_matches(original.split(b'\n')[1],new.split(b'\n')[1]))
+
+    def test_only_handoff_after_teardown(self):
+        from evidence import wait_for_teardown
+        from unittest.mock import patch
+        trusted = patch("evidence.artifact", side_effect=lambda d,f,n: (d/f).read_bytes())
+        trusted.start()
+        self.addCleanup(trusted.stop)
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            profile = dict(actor='qa', wait_seconds=10)
+            meta = base/'preview.meta'
+            meta.write_text('PHASE=ready\nEXIT=0\n')
+            waits=[]
+            def advance(delay):
+                waits.append(delay)
+                meta.write_text('PHASE=down-by-qa\nEXIT=0\nENDED_UTC=now\n')
+            wait_for_teardown(base,profile,advance)
+            self.assertEqual(waits,[5])
+            meta.write_text('PHASE=failed\nEXIT=65\n')
+            with self.assertRaisesRegex(ValueError,'failed'):
+                wait_for_teardown(base,profile,advance)
+            self.assertEqual(waits,[5])

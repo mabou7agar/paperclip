@@ -62,6 +62,33 @@ def cache_key(project, commit, definition, image):
     return hashlib.sha256(json.dumps([1, project, commit, definition, image]).encode()).hexdigest()
 
 
+def restored_matches(saved, restored):
+    # MySQL 8 makes the implied charset explicit when importing a column
+    # with a named collation. Compare one DDL column at a time, never data.
+    if saved == restored:
+        return True
+    column = re.compile(
+        rb"  `[^`\\\r\n]+` (?:varchar\([0-9]+\)|char\([0-9]+\)|(?:medium|long|tiny)?text|"
+        rb"(?:enum|set)\('(?:[^'\\]|\\.|'')*'(?:,'(?:[^'\\]|\\.|'')*')*\))"
+        rb"(?= COLLATE utf8mb4_unicode_ci(?: |,|$))"
+    )
+    old, new = saved.split(b'\n'), restored.split(b'\n')
+    if len(old) != len(new):
+        return False
+    in_table = False
+    for a, b in zip(old, new):
+        if a == b:
+            if a.startswith(b'CREATE TABLE `'):
+                in_table = True
+            elif a.startswith(b')'):
+                in_table = False
+            continue
+        match = column.match(a) if in_table else None
+        if not match or a[:match.end()] + b' CHARACTER SET utf8mb4' + a[match.end():] != b:
+            return False
+    return not in_table
+
+
 def snapshot(root, key, database, *, capture):
     # Single bounded slot. A miss is a cold build, not a second attempt.
     root.mkdir(mode=0o700, exist_ok=True)
@@ -99,5 +126,5 @@ def snapshot(root, key, database, *, capture):
         require(database.identity() is None, 'target not empty')
         database.execute(CLIENT, body)
         require(database.identity() == identity, 'restore mismatch')
-        require(database.execute(DUMP)==body, 'restored content mismatch')
+        require(restored_matches(body, database.execute(DUMP)), 'restored content mismatch')
         return 'restored'

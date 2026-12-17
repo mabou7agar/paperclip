@@ -53,8 +53,10 @@ p=json.load(sys.stdin)
 files=collect(Path(p["archive"]),p)
 print(json.dumps({k:base64.b64encode(v).decode() for k,v in files.items()}))
 '''
+    wait=p.get("wait_seconds",0)
+    check(type(wait) is int and 0 <= wait <= 3600,"invalid wait")
     raw=subprocess.check_output(['/usr/bin/incus','exec',p['host'],'--','/usr/bin/python3','-IB','-c',program],
-        input=json.dumps(p).encode(),timeout=50)
+        input=json.dumps(p).encode(),timeout=50+wait)
     files={k:base64.b64decode(v,validate=True) for k,v in json.loads(raw).items()}
     check(files and set(files)=={case+'.'+kind for case in p['cases'] for kind in ('png','json')},'incomplete evidence')
     target=store.native.read('/api/issues/'+issue)

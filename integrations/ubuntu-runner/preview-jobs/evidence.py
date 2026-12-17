@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import stat
+import time
 from png import verify_png
 
 def check(ok, reason):
@@ -54,10 +55,26 @@ def validate(meta, capture, receipt, png, policy, run, case):
             'alert_matches':True,'retry_after_present':False,'provider_exposed':False,
             'png_sha256':sha256(png).hexdigest()}
 
+def wait_for_teardown(base, policy, pause=time.sleep):
+    seconds = policy.get('wait_seconds', 0)
+    check(type(seconds) is int and 0 <= seconds <= 3600, 'invalid wait')
+    for remaining in range(seconds, -5, -5):
+        try:
+            meta = dict(line.split('=',1) for line in artifact(base,'preview.meta',65536).decode().splitlines() if '=' in line)
+        except FileNotFoundError:
+            meta = {}
+        phase = meta.get('PHASE', '')
+        check(phase != 'failed', 'preview failed')
+        if phase == 'down-by-'+policy['actor'] and meta.get('ENDED_UTC') and meta.get('EXIT') == '0':
+            return meta
+        check(remaining > 0 and not phase.startswith('down-by-'), 'no matching teardown')
+        pause(min(5,remaining))
+
+
 def collect(root, policy):
     check(re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+',policy['preview']), 'preview id')
     base = root / policy['preview']
-    meta = dict(line.split('=',1) for line in artifact(base,'preview.meta',65536).decode().splitlines() if '=' in line)
+    meta = wait_for_teardown(base,policy)
     files = {}
     for case in policy['cases']:
         check(re.fullmatch(r'(ar|en)-(1280|375)',case),'case')
