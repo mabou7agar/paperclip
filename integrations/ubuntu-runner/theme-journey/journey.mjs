@@ -13,7 +13,7 @@ async function generation() {
         const [r]=await Promise.all([page.waitForResponse(r=>r.request().method()==='POST' &&
             new URL(r.url()).origin===login.managerOrigin && match(new URL(r.url()).pathname),{timeout:120000}),click()]);
         steps.push([label,r.status()]);
-        if(!r.ok() || await r.finished()) throw Error(label);
+        if(!r.ok() || await r.finished() || (label==='save' && !r.request().postData()?.includes('Our creative writing workshops'))) throw Error(label);
         return r;
     };
     try {
@@ -48,7 +48,10 @@ async function generation() {
         await capture('02-proposal');
         await post('apply',p=>p.includes('/operation-previews/')&&p.endsWith('/apply'),()=>approve.click());
         stage='canvas';
-        await page.getByRole('tab',{name:/الطبقات|Layers/}).click();
+        const layers=page.getByRole('tab',{name:/الطبقات|Layers/}).first();
+        if(!await layers.isVisible() && await page.getByRole('button',{name:'Advanced',exact:true}).isVisible())
+            await page.getByRole('button',{name:'Advanced',exact:true}).click();
+        await layers.click();
         const rows=page.locator('[data-builder-widget-layer-node]');
         await rows.nth(2).waitFor();
         const generated=/^(A writing workshop for every level|Writing course questions)$/;

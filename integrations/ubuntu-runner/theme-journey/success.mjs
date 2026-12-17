@@ -5,16 +5,20 @@ const args = {page_key:'home', intent:'A modern academy for creative writing', b
     section_families:['offer_hero','feature_grid','faq'],
     section_props:[{title:'Creative Writing Academy',heading:'Creative Writing Academy',headline:'Creative Writing Academy'},
         {title:'A writing workshop for every level'},{title:'Writing course questions'}]};
+let composed=false;
 function complete(req) {
     const messages = JSON.stringify(req.messages ?? []);
     const classifier = messages.includes('intent classifier for a website builder') || messages.includes('one listed intent');
-    const native = !classifier && req.tools?.some(t => t.function?.name===tool);
+    const finish=!classifier && composed;
+    if(!classifier) composed=true;
+    const native = !finish && !classifier && req.tools?.some(t => t.function?.name===tool);
     const answer = classifier ?
         {intent:'whole_page_build',build_mode:'replace',target:null,reply_language:'en',confidence:1,slots:{}} :
+        finish ? {action:'final',message:'Your creative writing page is ready for review.',data:{}} :
         {action:'tool_call',tool,arguments:args,message:'Drafting your creative writing academy'};
     const message={role:'assistant',content:JSON.stringify(answer)};
     if(native) message.tool_calls=[{id:'call_academy',type:'function',function:{name:tool,arguments:JSON.stringify(args)}}];
-    console.log('fixture', classifier?'classify':native?'native-compose':'compose');
+    console.log('fixture', classifier?'classify':finish?'final':native?'native-compose':'compose');
     return {id:'chatcmpl-fixture',object:'chat.completion',created:1700000000,model:'fixture',
         choices:[{index:0,finish_reason:native?'tool_calls':'stop',message}],
         usage:{prompt_tokens:100,completion_tokens:60,total_tokens:160}};
