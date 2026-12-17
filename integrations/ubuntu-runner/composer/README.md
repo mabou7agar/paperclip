@@ -23,7 +23,7 @@ to agents. There is no polling. Failed events produce hold.json, interrupted
 events stay claimed under jobs. Inspect the journal and reconcile before any
 new approval. Duplicate events cannot submit a second install.
 
-Attach jobs/<event>/ready.json to the requesting issue as dependency evidence only.
+After the service exits successfully, verify the matching request. A hold.json, disputed.json, orphan or incomplete job always overrides readiness and requires reconciliation. Otherwise attach jobs/<event>/ready.json to the requesting issue as dependency evidence only.
 The revision is operator attested. The cache stores packages only, not the
 application autoloader. The native workspace overlay handles script execution
 and autoloading after separate authorization. Receipt reuse requires matching

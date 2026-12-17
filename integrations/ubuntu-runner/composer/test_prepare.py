@@ -187,3 +187,37 @@ class ComposerEvent(unittest.TestCase):
             claim = self.args[-1] / 'receipts/demo' / self.key / 'attempt'
             self.assertEqual(json.loads(claim.read_bytes())['network'],command.call_args.args[2])
             self.assertEqual(command.call_args.args[1], 'netcreate')
+
+    def test_interrupted_parent_sync(self):
+        state = self.args[-1]
+        raw = b'{}'
+        job = state / 'jobs' / op.digest(raw)
+        job.mkdir(parents=True)
+        event = state / 'inbox' / job.name
+        event.parent.mkdir()
+        event.write_bytes(raw)
+        with patch.object(op, 'process') as handler, patch.object(op, 'sync_directory', side_effect=OSError) as sync:
+            with self.assertRaises(OSError):
+                op.consume(state)
+            sync.assert_called_once_with(job.parent)
+            handler.assert_not_called()
+        self.assertEqual(event.read_bytes(), raw)
+
+    def test_failure_after_rename(self):
+        state = self.args[-1]
+        raw = b'{}'
+        job = state / 'jobs' / op.digest(raw)
+        job.parent.mkdir()
+        event = state / 'inbox' / job.name
+        event.parent.mkdir()
+        event.write_bytes(raw)
+        sync = op.sync_directory
+        def fail_once(path):
+            if (job / 'ready.json').exists() and not (job / 'hold.json').exists():
+                raise OSError()
+            sync(path)
+        with patch.object(op, 'process', return_value={}), patch.object(op, 'sync_directory', side_effect=fail_once):
+            op.consume(state)
+        self.assertTrue((job / 'hold.json').exists())
+        self.assertTrue((job / 'disputed.json').exists())
+        self.assertFalse((job / 'ready.json').exists())

@@ -194,6 +194,7 @@ def consume(state):
         job = state / 'jobs' / event.name
         request = job / 'request'
         if job.exists():
+            sync_directory(job.parent)
             if (not request.is_symlink() and request.is_file()
                     and request.read_bytes() == event.read_bytes()
                     and digest(request.read_bytes()) == job.name):
@@ -204,10 +205,14 @@ def consume(state):
             else:
                 # A prior claim is ambiguous. Preserve the entire envelope, never dispatch.
                 token = secrets.token_hex(16)
-                event.rename(job / ('orphan-' + token))
+                with (job / ('orphan-' + token)).open('xb') as orphan:
+                    orphan.write(event.read_bytes())
+                    orphan.flush()
+                    os.fsync(orphan.fileno())
                 sync_directory(job)
                 if not (job / 'hold.json').exists():
                     record(job / 'hold.json', dict(error='ClaimMismatch'))
+                event.unlink()
             sync_directory(event.parent)
             continue
         job.mkdir()
@@ -230,6 +235,9 @@ def consume(state):
             sync_directory(job)
         except Exception as error:
             record(job / 'hold.json', dict(error=type(error).__name__))
+            if (job / 'ready.json').exists():
+                (job / 'ready.json').rename(job / 'disputed.json')
+                sync_directory(job)
             print('held', job.name, type(error).__name__, file=sys.stderr)
 
 
