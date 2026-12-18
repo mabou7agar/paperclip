@@ -204,6 +204,19 @@ if sys.argv[1] != "completion":
     expect(await settleRunnerBridgeRead(async () => { throw new Error("runner_skill_file_not_pinned"); })).toMatchObject({ outcome: "failed", code: "runner_skill_file_not_pinned" });
   });
 
+  it("in broker mode denies git metadata writes and never reaches the local command sandbox", async () => {
+    const directory = await root(), broker = { denyGitMetadata: true, localCommands: false };
+    for (const path of [".git", ".git/config", "nested/.GIT/hooks/post-checkout"]) {
+      await expect(executeWorkspaceTool(directory, "workspace_write", { path, text: "x", expectedSha256: null }, authorize, broker)).rejects.toThrow("git_metadata_denied");
+    }
+    await expect(executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", "printf x > escaped.txt"] }, authorize, broker)).rejects.toThrow("local_command_denied");
+    await expect(readFile(join(directory, "escaped.txt"))).rejects.toThrow();
+    expect(await executeWorkspaceTool(directory, "workspace_write", { path: ".gitignore", text: "x", expectedSha256: null }, authorize, broker)).toMatchObject({ byteSize: 1 });
+    const tools = runnerBridgeDefinitions({ workspace: true, skills: false, api: false, mode: "standard", command: { kind: "broker", vectorIds: ["hello"] } });
+    expect(JSON.stringify(tools.find(tool => tool.name === "workspace_run")?.inputSchema)).toBe(JSON.stringify({ $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { vectorId: { type: "string", enum: ["hello"] } }, required: ["vectorId"], additionalProperties: false }));
+    expect(runnerBridgeDefinitions({ workspace: true, skills: false, api: false, mode: "standard", command: { kind: "none" } }).map(tool => tool.name)).not.toContain("workspace_run");
+  });
+
   it("advertises only available tools in the current work mode", () => {
     const tools = runnerBridgeDefinitions({ workspace: false, skills: false, api: false, mode: "ask" }).map(tool => tool.name);
     expect(tools).toEqual(["get_identity", "list_people"]);

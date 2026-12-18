@@ -31,11 +31,20 @@ export const RUNNER_BRIDGE_SCHEMAS = new Map<string, z.ZodType>(specs.map(([name
 // Advertise commands only with a PID namespace that survives neither the
 // initial command nor its controller. File tools remain available on macOS.
 export function workspaceCommandSandboxAvailable() { return process.platform === "linux" && existsSync("/usr/bin/bwrap"); }
-export function runnerBridgeDefinitions(options: { workspace: boolean; skills: boolean; api: boolean; mode: string }) {
-  return specs.filter(([name]) => (!name.startsWith("workspace_") || options.workspace) && (name !== "workspace_run" || workspaceCommandSandboxAvailable())
+/** Broker mode (OSA-960 X05): only a sealed catalog vector ID, never a program or arguments. */
+export const BROKER_WORKSPACE_RUN_SCHEMA = z.object({ vectorId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/) }).strict();
+const BROKER_WORKSPACE_RUN_DESCRIPTION = "Run one reviewed command from the operator's sealed catalog by its vector ID. The command runs in a disposable container built from a reviewed synthetic image, not in your workspace; it reads and changes no workspace files. Output and time are bounded.";
+/** `command`: legacy keeps today's local sandbox; broker advertises only catalog vectors; none withholds the tool. */
+export type RunnerBridgeCommandMode = { kind: "legacy" } | { kind: "broker"; vectorIds: string[] } | { kind: "none" };
+export function runnerBridgeDefinitions(options: { workspace: boolean; skills: boolean; api: boolean; mode: string; command?: RunnerBridgeCommandMode }) {
+  const command = options.command ?? { kind: "legacy" };
+  return specs.filter(([name]) => (!name.startsWith("workspace_") || options.workspace)
+    && (name !== "workspace_run" || (command.kind === "legacy" ? workspaceCommandSandboxAvailable() : command.kind === "broker" && command.vectorIds.length > 0))
     && (!["workspace_run", "workspace_write", "comment_on_task", "write_task_document"].includes(name) || options.mode === "standard")
     && (!name.includes("assigned_skill") || options.skills) && (!["get_task", "comment_on_task", "list_task_documents", "read_task_document", "write_task_document"].includes(name) || options.api))
-    .map(([name, description, schema]) => ({ name, description, inputSchema: z.toJSONSchema(schema) }));
+    .map(([name, description, schema]) => name === "workspace_run" && command.kind === "broker"
+      ? { name, description: BROKER_WORKSPACE_RUN_DESCRIPTION, inputSchema: z.toJSONSchema(z.object({ vectorId: z.enum(command.vectorIds as [string, ...string[]]) }).strict()) }
+      : { name, description, inputSchema: z.toJSONSchema(schema) });
 }
 const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const PAGE_BYTES = 24000;
@@ -44,6 +53,14 @@ const instanceStateName = (name: string) => name.toLowerCase() === ".paperclip";
 export function assertRunnerWorkspacePathAllowed(name: string) {
   if (name.split(/[\\/]/u).some(instanceStateName)) throw new Error("runner_workspace_instance_state_denied");
 }
+/**
+ * Broker-mode runs (X01/U7): server-side git runs in this workspace without
+ * hardening, so writes may not reach any git metadata path at any depth.
+ */
+export function assertBrokerWorkspaceWriteAllowed(name: string) {
+  if (name.split(/[\\/]/u).some(part => part.toLowerCase() === ".git")) throw new Error("runner_workspace_git_metadata_denied");
+}
+export type WorkspaceToolOptions = { denyGitMetadata?: boolean; localCommands?: boolean };
 async function protectedWorkspaceDirectories(root: string) {
   const protectedPaths = new Set([path.join(root, ".paperclip")]);
   const pending = [root];
@@ -136,7 +153,7 @@ export async function settleRunnerBridgeRead(read: () => Promise<unknown>) {
   }
 }
 const workspaceLanes = new Map<string, Promise<void>>();
-export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
+export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>, options: WorkspaceToolOptions = {}) {
   // One local controller owns admitted tools. Serialize each canonical workspace
   // across calls and agents, including commands, so hash checks and writes form
   // one critical section. Authority is rechecked after waiting for the lane.
@@ -145,10 +162,12 @@ export async function executeWorkspaceTool(root: string, name: string, raw: unkn
   const lane = new Promise<void>(resolve => { release = resolve; });
   workspaceLanes.set(key, lane);
   await previous;
-  try { return await executeWorkspaceToolInLane(key, name, raw, authorize); }
+  try { return await executeWorkspaceToolInLane(key, name, raw, authorize, options); }
   finally { release(); if (workspaceLanes.get(key) === lane) workspaceLanes.delete(key); }
 }
-async function executeWorkspaceToolInLane(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
+async function executeWorkspaceToolInLane(root: string, name: string, raw: unknown, authorize: () => Promise<void>, options: WorkspaceToolOptions) {
+  // Broker-mode and disabled runs never reach the local command sandbox (U1), whatever the input.
+  if (name === "workspace_run" && options.localCommands === false) throw new Error("runner_workspace_local_command_denied");
   const input = RUNNER_BRIDGE_SCHEMAS.get(name)!.parse(raw) as Record<string, any>;
   await authorize();
   if (name === "workspace_list") {
@@ -158,6 +177,7 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
   }
   if (name === "workspace_read") return readFilePage(await confined(root, input.path), input.offset);
   if (name === "workspace_write") {
+    if (options.denyGitMetadata) assertBrokerWorkspaceWriteAllowed(input.path);
     const file = await confined(root, input.path, true), bytes = Buffer.from(input.text, "utf8");
     if (bytes.length > 128000) throw new Error("runner_workspace_write_size_limit");
     if (input.expectedSha256 === null) {

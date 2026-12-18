@@ -107,6 +107,7 @@ import { bindManagedNativeCredentialTurn, completeManagedNativeCredentialTurn } 
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
+import { admitWorkspaceCommandConfinement } from "./workspace-command-broker/admission.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -14522,6 +14523,10 @@ async function createRunnerdBackendWithinSessionClaim(
         eq(agents.id, input.execution.binding.agentId), eq(agents.companyId, input.execution.binding.companyId),
       )).limit(1).then(rows => rows[0]) : undefined;
   input.executionContext?.signal.throwIfAborted();
+  const workspaceCommands = input.execution.schema === "paperclip.native-execution-input.v6" && input.dotWorkspaceRoot
+    ? await admitWorkspaceCommandConfinement(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+      providerKind: input.execution.provider.kind, workspaceRoot: input.dotWorkspaceRoot })
+    : {};
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     completionReceipt: reviewRun?.contextSnapshot?.wakeReason === "task_completion_receipt",
     apiUrl: resolveLocalRuntimeApiUrl(),
@@ -14541,6 +14546,8 @@ async function createRunnerdBackendWithinSessionClaim(
     workMode: input.execution.task.workMode,
     runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined,
     workspaceBridge: input.execution.schema === "paperclip.native-execution-input.v6" && !!input.dotWorkspaceRoot,
+    commandConfinement: workspaceCommands.confinement,
+    workspaceCommandBroker: workspaceCommands.runtime,
     taskAttachmentRead: dotAttachmentActor?.config.dotAttachmentAccess === true,
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
     firstPartyOnly: input.execution.provider.kind === "grok_bot",

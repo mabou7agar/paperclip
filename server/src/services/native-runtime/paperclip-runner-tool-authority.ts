@@ -24,7 +24,13 @@ import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryRead
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { callTaskWorkspaceTool, pendingTaskRepositoryContinuation } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
-import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, BROKER_WORKSPACE_RUN_SCHEMA, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import type { CommandConfinement } from "./workspace-command-broker/policy.js";
+import { BROKER_BOUNDS } from "./workspace-command-broker/policy.js";
+import { commandModeFor, currentPolicy, effectiveCommandConfinement, type WorkspaceCommandBrokerRuntime } from "./workspace-command-broker/runtime.js";
+import { admitOperation, BrokerOperationError } from "./workspace-command-broker/operations.js";
+import { runBrokeredGrant } from "./workspace-command-broker/control.js";
+import { newGrantId, type Grant } from "./workspace-command-broker/protocol.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
@@ -216,6 +222,10 @@ type Binding = {
   casesEnabled?: boolean;
   workspaceRoot?: string;
   workspaceBridge?: boolean;
+  /** Bound at run admission (OSA-960 X01); the run record stays authoritative. */
+  commandConfinement?: CommandConfinement;
+  /** Server-owned broker wiring; present only for broker-mode runs. */
+  workspaceCommandBroker?: WorkspaceCommandBrokerRuntime;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
   dotRuntime?: boolean;
   museRuntime?: boolean;
@@ -423,7 +433,7 @@ export class PaperclipRunnerToolAuthority {
     definitions.push(READ_CHAT_ATTACHMENT_TOOL_DEFINITION);
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
-    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
+    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode, command: commandModeFor(this.binding.commandConfinement, this.binding.workspaceCommandBroker) }));
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -657,8 +667,12 @@ export class PaperclipRunnerToolAuthority {
         authorize: async () => { const current = await this.#boundContext({ tool: call.tool }); return this.#privacyActor(current.run); } });
     }
     if (RUNNER_BRIDGE_SCHEMAS.has(call.tool)) {
-      await this.#boundContext({ tool: call.tool });
+      const bridgeContext = await this.#boundContext({ tool: call.tool });
       if (!this.definitions().some(definition => definition.name === call.tool)) throw forbidden("Tool is not available to this run");
+      const confinement = call.tool.startsWith("workspace_")
+        ? effectiveCommandConfinement(this.binding.commandConfinement, bridgeContext.run.resultJson) : null;
+      // Broker-mode and disabled runs have exactly one command branch, and it is not local U1.
+      if (call.tool === "workspace_run" && confinement && confinement.mode !== "legacy") return this.#brokerWorkspaceRun(call, confinement);
       const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
       const input = parsed.data as Record<string, any>;
@@ -669,7 +683,8 @@ export class PaperclipRunnerToolAuthority {
           if (["workspace_write", "workspace_run"].includes(call.tool) && current.issue.workMode !== "standard") throw forbidden("This work mode cannot change files or run commands");
         };
         await authorize();
-        const execute = () => executeWorkspaceTool(this.binding.workspaceRoot!, call.tool, input, authorize);
+        const execute = () => executeWorkspaceTool(this.binding.workspaceRoot!, call.tool, input, authorize,
+          confinement?.mode === "legacy" ? {} : { denyGitMetadata: true, localCommands: false });
         return ["workspace_write", "workspace_run"].includes(call.tool) ? this.#bridgeMutation(call, execute) : settleRunnerBridgeRead(execute);
       }
       if (call.tool === "get_identity") {
@@ -1057,6 +1072,88 @@ export class PaperclipRunnerToolAuthority {
       case "register_deliverable": return this.#registerDeliverable(input);
       default: throw new Error("paperclip_runner_tool_not_bound");
     }
+  }
+
+  /**
+   * Broker-mode workspace_run (OSA-960). Only `{vectorId}` from the sealed
+   * catalog is accepted, and anything else is refused before any receipt or
+   * activity entry. The pending receipt and the durable operation intent
+   * commit in one run-locked transaction; the broker outcome settles both.
+   */
+  async #brokerWorkspaceRun(call: { tool: string; callId: string; arguments: unknown }, confinement: CommandConfinement) {
+    if (confinement.mode !== "broker") throw forbidden("Workspace commands are disabled for this run");
+    const runtime = this.binding.workspaceCommandBroker;
+    const policy = runtime ? currentPolicy(confinement, runtime) : null;
+    if (!runtime || !policy) throw forbidden("The sealed command policy for this run is missing or changed");
+    const parsed = BROKER_WORKSPACE_RUN_SCHEMA.safeParse(call.arguments);
+    if (!parsed.success) return { outcome: "failed", code: "runner_broker_vector_required", message: "Use only a vectorId from the advertised catalog." };
+    const vector = policy.vectors.get(parsed.data.vectorId);
+    if (!vector) return { outcome: "failed", code: "runner_broker_vector_unknown", message: "Use only a vectorId from the advertised catalog." };
+    if (!call.callId || call.callId.length > 500) throw badRequest("Use a stable bounded call ID");
+    const key = toolCallKey(call.callId);
+    const digest = toolInputDigest({ tool: call.tool, arguments: parsed.data });
+    const grantId = newGrantId();
+    let admitted: { grant: Grant } | { result: unknown };
+    try {
+      admitted = await this.db.transaction(async tx => {
+        const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+        if (context.actor.adapterConfig?.dotWorkspaceAccess !== true) throw forbidden("Dot workspace access was disabled");
+        if (context.issue.workMode !== "standard") throw forbidden("This work mode cannot change files or run commands");
+        const resultJson = record(context.run.resultJson), receipts = record(resultJson.bridgeToolReceipts);
+        const old = record(receipts[key]);
+        if (receipts[key]) {
+          if (old.digest !== digest) throw badRequest("Call ID reused with different arguments");
+          return { result: old.result ?? { outcome: "unknown", guidance: "A brokered command may have run. This call will not execute again." } };
+        }
+        if (Object.keys(receipts).length >= 1000) throw badRequest("Workspace mutation limit reached");
+        await admitOperation(tx as unknown as Db, { companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId,
+          runId: this.binding.runId, confinement, grantId, callKey: key, vectorId: vector.vectorId, vectorDigest: vector.digest });
+        receipts[key] = { digest, tool: call.tool, state: "pending", grantId };
+        await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+        const now = runtime.clock.now();
+        return { grant: { grantId, version: 1, companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId,
+          runId: this.binding.runId, callKeyDigest: key, workspaceKey: confinement.workspaceKey, workspaceGeneration: confinement.workspaceGeneration,
+          vectorId: vector.vectorId, vectorDigest: vector.digest, policyDigest: policy.digest, manifestRootDigest: policy.image.manifestRootDigest,
+          imageId: policy.image.imageId, effectiveTimeoutMs: vector.timeoutMs, notBefore: now, expiresAt: now + BROKER_BOUNDS.grantTtlMs } satisfies Grant };
+      });
+    } catch (error) {
+      if (error instanceof BrokerOperationError) return { outcome: "failed", code: error.code, message: "The brokered command was not admitted; nothing ran." };
+      throw error;
+    }
+    if ("result" in admitted) return admitted.result;
+    const authorize = async () => {
+      const current = await this.#boundContext({ tool: call.tool });
+      if (current.actor.adapterConfig?.dotWorkspaceAccess !== true || current.issue.workMode !== "standard") throw forbidden("Workspace command authority was revoked");
+      // A workspace generation bump or policy change after start is an invalidator too.
+      const bound = effectiveCommandConfinement(this.binding.commandConfinement, current.run.resultJson);
+      if (bound.mode !== "broker" || bound.workspaceGeneration !== confinement.workspaceGeneration || bound.policyDigest !== confinement.policyDigest) {
+        throw forbidden("Workspace command authority was revoked");
+      }
+      await this.binding.assertBridgeAuthority?.();
+    };
+    const result = await runBrokeredGrant({ db: this.db, channel: runtime.channel, ring: runtime.ring, clock: runtime.clock, hostId: runtime.hostId,
+      policy, pollMs: runtime.pollMs, trace: runtime.trace, authorize,
+      lockRun: tx => this.#lockAuthorizedMutationContext(tx),
+      recheck: async (tx, locked) => {
+        const context = locked as { run: typeof heartbeatRuns.$inferSelect; issue: typeof issues.$inferSelect; actor: typeof agents.$inferSelect };
+        if (context.actor.adapterConfig?.dotWorkspaceAccess !== true) throw forbidden("Dot workspace access was disabled");
+        if (context.issue.workMode !== "standard") throw forbidden("This work mode cannot run commands");
+        if (await budgetServiceInTransaction(tx).getInvocationBlock(this.binding.companyId, this.binding.agentId,
+          { issueId: this.binding.issueId, runId: this.binding.runId, admittedRecovery: true })) throw forbidden("Company or budget authority unavailable");
+        const privacy = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
+          resource: { type: "issue", companyId: this.binding.companyId, issueId: this.binding.issueId } });
+        if (!privacy.allowed) throw forbidden("The task is no longer available to this run");
+        await this.binding.assertBridgeAuthority?.(tx);
+      } }, admitted.grant);
+    await this.db.transaction(async tx => {
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("update");
+      const resultJson = record(run?.resultJson), receipts = record(resultJson.bridgeToolReceipts);
+      receipts[key] = { digest, tool: call.tool, state: "completed", grantId, result };
+      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+    });
+    await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
+      action: "runner.workspace_operation", entityType: "issue", entityId: this.binding.issueId, details: { tool: call.tool, requestFingerprint: digest, grantId, outcome: result.outcome } });
+    return result;
   }
 
   async #bridgeMutation(call: { tool: string; callId: string; arguments: unknown }, execute: () => Promise<unknown>) {
