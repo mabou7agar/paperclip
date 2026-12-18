@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 
@@ -62,6 +63,13 @@ def capture(root, approval, expected, manifest_digest, run_authorized):
     return result
 
 
+def trusted_path(path, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    require(kind(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022, 'unsafe operator path')
+
+
 def operator_capture(approval, expected):
     """For an authorized local operator only. No agent route or arbitrary commands."""
     import subprocess
@@ -70,7 +78,12 @@ def operator_capture(approval, expected):
     root = Path('/var/lib/paperclip-doctor-receipts')
 
     def digest():
-        return hashlib.sha256((base / 'state/deployed.manifest').read_bytes()).hexdigest()
+        for directory in (base.parent, base, base / 'tools', base / 'state'):
+            trusted_path(directory, directory=True)
+        trusted_path(base / 'tools/bf')
+        manifest = base / 'state/deployed.manifest'
+        trusted_path(manifest)
+        return hashlib.sha256(manifest.read_bytes()).hexdigest()
 
     def run(output):
         return subprocess.run(

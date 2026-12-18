@@ -80,7 +80,8 @@ is run by ID while the cache key uses its original configured tag.
 
 Use `doctor_receipt.operator_capture` only inside an already authorized,
 supervised Build-1 operator job after the existing admission and idle checks.
-Run under isolated Python with a trusted environment. The operator provisions
+Run under isolated Python with a trusted environment, a finite service timeout
+and process-group cleanup independent of the SSH client. The operator provisions
 `/var/lib/paperclip-doctor-receipts` as a private root-owned directory.
 Pass the SHA-256 of the immutable approval and the reviewed deployed manifest
 digest. Never derive the key from the invocation time or an agent request.
