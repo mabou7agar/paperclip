@@ -75,3 +75,18 @@ egress rules. It is not an offline network. Both dependency overlays must
 be warm. Setup takes a scoped lock and confirms both mounts before claiming
 the test. A setup failure leaves the grant unspent. The application image
 is run by ID while the cache key uses its original configured tag.
+
+### Post-install health receipts
+
+Use `doctor_receipt.operator_capture` only inside an already authorized,
+supervised Build-1 operator job after the existing admission and idle checks.
+Run under isolated Python with a trusted environment. The operator provisions
+`/var/lib/paperclip-doctor-receipts` as a private root-owned directory.
+Pass the SHA-256 of the immutable approval and the reviewed deployed manifest
+digest. Never derive the key from the invocation time or an agent request.
+
+One approval owns one directory, even after interruption. Recover by reading
+the existing receipt locally. Never retry on disconnect. Keep the raw log
+private. Verify both manifest hashes, the log digest, exit code and final
+verdict. Missing receipts, warnings and drift remain on hold for inspection.
+The receipt does not authorize an application test, release or new approval.

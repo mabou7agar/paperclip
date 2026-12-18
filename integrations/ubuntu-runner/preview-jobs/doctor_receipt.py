@@ -1,0 +1,81 @@
+"""Private receipt for an already authorized operator doctor call. No dispatch."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from admission import protected, require
+
+
+def sync_dir(folder):
+    fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish(folder, name, data):
+    temp = folder / (name + '.writing')
+    with temp.open('xb') as stream:
+        stream.write(json.dumps(data, sort_keys=True).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    temp.rename(folder / name)
+    sync_dir(folder)
+
+
+def capture(root, approval, expected, manifest_digest, run_authorized):
+    """Call once per approval. An interrupted claim is never replayed."""
+    protected(root, True)
+    for value in (approval, expected):
+        require(re.fullmatch('[0-9a-f]{64}', value), 'invalid operator digest')
+    folder = root / approval
+    folder.mkdir(mode=0o700)
+    sync_dir(root)
+    before = manifest_digest()
+    require(before == expected, 'preflight drift')
+    publish(folder, 'claim.json', dict(approval=approval, manifest=before, started=time.time_ns()))
+    output = folder / 'doctor.log'
+    with output.open('xb') as stream:
+        code = run_authorized(stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    after = manifest_digest()
+    require(re.fullmatch('[0-9a-f]{64}', after), 'invalid readback')
+    digest = hashlib.sha256()
+    last = b''
+    with output.open('rb') as stream:
+        for line in stream:
+            digest.update(line)
+            if line.strip():
+                last = line.rstrip(b'\r\n')
+    exact = last == b'doctor: all checks passed'
+    result = dict(approval=approval, before=before, after=after, finished=time.time_ns(),
+                  exitCode=code, logSha256=digest.hexdigest(),
+                  verdict='pass' if type(code) is int and code == 0 and exact and after == expected else 'hold')
+    publish(folder, 'terminal.json', result)
+    return result
+
+
+def operator_capture(approval, expected):
+    """For an authorized local operator only. No agent route or arbitrary commands."""
+    import subprocess
+    require(os.geteuid() == 0, 'operator required')
+    base = Path('/srv/buildfarm')
+    root = Path('/var/lib/paperclip-doctor-receipts')
+
+    def digest():
+        return hashlib.sha256((base / 'state/deployed.manifest').read_bytes()).hexdigest()
+
+    def run(output):
+        return subprocess.run(
+            [str(base / 'tools/bf'), 'doctor'], cwd=base, stdin=subprocess.DEVNULL,
+            stdout=output, stderr=subprocess.STDOUT, check=False,
+        ).returncode
+
+    return capture(root, approval, expected, digest, run)
