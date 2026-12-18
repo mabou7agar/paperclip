@@ -3630,7 +3630,10 @@ export function issueThreadInteractionService(
       }> = [];
       for (const row of rows) {
         if (!row.createdByAgentId) continue;
-        const groupKey = `${row.companyId}:${row.issueId}:${row.kind}:${row.createdByAgentId}`;
+        const groupKey = JSON.stringify([
+          row.companyId, row.issueId, row.kind, row.createdByAgentId,
+          row.addresseeAgentId, row.addresseeUserId,
+        ]);
         const newest = newestByGroup.get(groupKey);
         if (!newest) {
           newestByGroup.set(groupKey, row);
@@ -4179,6 +4182,9 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.kind, data.kind),
             eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+            // Parallel decisions for other recipients must stay independently answerable.
+            sql`${issueThreadInteractions.addresseeAgentId} IS NOT DISTINCT FROM ${row.addresseeAgentId}`,
+            sql`${issueThreadInteractions.addresseeUserId} IS NOT DISTINCT FROM ${row.addresseeUserId}`,
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
