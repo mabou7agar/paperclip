@@ -20,9 +20,13 @@ def sync_dir(folder):
         os.close(fd)
 
 
+def private_output(path):
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+
+
 def publish(folder, name, data):
     temp = folder / (name + '.writing')
-    with temp.open('xb') as stream:
+    with private_output(temp) as stream:
         stream.write(json.dumps(data, sort_keys=True).encode())
         stream.flush()
         os.fsync(stream.fileno())
@@ -30,7 +34,7 @@ def publish(folder, name, data):
     sync_dir(folder)
 
 
-def capture(root, approval, expected, manifest_digest, run_authorized):
+def capture(root, approval, expected, manifest_digest, run_authorized, *, binding=None):
     """Call once per approval. An interrupted claim is never replayed."""
     protected(root, True)
     for value in (approval, expected):
@@ -40,9 +44,12 @@ def capture(root, approval, expected, manifest_digest, run_authorized):
     sync_dir(root)
     before = manifest_digest()
     require(before == expected, 'preflight drift')
-    publish(folder, 'claim.json', dict(approval=approval, manifest=before, started=time.time_ns()))
+    claim = dict(approval=approval, manifest=before, started=time.time_ns())
+    if binding is not None:
+        claim['binding'] = binding
+    publish(folder, 'claim.json', claim)
     output = folder / 'doctor.log'
-    with output.open('xb') as stream:
+    with private_output(output) as stream:
         code = run_authorized(stream)
         stream.flush()
         os.fsync(stream.fileno())
@@ -59,7 +66,9 @@ def capture(root, approval, expected, manifest_digest, run_authorized):
     result = dict(approval=approval, before=before, after=after, finished=time.time_ns(),
                   exitCode=code, logSha256=digest.hexdigest(),
                   verdict='pass' if type(code) is int and code == 0 and exact and after == expected else 'hold')
-    publish(folder, 'terminal.json', result)
+    publish(folder, 'process.json', result)
+    os.link(folder / 'process.json', folder / 'terminal.json')
+    sync_dir(folder)
     return result
 
 
@@ -70,7 +79,7 @@ def trusted_path(path, directory=False):
             and not info.st_mode & 0o022, 'unsafe operator path')
 
 
-def operator_capture(approval, expected):
+def operator_capture(approval, expected, *, target=None):
     """For an authorized local operator only. No agent route or arbitrary commands."""
     import subprocess
     require(os.geteuid() == 0, 'operator required')
@@ -91,4 +100,9 @@ def operator_capture(approval, expected):
             stdout=output, stderr=subprocess.STDOUT, check=False,
         ).returncode
 
-    return capture(root, approval, expected, digest, run)
+    binding = None
+    if target is not None:
+        from doctor_recovery import bind
+        binding = bind(target)
+        require(target['approval'] == approval and target['manifest'] == expected, 'scope mismatch')
+    return capture(root, approval, expected, digest, run, binding=binding)

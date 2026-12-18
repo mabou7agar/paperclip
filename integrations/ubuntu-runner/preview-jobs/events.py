@@ -15,6 +15,15 @@ from admission import protected, require
 from handoff import handoff
 
 
+def mark_hold(job, reason):
+    try:
+        fd = os.open(job / 'hold', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, 'w') as stream:
+        stream.write(reason)
+
+
 def consume(root, send):
     inbox, jobs = root / 'inbox', root / 'jobs'
     for directory in (root, inbox, jobs):
@@ -23,7 +32,7 @@ def consume(root, send):
     for job in jobs.iterdir():
         if (re.fullmatch('[a-f0-9]{64}', job.name) and job.is_dir()
                 and not (job / 'hold').exists() and not (job / 'verified').exists()):
-            (job / 'hold').write_text('Interrupted claim')
+            mark_hold(job, 'Interrupted claim')
             held = True
     for entry in sorted(inbox.iterdir()):
         if not re.fullmatch('[a-f0-9]{64}', entry.name):
@@ -50,10 +59,11 @@ def consume(root, send):
             request = json.loads(data)
             require(type(request.get('wait_seconds', 0)) is int and
                     request.get('wait_seconds', 0) == 0, 'bad wait')
-            require(type(request['cases']) is list and request['cases'] and len(set(request['cases'])) == len(request['cases']), 'cases')
+            if request.get('kind') != 'doctor-health-v1':
+                require(type(request['cases']) is list and request['cases'] and len(set(request['cases'])) == len(request['cases']), 'cases')
             send(request)
         except Exception as error:
-            (claimed / 'hold').write_text(type(error).__name__)
+            mark_hold(claimed, type(error).__name__)
             held = True
         else:
             (claimed / 'verified').touch()

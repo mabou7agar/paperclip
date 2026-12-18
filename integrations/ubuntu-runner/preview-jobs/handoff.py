@@ -47,6 +47,9 @@ def handoff(p,ledger):
     check(hashlib.sha256(helper.read_bytes()).hexdigest()==p['helper_sha256'],'operator mismatch')
     store=Paperclip(runpy.run_path(str(helper)),p['company'],p)
     issue=str(uuid.UUID(p['issue']))
+    if p.get('kind') == 'doctor-health-v1':
+        from doctor_delivery import handoff_health
+        return handoff_health(p, ledger, store)
     program=(HERE/'png.py').read_text()+'\n'+(HERE/'evidence.py').read_text().replace('from png import verify_png','')+'''
 import base64,sys
 p=json.load(sys.stdin)

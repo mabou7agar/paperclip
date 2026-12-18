@@ -91,3 +91,40 @@ the existing receipt locally. Never retry on disconnect. Keep the raw log
 private. Verify both manifest hashes, the log digest, exit code and final
 verdict. Missing receipts, warnings and drift remain on hold for inspection.
 The receipt does not authorize an application test, release or new approval.
+
+### Automatic doctor evidence recovery
+
+After operator installation and review, pin identical admission.py, doctor_receipt.py
+and doctor_recovery.py in a dedicated root-owned /opt/paperclip/doctor on the
+runner and ship the complete receiver including doctor_delivery.py on the board.
+Use isolated Python and keep these directories root-owned and free of bytecode caches. The supervised job passes target=profile to operator_capture.
+Use a private immutable doctor-health-v1 profile with kind, company, issue,
+assignee (UUIDs), version (statusVersion), project, host, candidate (commit),
+selector (Feature class filter), approval and manifest (SHA-256), plus the
+existing pinned helper and helper_sha256 on the board. Only use approved inputs.
+
+After the supervised job exits, call doctor_delivery.on_termination(events, profile)
+on the board using the protected events directory and original approved profile.
+Use the same hook on reconciliation after confirmed termination only. The receiver reads durable process.json even if
+the terminal link was interrupted. It verifies scope, exit, project filter,
+self-test, verdict, live manifest and private log digest before using the normal
+attachment ledger. Older unbound captures stay manual. A missing result remains
+held. Resolve ambiguous delivery by checking server hashes and the ledger.
+Never resubmit the command. Attachment verification leaves the existing native
+review, session and continuation guards in charge. It grants no execution rights.
+
+An SSH or Incus disconnect alone cannot confirm termination. Use the runner
+supervisor's stopped unit and durable process receipt. If an earlier delivery
+was held, connect the subsequent confirmed result signal to
+`doctor_delivery.on_result_available(events, profile)` with the original profile.
+The supervisor must call this hook once per confirmed result signal, never on
+a timer. It allows one redelivery of evidence that verifies now, including an
+existing result previously inaccessible during a transport outage. It does
+not establish when the result first became available. Candidate and host are
+operator assertions bound to the claim. Only the manifest is measured.
+Retain the original hold and inspect the returned event key's verified marker
+and native attachment digest. A second hold requires operator inspection.
+Never delete claims, poll a missing receipt, or repeat the doctor command.
+The runner must be trusted. Install only the three named modules in its reader
+directory. The format filter follows the reviewed bf and bf-access print
+statements. Verify against the next authorized capture before relying on it.
