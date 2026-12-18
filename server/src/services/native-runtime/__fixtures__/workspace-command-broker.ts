@@ -63,6 +63,11 @@ export type FakeDockerFaults = {
   onInspect?: (count: number) => void | Promise<void>;
   waitHangs?: boolean;
   killIgnored?: boolean;
+  /** wait rejects at once while the command keeps running. */
+  waitRejectsWhileRunning?: boolean;
+  /** docker start acknowledges only after this promise settles (the command runs from the call). */
+  startAck?: Promise<void>;
+  createHangs?: boolean;
 };
 
 /** Fake Docker daemon. Inspect output is derived from the exact `docker create` argv. */
@@ -75,6 +80,7 @@ export class FakeDocker implements DockerPort {
   async create(spec: ContainerSpec) {
     this.calls.push({ op: "create", at: this.clock.now() });
     if (this.faults.createAmbiguous) throw new DockerAmbiguousError();
+    if (this.faults.createHangs) return new Promise<string>(() => {});
     if (this.faults.createRefused) throw new Error("daemon refused");
     containerCreateArgs(spec); // the real argument builder must accept the spec
     const id = randomBytes(32).toString("hex");
@@ -105,11 +111,13 @@ export class FakeDocker implements DockerPort {
     const container = this.containers.get(id)!;
     this.calls.push({ op: "start", id, at: this.clock.now() });
     container.running = true; container.startedAt = this.clock.now();
+    if (this.faults.startAck) await this.faults.startAck;
   }
 
   async wait(id: string) {
     const container = this.containers.get(id)!;
     if (this.faults.waitHangs) return new Promise<number>(() => {});
+    if (this.faults.waitRejectsWhileRunning) throw new Error("wait stream reset");
     for (;;) {
       if (container.killed) { container.running = false; container.exited = true; break; }
       if (container.startedAt !== null && this.clock.now() - container.startedAt >= (this.faults.runMs ?? 50)) {
@@ -127,7 +135,8 @@ export class FakeDocker implements DockerPort {
     if (container && !this.faults.killIgnored) container.killed = true;
   }
 
-  async logs(_id: string, capture: OutputCapture) { capture.push(this.faults.output ?? Buffer.from("hello\n")); }
+  async logs(id: string, capture: OutputCapture) { this.calls.push({ op: "logs", id, at: this.clock.now() }); return this.writeLogs(capture); }
+  private async writeLogs(capture: OutputCapture) { capture.push(this.faults.output ?? Buffer.from("hello\n")); }
 
   async remove(id: string) {
     this.calls.push({ op: "remove", id, at: this.clock.now() });

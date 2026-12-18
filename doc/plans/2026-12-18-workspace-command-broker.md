@@ -84,11 +84,16 @@ Measured with a real clock against the fake broker (not real Docker):
   token that outlives its lease. After the last inspect and the `intent_start` journal write, the
   broker checks token, grant and lease expiry, and any pending cancel, with no await between that
   check and the `docker start` call.
-- **Supervision is independent of reporting.** Once `docker start` is called, journal and send
-  failures are recorded and ignored. Lease, cancel and timeout enforcement continue. Every Docker
-  and host call is bounded by wall-clock time (`portTimeoutMs`, default 10 s). Kill is attempted
-  before journaling, and repeated each second until the command is seen to exit or `stopGraceMs`
-  (default 10 s) passes.
+- **Supervision is independent of reporting.** Lease and timeout run from the `docker start`
+  invocation, not its acknowledgement. Nothing in the supervision loop awaits Docker, a journal
+  write or a send. The `started` journal entry and report are issued without awaiting them, and
+  every awaited journal, send, Docker or host call is bounded by wall-clock time (`portTimeoutMs`,
+  default 10 s). Kill comes first after any stop decision, and is retried every second until an
+  exit is observed or `stopGraceMs` (default 10 s) passes. Logs are read only after that.
+- **A failed wait is not an exit.** Only a successful wait counts as an observed exit. A rejected
+  wait is handled as unknown liveness: stop, then verify absence, else a blocking quarantine.
+- **A create that never answers is ambiguous.** It is retained in a blocking quarantine and
+  nothing is deleted by name.
 - **Unknown liveness blocks the host.** A cgroup that is not proven empty, or a started container
   not proven gone, becomes a *blocking* quarantine. While one exists the broker refuses every new
   grant (`broker_host_liveness_unknown`) until an operator clears it. If that quarantine cannot be
@@ -97,12 +102,18 @@ Measured with a real clock against the fake broker (not real Docker):
   the control side reads only its own grant's box. No coordinator, in this process or another
   replica, can consume another grant's replies. A settled grant's box is removed; an unknown one is
   kept for reconciliation.
-- **Damaged history is never "never created".** A journal that cannot be read (other than missing),
-  a line that does not parse, or a cut-short last write marks the grant damaged. Restart recovery
-  puts it in a blocking quarantine and deletes nothing. Only a grant with no journal at all is
-  finished as never created, because the create intent is synced before any create.
-- **Admission is rechecked after queueing**, and quarantine evidence is counted at its actual size
-  on disk (journal plus record), not a fixed estimate.
+- **Damaged history is never "never created".** Each grant's ledger entry is read in isolation, so
+  one bad entry never aborts the restart sweep. An entry is damaged when any of these holds:
+  - its grant record or journal is unreadable or does not parse, apart from a missing journal;
+  - an existing journal is empty, or its last write was cut short;
+  - its lifecycle is inconsistent: an unknown event, an effect without a create intent, or a start
+    or stop without a recorded create.
+
+  Restart recovery puts a damaged grant in a blocking quarantine and deletes nothing. Only a grant
+  with no journal file at all is finished as never created, because the create intent is synced
+  before any create.
+- **Admission is rechecked after queueing**, and quarantine evidence is counted at its current size
+  on disk (record plus journal, measured when admission checks it), not a fixed estimate.
 
 ## Host-consumer matrix (U7)
 

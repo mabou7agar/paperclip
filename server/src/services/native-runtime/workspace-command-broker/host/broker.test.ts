@@ -346,7 +346,7 @@ describe("Security Reviewer blockers on ede7f4d3 (OSA-996 round 1)", () => {
       w.brokerChannel.send = async message => { if (message.envelope.type === "started") throw new Error("spool full"); return send(message); };
       const { result } = await startWith(w, { ttlMs: 2000, leaseMs: 3000 });
       expect(result.body).toMatchObject({ state: "stopped", stopReason: "lease_expired", cleanup: { status: "verified" } });
-      expect(w.docker.calls.map(call => call.op)).toEqual(["create", "start", "kill", "remove"]);
+      expect(w.docker.calls.map(call => call.op)).toEqual(["create", "start", "kill", "logs", "remove"]);
       await Promise.all(w.host.pending);
       expect(w.host.admission).toEqual({ active: 0, queued: 0 });
     });
@@ -411,3 +411,109 @@ function bind(ledger: BrokerLedger): BrokerLedger {
   return { reserve: ledger.reserve.bind(ledger), consumeToken: ledger.consumeToken.bind(ledger), journal: ledger.journal.bind(ledger),
     quarantine: ledger.quarantine.bind(ledger), quarantineUsage: ledger.quarantineUsage.bind(ledger), finish: ledger.finish.bind(ledger), unfinished: ledger.unfinished.bind(ledger) };
 }
+
+describe("Security Reviewer blockers on ff5d4a5d (OSA-996 round 2)", () => {
+  async function startWith(w: BrokerWorld, token: { ttlMs: number; leaseMs: number } = { ttlMs: 2000, leaseMs: BROKER_BOUNDS.leaseMs }) {
+    const grant = grantFor(w), control = controlFor(w);
+    await control.send(grant, "grant", { ...grant });
+    const request = await control.until("start_request", grant.grantId);
+    const lease = w.clock.now() + token.leaseMs;
+    await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + token.ttlMs, leaseExpiresAt: lease });
+    return { grant, control, lease, result: await control.until("result", grant.grantId) };
+  }
+  const never = <T>() => new Promise<T>(() => {});
+  const blockingQuarantines = async (w: BrokerWorld) => (await (await FileBrokerLedger.open(w.ledgerRoot)).quarantineUsage()).blocking;
+
+  describe("1. lease enforcement starts at the start invocation", () => {
+    it("kills at lease expiry while the start acknowledgement never arrives", async () => {
+      const w = await world({ faults: { runMs: 60_000, startAck: never() }, portTimeoutMs: 50 });
+      const { lease, result } = await startWith(w);
+      const start = w.docker.calls.find(call => call.op === "start")!, kill = w.docker.calls.find(call => call.op === "kill")!;
+      expect(kill.at).toBeGreaterThanOrEqual(lease);
+      expect(kill.at - lease).toBeLessThanOrEqual(50);
+      expect(kill.at - start.at).toBeLessThanOrEqual(BROKER_BOUNDS.leaseMs + 50);
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "lease_expired" });
+      expect(w.brokerChannel.sent.map(message => message.envelope.type)).not.toContain("started");
+    });
+
+    it("keeps enforcing and retrying kill when the started send and the started and stop journal writes never settle", async () => {
+      const w = await world({ faults: { runMs: 60_000, killIgnored: true, removeThrows: true }, portTimeoutMs: 50, stopGraceMs: 3000,
+        wrapLedger: ledger => ({ ...bind(ledger), journal: (grantId, event, at) => ["started", "stop"].includes(String(event.event)) ? never() : ledger.journal(grantId, event, at) }) });
+      const send = w.brokerChannel.send.bind(w.brokerChannel);
+      w.brokerChannel.send = message => message.envelope.type === "started" ? never() : send(message);
+      const { lease, result } = await startWith(w);
+      const kills = w.docker.calls.filter(call => call.op === "kill");
+      expect(kills[0]!.at - lease).toBeLessThanOrEqual(50);
+      expect(kills.length).toBeGreaterThanOrEqual(3);
+      for (const [index, kill] of kills.slice(1).entries()) expect(kill.at - kills[index]!.at).toBeLessThanOrEqual(1100);
+      // Liveness unknown and removal failed: ownership is retained and the host refuses new work.
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "lease_expired", cleanup: { status: "quarantined", cgroup: "present" } });
+      expect(await blockingQuarantines(w)).toBe(1);
+    });
+  });
+
+  describe("2. a failed wait is unknown liveness, not an exit", () => {
+    it("stops before reading logs and verifies absence when wait rejects while the command runs", async () => {
+      const w = await world({ faults: { runMs: 60_000, waitRejectsWhileRunning: true }, stopGraceMs: 2000 });
+      const { result } = await startWith(w);
+      const ops = w.docker.calls.map(call => call.op);
+      expect(ops.indexOf("kill")).toBeGreaterThan(-1);
+      expect(ops.indexOf("kill")).toBeLessThan(ops.indexOf("logs"));
+      expect(result.body).toMatchObject({ state: "wait_failed", stopReason: "wait_failed", exitCode: null, cleanup: { status: "verified" } });
+      expect(await blockingQuarantines(w)).toBe(0);
+    });
+
+    it("blocks the host when wait rejects and removal fails", async () => {
+      const w = await world({ faults: { runMs: 60_000, waitRejectsWhileRunning: true, removeThrows: true }, stopGraceMs: 2000 });
+      const { result } = await startWith(w);
+      expect(result.body).toMatchObject({ state: "wait_failed", cleanup: { status: "quarantined", cgroup: "present" } });
+      expect(await blockingQuarantines(w)).toBe(1);
+      const next = grantFor(w), control = controlFor(w);
+      await control.send(next, "grant", { ...next });
+      expect((await control.until("rejected", next.grantId)).body.code).toBe("broker_host_liveness_unknown");
+    });
+  });
+
+  it("treats a create that never answers as ambiguous and retains it", async () => {
+    const w = await world({ faults: { createHangs: true }, portTimeoutMs: 50 });
+    const grant = grantFor(w), control = controlFor(w);
+    await control.send(grant, "grant", { ...grant });
+    expect((await control.until("result", grant.grantId)).body).toMatchObject({ state: "setup_failed", stopReason: "broker_create_ambiguous", cleanup: { status: "quarantined" } });
+    expect(w.docker.calls.filter(call => call.op === "remove")).toEqual([]);
+    expect(await blockingQuarantines(w)).toBe(1);
+  });
+
+  describe("3. recovery isolates and never finishes uncertain history", () => {
+    it("continues past a truncated grant record and quarantines an empty journal and a start without create", async () => {
+      const w = await world();
+      // A real unfinished operation with a recorded container.
+      const live = grantFor(w), control = controlFor(w);
+      await control.send(live, "grant", { ...live });
+      const request = await control.until("start_request", live.grantId);
+      const ledger = await FileBrokerLedger.open(w.ledgerRoot);
+      const make = async (grantRecord: string | null, journal: string | null) => {
+        const grantId = newGrantId();
+        if (grantRecord === null) await ledger.reserve(grantId, "company-a"); else await writeFile(path.join(w.ledgerRoot, "grants", grantId), grantRecord);
+        if (journal !== null) await writeFile(path.join(w.ledgerRoot, "journal", `${grantId}.jsonl`), journal);
+        return grantId;
+      };
+      const truncatedGrant = await make('{"companyId":"comp', `${JSON.stringify({ event: "intent_create", at: 1 })}\n`);
+      const emptyJournal = await make(null, "");
+      const startWithoutCreate = await make(null, `${JSON.stringify({ event: "started", at: 1 })}\n`);
+      const restarted = new BrokerHost({ hostId: "host-1", channel: w.brokerChannel, ring: w.brokerRing, ledger: await FileBrokerLedger.open(w.ledgerRoot),
+        docker: w.docker, probe: w.probe, clock: w.clock, policy: { digest: w.policy.digest, pins: { ...w.policy.image }, vectors: w.policy.vectors },
+        seccompFile: "/s.json", scratchRoot: w.ledgerRoot });
+      const outcomes = await restarted.recover();
+      expect(outcomes).toEqual(expect.arrayContaining([
+        { grantId: live.grantId, outcome: "verified" },
+        { grantId: truncatedGrant, outcome: "quarantined" },
+        { grantId: emptyJournal, outcome: "quarantined" },
+        { grantId: startWithoutCreate, outcome: "quarantined" },
+      ]));
+      expect(w.docker.calls.filter(call => call.op === "remove").map(call => call.id)).toEqual([String(request.body.containerId)]);
+      expect(await blockingQuarantines(w)).toBe(3);
+      // A second sweep finishes nothing uncertain.
+      expect((await restarted.recover()).filter(outcome => outcome.outcome !== "quarantined")).toEqual([]);
+    });
+  });
+});
