@@ -1189,6 +1189,11 @@ export function createPostgresRunDispatchAdapter(
           resultJson: {
             ...parseObject(run.resultJson),
             stopReason: decision.errorCode,
+            ...(providerDispatchNotStarted && decision.errorCode === "issue_interaction_changed" &&
+              run.contextSnapshot?.wakeReason === "interaction_pending"
+              ? { preDispatchInteractionChange: { version: 1, providerWorkStarted: false, runId: run.id,
+                  interactionId: run.contextSnapshot.interactionId } }
+              : {}),
             ...(providerDispatchNotStarted && decision.errorCode === "issue_waiting_for_response"
               ? { preDispatchResponseWait: { version: 1, providerWorkStarted: false } }
               : {}),
