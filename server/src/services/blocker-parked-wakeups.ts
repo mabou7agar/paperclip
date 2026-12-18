@@ -17,8 +17,9 @@
  * unresolved, so the assignee may read the hand-off, answer, re-plan or
  * escalate, but the task is not checked out.
  */
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { and, eq, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
+import { agentWakeupRequests, issueRelations, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 
 export const ISSUE_BLOCKER_PARKED_WAKE_REASON = "issue_blocker_parked";
 export const ISSUE_BLOCKER_PARKED_WAKE_SOURCE = "issue.blocker_parked";
@@ -68,9 +69,34 @@ async function readParkedBlocker(db: Db, input: { companyId: string; blockerIssu
  * held by the parked task's own assignee is skipped: that agent already knows
  * the task's state.
  */
-export async function listBlockerParkedWakeups(db: Db, input: { companyId: string; blockerIssueId: string }): Promise<BlockerParkedWakeup[]> {
+export async function listBlockerParkedWakeups(db: Db, input: { companyId: string; blockerIssueId: string; sourceRunId?: string | null }): Promise<BlockerParkedWakeup[]> {
   const blocker = await readParkedBlocker(db, input);
   if (!blocker) return [];
+  // A worker can ask its lead a question and then park the task. The direct
+  // wake may still be deferred behind that worker. Let it own the answer;
+  // unrelated waiters and later runs must still get their parked notification.
+  const question = issueThreadInteractions;
+  const wake = agentWakeupRequests;
+  const sourceRunId = input.sourceRunId?.trim();
+  const directDelivery = sourceRunId && isUuidLike(sourceRunId) ? db.select({ id: question.id })
+    .from(question)
+    .innerJoin(wake, and(
+      eq(wake.companyId, question.companyId),
+      eq(wake.agentId, question.addresseeAgentId),
+      eq(wake.idempotencyKey, sql`'interaction-pending:' || ${question.id}::text`),
+    ))
+    .where(and(
+      eq(question.companyId, input.companyId),
+      eq(question.issueId, blocker.id),
+      eq(question.sourceRunId, sourceRunId),
+      eq(question.addresseeAgentId, issues.assigneeAgentId),
+      eq(question.kind, "ask_user_questions"),
+      eq(question.status, "pending"),
+      eq(question.continuationPolicy, "wake_assignee"),
+      isNull(question.dismissedAt),
+      isNull(wake.finishedAt),
+      inArray(wake.status, ["deferred_issue_execution", "queued", "claimed"]),
+    )) : null;
   const waiters = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId })
     .from(issueRelations)
     .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
@@ -79,6 +105,7 @@ export async function listBlockerParkedWakeups(db: Db, input: { companyId: strin
       eq(issueRelations.type, "blocks"),
       eq(issueRelations.issueId, blocker.id),
       ne(issues.id, blocker.id),
+      directDelivery ? notExists(directDelivery) : undefined,
       inArray(issues.status, WAKEABLE_WAITER_STATUSES),
       isNull(issues.hiddenAt),
       isNull(issues.conversationAgentId),

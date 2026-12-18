@@ -2499,6 +2499,7 @@ export async function commitNativeStatusDecision(input: {
           const owed = await listBlockerParkedWakeups(savepoint as unknown as Db, {
             companyId: input.companyId,
             blockerIssueId: input.issueId,
+            sourceRunId: input.runId,
           });
           const enqueued: NativeMaterializedStatusEffect[] = [];
           for (const parked of owed) {

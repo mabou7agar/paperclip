@@ -28,6 +28,7 @@ const mockIssueService = vi.hoisted(() => ({
   getCommentCursor: vi.fn(),
   getRelationSummaries: vi.fn(),
   update: vi.fn(),
+  assertCheckoutOwner: vi.fn(async () => ({ adoptedFromRunId: null })),
   getDependencyReadiness: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
   getWakeableParentAfterChildCompletion: vi.fn(),
@@ -41,7 +42,7 @@ vi.mock("../services/index.js", () => ({
   accessService: () => ({
     canUser: vi.fn(),
     decide: vi.fn(async (input: { action: string }) => ({
-      allowed: input.action === "issue:read" || input.action === "project:read",
+      allowed: input.action === "issue:mutate" || input.action === "issue:read" || input.action === "project:read",
       action: input.action,
       reason: "allow_test_read",
       explanation: "The fixture actor can read the task.",
@@ -68,6 +69,7 @@ vi.mock("../services/index.js", () => ({
   }),
   heartbeatService: () => ({
     wakeup: mockWakeup,
+    getRun: vi.fn(async () => null),
     reportRunActivity: vi.fn(async () => undefined),
   }),
   getIssueContinuationSummaryDocument: vi.fn(async () => null),
@@ -129,9 +131,13 @@ vi.mock("../services/blocker-parked-wakeups.js", async () => ({
   listBlockerParkedWakeups: mockListBlockerParkedWakeups,
 }));
 
-async function createApp() {
+async function createApp(runId?: string) {
   const emptyRows: unknown[] = [];
   const whereResult = {
+    // The cross-issue influence check locks the actor's own run.
+    for: vi.fn(async () => runId ? [{
+      id: runId, companyId: "company-1", agentId: "agent-1", contextSnapshot: { issueId: "issue-1" },
+    }] : []),
     limit: vi.fn(async () => emptyRows),
     then: async (resolve: (rows: unknown[]) => unknown) => resolve(emptyRows),
   };
@@ -142,7 +148,7 @@ async function createApp() {
     select: vi.fn(() => ({
       from: vi.fn(() => query),
     })),
-    transaction: async (callback: (tx: Record<string, never>) => Promise<unknown>) => callback({}),
+    transaction: async (callback: (tx: unknown) => Promise<unknown>): Promise<unknown> => callback(routeDb),
   };
   const [{ issueRoutes }, { errorHandler }] = await Promise.all([
     vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
@@ -151,7 +157,7 @@ async function createApp() {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as any).actor = {
+    (req as any).actor = runId ? { type: "agent", agentId: "agent-1", companyId: "company-1", runId } : {
       type: "board",
       userId: "local-board",
       companyIds: ["company-1"],
@@ -277,6 +283,17 @@ describe("issue dependency wakeups in issue routes", () => {
       mockIssueService.getDependencyReadiness.mockResolvedValue({
         issueId: "issue-1", blockerIssueIds: ["issue-9"], unresolvedBlockerIssueIds: ["issue-9"], unresolvedBlockerCount: 1,
         pendingFinalizeBlockerIssueIds: [], allBlockersDone: false, isDependencyReady: false,
+      });
+    });
+
+    it("passes the parking worker run to the waiter lookup", async () => {
+      const runId = "aefbe0c8-a566-4126-bd83-0d50dcdbe3c9";
+      mockIssueService.getById.mockResolvedValue(blocker("in_progress"));
+      mockIssueService.update.mockResolvedValue(blocker("blocked"));
+      const res = await request(await createApp(runId)).patch("/api/issues/issue-1").send({ status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockListBlockerParkedWakeups).toHaveBeenCalledWith(expect.anything(), {
+        companyId: "company-1", blockerIssueId: "issue-1", sourceRunId: runId,
       });
     });
 

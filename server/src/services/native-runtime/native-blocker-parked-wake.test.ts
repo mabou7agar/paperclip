@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueRelations, issues,
+  agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueRelations, issues, issueThreadInteractions,
   nativeRunFinalizations, nativeRunResults, statusDecisionEffects, workAssessments, type Db,
 } from "@paperclipai/db";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "./status-arbiter.js";
-import { issueBlockerParkedWakeKey } from "../blocker-parked-wakeups.js";
+import { issueBlockerParkedWakeKey, listBlockerParkedWakeups } from "../blocker-parked-wakeups.js";
 
 // When set, the waiter lookup fails inside the database, as a broken query would.
 const lookupFailure = vi.hoisted(() => ({ enabled: false }));
@@ -70,8 +70,56 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native status commit of a p
     const wakes = () => db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_blocker_parked")));
     const blocker = async () => (await db.select().from(issues).where(eq(issues.id, blockerId)))[0]!;
-    return { companyId, blockerId, waiterId, waiterAgentId, commit, wakes, blocker };
+    return { companyId, blockerId, waiterId, waiterAgentId, workerId, runId, commit, wakes, blocker };
   }
+
+  it.each([
+    ["deferred_issue_execution", "pending", true, 0],
+    ["queued", "pending", true, 0],
+    ["claimed", "pending", true, 0],
+    ["cancelled", "pending", true, 1],
+    ["queued", "answered", true, 1],
+    ["queued", "pending", false, 1],
+  ] as const)("routes once for %s question %s from current run %s", async (status, questionStatus, sameRun, count) => {
+    const f = await seed();
+    const otherRun = randomUUID();
+    if (!sameRun) await db.insert(heartbeatRuns).values({
+      id: otherRun, companyId: f.companyId, agentId: f.workerId, status: "succeeded", invocationSource: "automation",
+    });
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId: f.companyId, issueId: f.blockerId, sourceRunId: sameRun ? f.runId : otherRun,
+      createdByAgentId: f.workerId, addresseeAgentId: f.waiterAgentId, kind: "ask_user_questions",
+      status: questionStatus, continuationPolicy: "wake_assignee", payload: { version: 1, questions: [] },
+    }).returning();
+    await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: f.waiterAgentId, source: "automation", status,
+      idempotencyKey: `interaction-pending:${card.id}`, payload: { issueId: f.blockerId, interactionId: card.id },
+    });
+    await f.commit();
+    expect((await f.blocker()).status).toBe("blocked");
+    expect(await f.wakes()).toHaveLength(count);
+  });
+
+  it("keeps a different waiter and ignores invalid source run IDs", async () => {
+    const f = await seed();
+    const { companyId, blockerId, runId, waiterAgentId } = f;
+    const other = randomUUID(), otherIssue = randomUUID();
+    await db.insert(agents).values({ id: other, companyId, name: "Independent lead", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: otherIssue, companyId, title: "Other waiter", status: "blocked", assigneeAgentId: other });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: otherIssue, type: "blocks" });
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId: blockerId, sourceRunId: runId, createdByAgentId: f.workerId,
+      addresseeAgentId: waiterAgentId, kind: "ask_user_questions", payload: { version: 1, questions: [] },
+    }).returning();
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId: waiterAgentId, source: "automation", status: "queued",
+      idempotencyKey: `interaction-pending:${card.id}`, payload: { issueId: blockerId, interactionId: card.id },
+    });
+    await f.commit();
+    expect((await f.wakes()).map(w => w.agentId)).toEqual([other]);
+    const remaining = await listBlockerParkedWakeups(db, { companyId, blockerIssueId: blockerId, sourceRunId: "bad-id" });
+    expect(remaining.map(w => w.agentId)).toEqual([waiterAgentId]);
+  });
 
   it("wakes the assignee waiting on the task once per blocked transition", async () => {
     const f = await seed();

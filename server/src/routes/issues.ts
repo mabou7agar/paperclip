@@ -16846,7 +16846,7 @@ export function issueRoutes(
         // A task parked as blocked, by anyone, tells the assignees waiting on it, once per transition.
         if (existing.status !== "blocked" && issue.status === "blocked") {
           // The status change already committed; a failed lookup must not fail it.
-          const parkedWakeups = await listBlockerParkedWakeups(db, { companyId: issue.companyId, blockerIssueId: issue.id })
+          const parkedWakeups = await listBlockerParkedWakeups(db, { companyId: issue.companyId, blockerIssueId: issue.id, sourceRunId: actor.actorType === "agent" ? actor.runId : undefined })
             .catch((err) => { logger.warn({ err, issueId: issue.id }, "failed to list waiters of a parked blocker"); return []; });
           for (const parked of parkedWakeups) {
             addWakeup(parked.agentId, { ...parked.wakeup, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId });
@@ -20510,7 +20510,7 @@ export function issueRoutes(
         }
 
         if (issueBeforeCommentDecision.status !== "blocked" && currentIssue.status === "blocked") {
-          const parkedWakeups = await listBlockerParkedWakeups(db, { companyId: currentIssue.companyId, blockerIssueId: currentIssue.id })
+          const parkedWakeups = await listBlockerParkedWakeups(db, { companyId: currentIssue.companyId, blockerIssueId: currentIssue.id, sourceRunId: actor.actorType === "agent" ? actor.runId : undefined })
             .catch((err) => { logger.warn({ err, issueId: currentIssue.id }, "failed to list waiters of a parked blocker"); return []; });
           for (const parked of parkedWakeups) {
             addWakeup(parked.agentId, { ...parked.wakeup, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId });
