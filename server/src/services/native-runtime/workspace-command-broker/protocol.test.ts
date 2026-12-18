@@ -57,6 +57,26 @@ describe("broker message authentication (X03, U-D2)", () => {
   });
 });
 
+describe("per-grant reply boxes (X03 round 1)", () => {
+  it("never lets one grant's reader consume another grant's replies", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "broker-spool-"));
+    await mkdir(path.join(root, "to-broker")); await mkdir(path.join(root, "to-control"));
+    const brokerSide = SpoolChannel.broker(root), controlSide = SpoolChannel.control(root);
+    const brokerSigner = keyRing({ signer: { generation: 1, privateKeyPem: broker.privateKeyPem }, verifiers: [] });
+    const reply = (id: string, seq: number) => signMessage(brokerSigner, { type: "result", direction: "broker_to_control", issuer: "paperclip-broker:host-1",
+      audience: CONTROL_ISSUER, companyId: "c", runId: "r", grantId: id, seq, issuedAt: 1000, body: { grantId: id } });
+    const a = newGrantId(), b = newGrantId();
+    await brokerSide.send(reply(a, 1)); await brokerSide.send(reply(b, 1)); await brokerSide.send(reply(a, 2));
+    const forA = await controlSide.receive(a);
+    expect(forA.map(message => (message as { envelope: { grantId: string } }).envelope.grantId)).toEqual([a, a]);
+    expect((await controlSide.receive(b)).map(message => (message as { envelope: { grantId: string } }).envelope.grantId)).toEqual([b]);
+    await expect(controlSide.receive()).rejects.toThrow("broker_spool_grant_required");
+    await expect(controlSide.receive("../to-broker")).rejects.toThrow("broker_spool_grant_invalid");
+    await controlSide.release(a);
+    expect(await readdir(path.join(root, "to-control"))).toEqual([b]);
+  });
+});
+
 describe("output bounds (X05, proposal test 15)", () => {
   it("bounds combined streams at capture and again after encoding", () => {
     const capture = new OutputCapture(24000);

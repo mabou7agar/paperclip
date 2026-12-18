@@ -246,11 +246,12 @@ describePostgres("broker-mode workspace commands through the run authority", () 
   }, 60_000);
 
   it.each(invalidators)("%s racing the fence waits for start_authorized, then stops the started command", async (_name, invalidate, options) => {
-    const seeded = await seed(options), w = await brokerWorld({ faults: { runMs: 60_000 } });
+    // Real clock: the fence is held for 300 ms of wall time, which must stay inside the start token's 2 s life.
+    const seeded = await seed(options), w = await brokerWorld({ clock: systemBrokerClock, faults: { runMs: 60_000 } });
     const confinement = await bindBroker(seeded, w);
     const trace: string[] = [];
     let invalidation: Promise<unknown> | null = null;
-    const authority = authorityFor(seeded, { commandConfinement: confinement, workspaceCommandBroker: runtimeFor(w, { trace: async event => {
+    const authority = authorityFor(seeded, { commandConfinement: confinement, workspaceCommandBroker: runtimeFor(w, { pollMs: 20, trace: async event => {
       trace.push(event);
       if (event !== "fence:start_authorized") return;
       invalidation = invalidate(seeded).then(() => trace.push("invalidator:committed"));
@@ -258,12 +259,27 @@ describePostgres("broker-mode workspace commands through the run authority", () 
       await new Promise(resolve => setTimeout(resolve, 300));
       trace.push("fence:committing");
     } }) });
-    const result = await pumpHost(w, authority.execute({ tool: "workspace_run", callId: "f1", arguments: { vectorId: "hello" } }));
+    const result = await pumpHost(w, authority.execute({ tool: "workspace_run", callId: "f1", arguments: { vectorId: "hello" } }), 10);
     await invalidation;
     expect(trace.indexOf("fence:committing")).toBeLessThan(trace.indexOf("invalidator:committed"));
     expect(w.docker.started()).toBe(1);
     expect(result).toMatchObject({ outcome: "completed", state: "stopped", cleanup: "verified" });
     expect(["cancelled", "lease_expired"]).toContain((result as { stopReason: string }).stopReason);
+  }, 60_000);
+
+  it("keeps two companies' replies apart on one shared spool while one queues behind the other (X03 round 1)", async () => {
+    const w = await brokerWorld({ spool: true });
+    const first = await seed(), second = await seed();
+    const [a, b] = await Promise.all([bindBroker(first, w), bindBroker(second, w)]);
+    const runA = authorityFor(first, { commandConfinement: a, workspaceCommandBroker: runtimeFor(w) });
+    const runB = authorityFor(second, { commandConfinement: b, workspaceCommandBroker: runtimeFor(w) });
+    const results = await pumpHost(w, Promise.all([
+      runA.execute({ tool: "workspace_run", callId: "a", arguments: { vectorId: "hello" } }),
+      runB.execute({ tool: "workspace_run", callId: "b", arguments: { vectorId: "hello" } }),
+    ]));
+    expect(results).toEqual([expect.objectContaining({ outcome: "completed", state: "exited" }), expect.objectContaining({ outcome: "completed", state: "exited" })]);
+    expect(w.docker.started()).toBe(2);
+    for (const seeded of [first, second]) expect((await operationsFor(seeded.runId)).map(row => row.state)).toEqual(["torn_down"]);
   }, 60_000);
 
   it("refuses a result or start for another company's grant (cross-company substitution)", async () => {

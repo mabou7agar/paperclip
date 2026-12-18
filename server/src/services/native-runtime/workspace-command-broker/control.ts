@@ -54,7 +54,10 @@ export async function runBrokeredGrant(deps: BrokerControlDeps, grant: Grant): P
   }
   try {
     await transitionOperation(db, grant.grantId, "published", { leaseExpiresAt: new Date(grant.expiresAt) });
-    return await follow(deps, grant, audience, send);
+    const outcome = await follow(deps, grant, audience, send);
+    // A settled grant's reply box is dropped; an unknown one keeps it for reconciliation.
+    if (outcome.outcome !== "unknown") await deps.channel.release?.(grant.grantId).catch(() => {});
+    return outcome;
   } catch {
     await transitionOperation(db, grant.grantId, "unknown").catch(() => {});
     return { outcome: "unknown", grantId: grant.grantId, code: "broker_settlement_uncertain", guidance: UNKNOWN_GUIDANCE };
@@ -69,7 +72,7 @@ async function follow(deps: BrokerControlDeps, grant: Grant, audience: string, s
   let started = false, cancelled = false, nextRenewal = 0;
   const cancel = async (reason: string) => { if (!cancelled) { cancelled = true; await send("cancel", { reason }); } };
   while (clock.now() < deadline) {
-    for (const raw of await deps.channel.receive()) {
+    for (const raw of await deps.channel.receive(grant.grantId)) {
       let envelope: Envelope;
       try {
         envelope = verifyMessage(deps.ring, raw, { direction: "broker_to_control", issuer: audience, audience: CONTROL_ISSUER, now: clock.now() });

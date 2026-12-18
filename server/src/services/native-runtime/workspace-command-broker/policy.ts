@@ -32,7 +32,8 @@ export const BROKER_BOUNDS = Object.freeze({
   quarantineBytes: 256 * 1024 * 1024,
   rootFsRefusePercent: 85,
   grantTtlMs: 15_000,
-  startTokenTtlMs: 5_000,
+  // Shorter than the lease, so a valid token never outlives the lease it starts under.
+  startTokenTtlMs: 2_000,
   leaseMs: 3_000,
 });
 

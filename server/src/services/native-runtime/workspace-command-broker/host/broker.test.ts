@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { brokerWorld, keyPair, ManualClock, SECCOMP_JSON, type BrokerWorld, type FakeDockerFaults } from "../../__fixtures__/workspace-command-broker.js";
 import { BROKER_BOUNDS } from "../policy.js";
 import { BROKER_ISSUER_PREFIX, CONTROL_ISSUER, keyRing, newGrantId, signMessage, verifyMessage, type Envelope, type Grant, type KeyRing } from "../protocol.js";
 import { containerCreateArgs, effectiveConfigMismatches, mountsReferencing } from "./container.js";
-import { FileBrokerLedger } from "./ledger.js";
+import { FileBrokerLedger, type BrokerLedger } from "./ledger.js";
 import { BrokerHost } from "./broker.js";
 
 const worlds: BrokerWorld[] = [];
@@ -111,7 +112,7 @@ describe("broker admission before create (proposal tests 1, X02)", () => {
     expect((await control.until("rejected", first.grantId)).body.code).toBe("broker_disk_pressure");
     w.probe.diskPercent = 10;
     const ledger = await FileBrokerLedger.open(w.ledgerRoot);
-    for (let i = 0; i < BROKER_BOUNDS.quarantineOperations; i++) await ledger.quarantine(newGrantId(), { reason: "test", bytes: 1, containerId: null });
+    for (let i = 0; i < BROKER_BOUNDS.quarantineOperations; i++) await ledger.quarantine(newGrantId(), { reason: "test", containerId: null, blocksHost: false });
     const second = grantFor(w);
     await control.send(second, "grant", { ...second });
     expect((await control.until("rejected", second.grantId)).body.code).toBe("broker_quarantine_capacity");
@@ -164,7 +165,7 @@ describe("broker start and lifecycle (X02, X06, X07, proposal tests 9-14)", () =
     await control.send(grant, "grant", { ...grant });
     const request = await control.until("start_request", grant.grantId);
     await control.send(grant, "cancel", { reason: "revoked" });
-    await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 5000, leaseExpiresAt: w.clock.now() + 3000 });
+    await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 2000, leaseExpiresAt: w.clock.now() + 3000 });
     expect((await control.until("result", grant.grantId)).body).toMatchObject({ state: "stopped", stopReason: "cancelled" });
     expect(w.docker.started()).toBe(0);
     const ledger = await FileBrokerLedger.open(w.ledgerRoot);
@@ -173,7 +174,7 @@ describe("broker start and lifecycle (X02, X06, X07, proposal tests 9-14)", () =
     const control2 = controlFor(w);
     await control2.send(again, "grant", { ...again });
     const request2 = await control2.until("start_request", again.grantId);
-    await control2.send(again, "start_token", { containerId: request2.body.containerId, tokenId: "f".repeat(32), expiresAt: w.clock.now() + 5000, leaseExpiresAt: w.clock.now() + 3000 });
+    await control2.send(again, "start_token", { containerId: request2.body.containerId, tokenId: "f".repeat(32), expiresAt: w.clock.now() + 2000, leaseExpiresAt: w.clock.now() + 3000 });
     expect((await control2.until("result", again.grantId)).body).toMatchObject({ state: "stopped", stopReason: "start_token_reused" });
     expect(w.docker.started()).toBe(0);
   });
@@ -211,7 +212,7 @@ describe("broker start and lifecycle (X02, X06, X07, proposal tests 9-14)", () =
     await control.send(grant, "grant", { ...grant });
     const request = await control.until("start_request", grant.grantId);
     const lease = name === "timeout" ? w.clock.now() + 60_000 : w.clock.now() + BROKER_BOUNDS.leaseMs;
-    await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 5000, leaseExpiresAt: lease });
+    await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 2000, leaseExpiresAt: lease });
     const started = await control.until("started", grant.grantId);
     const result = await control.until("result", grant.grantId);
     expect(result.body).toMatchObject({ state: "stopped", stopReason: reason, cleanup: { status: "verified" } });
@@ -252,7 +253,7 @@ describe("broker start and lifecycle (X02, X06, X07, proposal tests 9-14)", () =
       await control.send(grant, "grant", { ...grant });
       const request = await control.until("start_request", grant.grantId);
       if (fault === "mount") w.probe.lingeringMounts.add(String(request.body.containerId)); else w.probe.unknownCgroup = true;
-      await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 5000, leaseExpiresAt: w.clock.now() + 3000 });
+      await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 2000, leaseExpiresAt: w.clock.now() + 3000 });
       const result = await control.until("result", grant.grantId);
       expect(result.body.cleanup).toMatchObject({ status: "quarantined", [fault === "mount" ? "mounts" : "cgroup"]: fault === "mount" ? "present" : "unknown" });
       expect((await (await FileBrokerLedger.open(w.ledgerRoot)).quarantineUsage()).operations).toBe(1);
@@ -294,3 +295,119 @@ describe("container definition (O4)", () => {
     expect(() => mountsReferencing("", "short")).toThrow("broker_container_id_invalid");
   });
 });
+
+describe("Security Reviewer blockers on ede7f4d3 (OSA-996 round 1)", () => {
+  /** Runs to the start_request, then sends a token whose expiry and lease the caller chooses. */
+  async function startWith(w: BrokerWorld, token: { ttlMs: number; leaseMs: number }) {
+    const grant = grantFor(w), control = controlFor(w);
+    await control.send(grant, "grant", { ...grant });
+    const request = await control.until("start_request", grant.grantId);
+    await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32),
+      expiresAt: w.clock.now() + token.ttlMs, leaseExpiresAt: w.clock.now() + token.leaseMs });
+    return { grant, control, result: await control.until("result", grant.grantId) };
+  }
+
+  describe("1. start is gated immediately before docker start", () => {
+    it("refuses when time elapses past token expiry during the final inspect", async () => {
+      let w!: BrokerWorld;
+      w = await world({ faults: { onInspect: count => { if (count === 2) (w.clock as ManualClock).advance(BROKER_BOUNDS.startTokenTtlMs + 1); } } });
+      const { result } = await startWith(w, { ttlMs: BROKER_BOUNDS.startTokenTtlMs, leaseMs: BROKER_BOUNDS.leaseMs });
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "start_token_expired", cleanup: { status: "verified" } });
+      expect(w.docker.started()).toBe(0);
+    });
+
+    it("refuses a valid token whose lease is shorter than the token, and a lease that ends during the final inspect", async () => {
+      const w = await world();
+      const { result } = await startWith(w, { ttlMs: 2000, leaseMs: 1000 });
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "start_token_outlives_lease" });
+      let v!: BrokerWorld;
+      v = await world({ faults: { onInspect: count => { if (count === 2) (v.clock as ManualClock).advance(1500); } } });
+      const second = await startWith(v, { ttlMs: 1000, leaseMs: 1000 });
+      expect(second.result.body).toMatchObject({ state: "stopped", stopReason: "start_token_expired" });
+      expect(w.docker.started() + v.docker.started()).toBe(0);
+    });
+
+    it("refuses when a cancel arrives during the final inspect", async () => {
+      let w!: BrokerWorld, grant!: Grant, control!: ReturnType<typeof controlFor>;
+      w = await world({ faults: { onInspect: async count => { if (count === 2) { await control.send(grant, "cancel", { reason: "revoked" }); await w.host.tick(); } } } });
+      grant = grantFor(w); control = controlFor(w);
+      await control.send(grant, "grant", { ...grant });
+      const request = await control.until("start_request", grant.grantId);
+      await control.send(grant, "start_token", { containerId: request.body.containerId, tokenId: "e".repeat(32), expiresAt: w.clock.now() + 2000, leaseExpiresAt: w.clock.now() + 3000 });
+      expect((await control.until("result", grant.grantId)).body).toMatchObject({ state: "stopped", stopReason: "cancelled" });
+      expect(w.docker.started()).toBe(0);
+    });
+  });
+
+  describe("2. supervision does not depend on reporting", () => {
+    it("still enforces the lease and tears down when the started report fails", async () => {
+      const w = await world({ faults: { runMs: 60_000 } });
+      const send = w.brokerChannel.send.bind(w.brokerChannel);
+      w.brokerChannel.send = async message => { if (message.envelope.type === "started") throw new Error("spool full"); return send(message); };
+      const { result } = await startWith(w, { ttlMs: 2000, leaseMs: 3000 });
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "lease_expired", cleanup: { status: "verified" } });
+      expect(w.docker.calls.map(call => call.op)).toEqual(["create", "start", "kill", "remove"]);
+      await Promise.all(w.host.pending);
+      expect(w.host.admission).toEqual({ active: 0, queued: 0 });
+    });
+
+    it("kills and tears down when the started and stop journal writes fail", async () => {
+      const w = await world({ faults: { runMs: 60_000 }, wrapLedger: ledger => ({ ...bind(ledger),
+        journal: async (grantId, event, at) => { if (["started", "stop"].includes(String(event.event))) throw new Error("disk"); return ledger.journal(grantId, event, at); } }) });
+      const { result } = await startWith(w, { ttlMs: 2000, leaseMs: 3000 });
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "lease_expired", cleanup: { status: "verified" } });
+      expect(w.docker.calls.filter(call => call.op === "kill")).toHaveLength(1);
+    });
+
+    it("bounds an unresponsive wait, and blocks the host when the command cannot be shown gone", async () => {
+      const w = await world({ faults: { waitHangs: true, killIgnored: true, removeThrows: true }, stopGraceMs: 3000 });
+      const { result } = await startWith(w, { ttlMs: 2000, leaseMs: 3000 });
+      expect(result.body).toMatchObject({ state: "stopped", stopReason: "lease_expired", cleanup: { status: "quarantined", cgroup: "present" } });
+      expect(w.docker.calls.filter(call => call.op === "kill").length).toBeGreaterThan(1);
+      expect((await (await FileBrokerLedger.open(w.ledgerRoot)).quarantineUsage()).blocking).toBe(1);
+      const next = grantFor(w), control = controlFor(w);
+      await control.send(next, "grant", { ...next });
+      expect((await control.until("rejected", next.grantId)).body.code).toBe("broker_host_liveness_unknown");
+      expect(w.docker.created()).toBe(1);
+    });
+
+    it("blocks the host in memory when a blocking quarantine cannot be recorded", async () => {
+      const w = await world({ faults: { waitHangs: true, killIgnored: true, removeThrows: true }, stopGraceMs: 3000,
+        wrapLedger: ledger => ({ ...bind(ledger), quarantine: async () => { throw new Error("disk"); } }) });
+      await startWith(w, { ttlMs: 2000, leaseMs: 3000 });
+      expect(w.host.hostBlocked).toMatch(/^broker_quarantine_unrecorded:/);
+    });
+  });
+
+  describe("4. recovery never reads damage as never-created", () => {
+    async function reserved(w: BrokerWorld, journal: string | "directory" | null) {
+      const ledger = await FileBrokerLedger.open(w.ledgerRoot), grantId = newGrantId();
+      await ledger.reserve(grantId, "company-a");
+      const file = path.join(w.ledgerRoot, "journal", `${grantId}.jsonl`);
+      if (journal === "directory") await mkdir(file); else if (journal !== null) await writeFile(file, journal);
+      return grantId;
+    }
+    it("quarantines an unreadable journal, a corrupt create history and a cut-short write, and finishes only a truly empty one", async () => {
+      const w = await world();
+      const unreadable = await reserved(w, "directory");
+      const corrupt = await reserved(w, `${JSON.stringify({ event: "intent_create", at: 1 })}\nnot json\n`);
+      const cutShort = await reserved(w, `${JSON.stringify({ event: "intent_create", at: 1 })}\n{"event":"created","containerId":"ab`);
+      const empty = await reserved(w, null);
+      const outcomes = await w.host.recover();
+      expect(outcomes).toEqual(expect.arrayContaining([
+        { grantId: unreadable, outcome: "quarantined" }, { grantId: corrupt, outcome: "quarantined" },
+        { grantId: cutShort, outcome: "quarantined" }, { grantId: empty, outcome: "finished" }]));
+      expect(w.docker.calls).toEqual([]);
+      const usage = await (await FileBrokerLedger.open(w.ledgerRoot)).quarantineUsage();
+      expect(usage).toMatchObject({ operations: 3, blocking: 3 });
+      expect(usage.bytes).toBeGreaterThan(0);
+      expect((await w.host.recover()).filter(outcome => outcome.outcome !== "quarantined")).toEqual([]);
+    });
+  });
+});
+
+/** Copies a ledger's methods so a test can override one of them. */
+function bind(ledger: BrokerLedger): BrokerLedger {
+  return { reserve: ledger.reserve.bind(ledger), consumeToken: ledger.consumeToken.bind(ledger), journal: ledger.journal.bind(ledger),
+    quarantine: ledger.quarantine.bind(ledger), quarantineUsage: ledger.quarantineUsage.bind(ledger), finish: ledger.finish.bind(ledger), unfinished: ledger.unfinished.bind(ledger) };
+}

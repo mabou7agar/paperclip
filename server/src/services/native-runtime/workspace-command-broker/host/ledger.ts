@@ -4,7 +4,13 @@ import path from "node:path";
 import { GRANT_ID } from "../protocol.js";
 
 export type JournalEvent = Record<string, unknown> & { event: string; at: number };
-export type LedgerEntry = { grantId: string; companyId: string; events: JournalEvent[]; finished: boolean; quarantined: boolean };
+/**
+ * `damaged` means the history cannot be trusted: the journal or grant record
+ * was unreadable, a line did not parse, or the last write was cut short. A
+ * damaged history is never read as "never created".
+ */
+export type LedgerEntry = { grantId: string; companyId: string | null; events: JournalEvent[]; finished: boolean; quarantined: boolean; damaged: boolean };
+export type QuarantineEvidence = { reason: string; containerId: string | null; blocksHost: boolean };
 
 /**
  * Root-owned broker ledger. Grant reservation and start-token use are
@@ -16,8 +22,9 @@ export interface BrokerLedger {
   reserve(grantId: string, companyId: string): Promise<boolean>;
   consumeToken(grantId: string, tokenId: string): Promise<boolean>;
   journal(grantId: string, event: Omit<JournalEvent, "at">, at: number): Promise<void>;
-  quarantine(grantId: string, evidence: { reason: string; bytes: number; containerId: string | null }): Promise<void>;
-  quarantineUsage(): Promise<{ operations: number; bytes: number }>;
+  /** Retains evidence; `blocksHost` marks unknown command liveness, which refuses all new admissions until cleared. */
+  quarantine(grantId: string, evidence: QuarantineEvidence): Promise<void>;
+  quarantineUsage(): Promise<{ operations: number; bytes: number; blocking: number }>;
   finish(grantId: string): Promise<void>;
   unfinished(): Promise<LedgerEntry[]>;
 }
@@ -60,18 +67,24 @@ export class FileBrokerLedger implements BrokerLedger {
     try { await handle.write(`${JSON.stringify({ ...event, at })}\n`); await handle.sync(); } finally { await handle.close(); }
   }
 
-  async quarantine(grantId: string, evidence: { reason: string; bytes: number; containerId: string | null }) {
+  async quarantine(grantId: string, evidence: QuarantineEvidence) {
     assertGrant(grantId);
-    await exclusive(path.join(this.root, "quarantine", grantId), JSON.stringify(evidence));
+    // Evidence is the retained journal plus this record; count what is actually kept.
+    const journalBytes = await fs.stat(path.join(this.root, "journal", `${grantId}.jsonl`)).then(stat => stat.size, () => 0);
+    const record = JSON.stringify({ ...evidence, bytes: journalBytes });
+    await exclusive(path.join(this.root, "quarantine", grantId), JSON.stringify({ ...evidence, bytes: journalBytes + Buffer.byteLength(record) }));
   }
 
   async quarantineUsage() {
-    let operations = 0, bytes = 0;
+    let operations = 0, bytes = 0, blocking = 0;
     for (const name of await fs.readdir(path.join(this.root, "quarantine"))) {
       operations++;
-      bytes += Number(JSON.parse(await fs.readFile(path.join(this.root, "quarantine", name), "utf8")).bytes) || 0;
+      // An unreadable record counts as blocking: its liveness evidence is unknown.
+      const record = await fs.readFile(path.join(this.root, "quarantine", name), "utf8").then(text => JSON.parse(text) as Record<string, unknown>, () => null);
+      bytes += Number(record?.bytes) || 0;
+      if (!record || record.blocksHost !== false) blocking++;
     }
-    return { operations, bytes };
+    return { operations, bytes, blocking };
   }
 
   async finish(grantId: string) { assertGrant(grantId); await exclusive(path.join(this.root, "finished", grantId), ""); }
@@ -82,10 +95,24 @@ export class FileBrokerLedger implements BrokerLedger {
     const quarantined = new Set(await fs.readdir(path.join(this.root, "quarantine")));
     for (const grantId of await fs.readdir(path.join(this.root, "grants"))) {
       if (!GRANT_ID.test(grantId) || finished.has(grantId)) continue;
-      const { companyId } = JSON.parse(await fs.readFile(path.join(this.root, "grants", grantId), "utf8"));
-      const text = await fs.readFile(path.join(this.root, "journal", `${grantId}.jsonl`), "utf8").catch(() => "");
-      const events = text.split("\n").filter(Boolean).flatMap(line => { try { return [JSON.parse(line) as JournalEvent]; } catch { return []; } });
-      entries.push({ grantId, companyId, events, finished: false, quarantined: quarantined.has(grantId) });
+      let damaged = false;
+      const companyId = await fs.readFile(path.join(this.root, "grants", grantId), "utf8")
+        .then(text => String(JSON.parse(text).companyId), () => { damaged = true; return null; });
+      // Only a missing journal means nothing was journaled; any other read failure is damage.
+      const text = await fs.readFile(path.join(this.root, "journal", `${grantId}.jsonl`), "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") damaged = true;
+        return "";
+      });
+      if (text && !text.endsWith("\n")) damaged = true;
+      const events: JournalEvent[] = [];
+      for (const line of text.split("\n").filter(Boolean)) {
+        try {
+          const event = JSON.parse(line) as JournalEvent;
+          if (!event || typeof event.event !== "string") throw new Error("event");
+          events.push(event);
+        } catch { damaged = true; }
+      }
+      entries.push({ grantId, companyId, events, finished: false, quarantined: quarantined.has(grantId), damaged });
     }
     return entries;
   }

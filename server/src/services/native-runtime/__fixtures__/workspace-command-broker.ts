@@ -2,14 +2,15 @@ import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { memoryChannelPair, type BrokerChannel } from "../workspace-command-broker/channel.js";
+import { mkdir } from "node:fs/promises";
+import { memoryChannelPair, SpoolChannel, type BrokerChannel } from "../workspace-command-broker/channel.js";
 import type { BrokerClock } from "../workspace-command-broker/clock.js";
 import { containerCreateArgs, type ContainerSpec } from "../workspace-command-broker/host/container.js";
 import { BrokerHost, DockerAmbiguousError, type DockerPort, type HostProbe } from "../workspace-command-broker/host/broker.js";
-import { FileBrokerLedger } from "../workspace-command-broker/host/ledger.js";
+import { FileBrokerLedger, type BrokerLedger } from "../workspace-command-broker/host/ledger.js";
 import type { OutputCapture } from "../workspace-command-broker/output.js";
 import { BROKER_COMMAND_ENV, manifestRootDigest, parseBrokerPolicy, type SealedBrokerPolicy } from "../workspace-command-broker/policy.js";
-import { keyRing, type KeyRing } from "../workspace-command-broker/protocol.js";
+import { keyRing, type KeyRing, type SignedMessage } from "../workspace-command-broker/protocol.js";
 
 /** Synthetic fixtures only: no real image, key, workspace data or Docker. */
 export const SECCOMP_JSON = JSON.stringify({ defaultAction: "SCMP_ACT_ERRNO", syscalls: [] });
@@ -58,6 +59,10 @@ export type FakeDockerFaults = {
   runMs?: number;
   exitCode?: number;
   output?: Buffer;
+  /** Called on each inspect with its 1-based count; may advance time or deliver messages. */
+  onInspect?: (count: number) => void | Promise<void>;
+  waitHangs?: boolean;
+  killIgnored?: boolean;
 };
 
 /** Fake Docker daemon. Inspect output is derived from the exact `docker create` argv. */
@@ -81,6 +86,7 @@ export class FakeDocker implements DockerPort {
     const container = this.containers.get(id);
     if (!container) return null;
     this.inspections++;
+    await this.faults.onInspect?.(this.inspections);
     const { spec } = container;
     const inspect: Record<string, any> = {
       Image: spec.pins.imageId, AppArmorProfile: spec.pins.apparmorProfile, Mounts: [],
@@ -103,6 +109,7 @@ export class FakeDocker implements DockerPort {
 
   async wait(id: string) {
     const container = this.containers.get(id)!;
+    if (this.faults.waitHangs) return new Promise<number>(() => {});
     for (;;) {
       if (container.killed) { container.running = false; container.exited = true; break; }
       if (container.startedAt !== null && this.clock.now() - container.startedAt >= (this.faults.runMs ?? 50)) {
@@ -117,7 +124,7 @@ export class FakeDocker implements DockerPort {
   async kill(id: string) {
     this.calls.push({ op: "kill", id, at: this.clock.now() });
     const container = this.containers.get(id);
-    if (container) container.killed = true;
+    if (container && !this.faults.killIgnored) container.killed = true;
   }
 
   async logs(_id: string, capture: OutputCapture) { capture.push(this.faults.output ?? Buffer.from("hello\n")); }
@@ -145,8 +152,8 @@ export class FakeProbe implements HostProbe {
 
 export type BrokerWorld = {
   clock: BrokerClock;
-  control: BrokerChannel & { sent: unknown[] };
-  brokerChannel: BrokerChannel & { sent: unknown[] };
+  control: BrokerChannel & { sent: SignedMessage[] };
+  brokerChannel: BrokerChannel & { sent: SignedMessage[] };
   controlRing: KeyRing;
   brokerRing: KeyRing;
   policy: SealedBrokerPolicy;
@@ -157,18 +164,32 @@ export type BrokerWorld = {
   keys: { control: ReturnType<typeof keyPair>; broker: ReturnType<typeof keyPair> };
 };
 
-export async function brokerWorld(options: { clock?: BrokerClock; faults?: FakeDockerFaults; vectors?: Array<{ vectorId: string; argv: string[]; timeoutMs: number }> } = {}): Promise<BrokerWorld> {
+export async function brokerWorld(options: { clock?: BrokerClock; faults?: FakeDockerFaults; vectors?: Array<{ vectorId: string; argv: string[]; timeoutMs: number }>;
+  spool?: boolean; wrapLedger?: (ledger: BrokerLedger) => BrokerLedger; portTimeoutMs?: number; stopGraceMs?: number } = {}): Promise<BrokerWorld> {
   const clock = options.clock ?? new ManualClock();
   const keys = { control: keyPair(), broker: keyPair() };
   const policy = sealedPolicy(policyDocument({ brokerPublicKeyPem: keys.broker.publicKeyPem, vectors: options.vectors }));
-  const { control, broker } = memoryChannelPair();
+  let { control, broker } = memoryChannelPair();
+  if (options.spool) {
+    const root = await mkdtemp(path.join(tmpdir(), "broker-spool-"));
+    await mkdir(path.join(root, "to-broker")); await mkdir(path.join(root, "to-control"));
+    // The same spool directory serves every grant, as on a real host; `sent` is kept for assertions.
+    const withSent = (channel: BrokerChannel) => {
+      const sent: SignedMessage[] = [];
+      return { sent, send: async (message: SignedMessage) => { sent.push(message); await channel.send(message); },
+        receive: (grantId?: string) => channel.receive(grantId), release: (grantId: string) => channel.release!(grantId) };
+    };
+    control = withSent(SpoolChannel.control(root)); broker = withSent(SpoolChannel.broker(root));
+  }
   const controlRing = keyRing({ signer: { generation: 1, privateKeyPem: keys.control.privateKeyPem }, verifiers: [{ generation: 1, publicKeyPem: keys.broker.publicKeyPem }] });
   const brokerRing = keyRing({ signer: { generation: 1, privateKeyPem: keys.broker.privateKeyPem }, verifiers: [{ generation: 1, publicKeyPem: keys.control.publicKeyPem }] });
   const docker = new FakeDocker(clock, options.faults);
   const probe = new FakeProbe(docker);
   const ledgerRoot = await mkdtemp(path.join(tmpdir(), "broker-ledger-"));
-  const host = new BrokerHost({ hostId: "host-1", channel: broker, ring: brokerRing, ledger: await FileBrokerLedger.open(ledgerRoot), docker, probe, clock,
-    policy: { digest: policy.digest, pins: { ...policy.image }, vectors: policy.vectors }, seccompFile: "/etc/paperclip/broker/seccomp.json", scratchRoot: ledgerRoot, pollMs: 10 });
+  const ledger = await FileBrokerLedger.open(ledgerRoot);
+  const host = new BrokerHost({ hostId: "host-1", channel: broker, ring: brokerRing, ledger: options.wrapLedger ? options.wrapLedger(ledger) : ledger, docker, probe, clock,
+    policy: { digest: policy.digest, pins: { ...policy.image }, vectors: policy.vectors }, seccompFile: "/etc/paperclip/broker/seccomp.json", scratchRoot: ledgerRoot, pollMs: 10,
+    portTimeoutMs: options.portTimeoutMs, stopGraceMs: options.stopGraceMs });
   return { clock, control, brokerChannel: broker, controlRing, brokerRing, policy, docker, probe, ledgerRoot, host, keys };
 }
 

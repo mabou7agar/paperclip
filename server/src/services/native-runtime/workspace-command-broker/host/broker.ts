@@ -5,7 +5,7 @@ import { OutputCapture } from "../output.js";
 import { BROKER_BOUNDS } from "../policy.js";
 import { BROKER_ISSUER_PREFIX, CONTROL_ISSUER, parseGrant, SequenceGuard, signMessage, verifyMessage, type Envelope, type Grant, type KeyRing } from "../protocol.js";
 import { effectiveConfigMismatches, type ContainerSpec, type ImagePins } from "./container.js";
-import type { BrokerLedger } from "./ledger.js";
+import type { BrokerLedger, JournalEvent } from "./ledger.js";
 
 /** The only Docker operations the broker uses. Every call names a recorded 64-hex container ID; nothing is removed by name. */
 export interface DockerPort {
@@ -46,6 +46,10 @@ export type BrokerHostOptions = {
   seccompFile: string;
   scratchRoot: string;
   pollMs?: number;
+  /** Wall-clock bound on each Docker or host call, so an unresponsive daemon cannot hold supervision forever. */
+  portTimeoutMs?: number;
+  /** After a stop, how long (broker clock) to wait for the command to exit before liveness is unknown. */
+  stopGraceMs?: number;
 };
 
 export type CleanupStatus = { status: "verified" | "quarantined"; container: string; cgroup: string; mounts: string; reason?: string };
@@ -100,6 +104,8 @@ export class BrokerHost {
   readonly #handlers = new Map<string, Promise<void>>();
   readonly #outboundSeq = new Map<string, number>();
   readonly #audience: string;
+  /** In-memory last resort when a blocking quarantine could not be recorded durably. */
+  #hostBlocked: string | null = null;
 
   constructor(options: BrokerHostOptions) {
     this.#options = options;
@@ -108,6 +114,7 @@ export class BrokerHost {
 
   get admission() { return { active: this.#gate.active, queued: this.#gate.queued }; }
   get pending() { return [...this.#handlers.values()]; }
+  get hostBlocked() { return this.#hostBlocked; }
 
   /** Receive and route one batch. Unauthenticated, misdirected or replayed messages have no effect. */
   async tick() {
@@ -121,6 +128,8 @@ export class BrokerHost {
       if (envelope.type === "grant") {
         if (this.#handlers.has(envelope.grantId)) continue;
         const handler = this.#runGrant(envelope).catch(async () => {
+          // An escaped failure leaves command liveness unknown: refuse all new work until an operator clears it.
+          this.#hostBlocked ??= `broker_handler_failed:${envelope.grantId}`;
           await ledger.journal(envelope.grantId, { event: "handler_failed" }, clock.now()).catch(() => {});
         }).finally(() => { this.#handlers.delete(envelope.grantId); this.#mailboxes.delete(envelope.grantId); });
         this.#handlers.set(envelope.grantId, handler);
@@ -151,13 +160,39 @@ export class BrokerHost {
   }
 
   async #reject(grant: Pick<Grant, "grantId" | "companyId" | "runId">, code: string) {
-    await this.#options.ledger.journal(grant.grantId, { event: "rejected", code }, this.#options.clock.now());
-    await this.#send(grant, "rejected", { code });
-    await this.#options.ledger.finish(grant.grantId);
+    await this.#journal(grant.grantId, { event: "rejected", code });
+    await this.#report(grant, "rejected", { code });
+    await this.#options.ledger.finish(grant.grantId).catch(() => {});
+  }
+
+  /** Reporting never controls supervision: journal and send failures are recorded and ignored. */
+  async #journal(grantId: string, event: Omit<JournalEvent, "at">) {
+    try { await this.#options.ledger.journal(grantId, event, this.#options.clock.now()); return true; } catch { return false; }
+  }
+  async #report(grant: Pick<Grant, "grantId" | "companyId" | "runId">, type: string, body: Record<string, unknown>) {
+    try { await this.#send(grant, type, body); return true; } catch { return false; }
+  }
+
+  /** Bounds one Docker or host call by wall-clock time. A timeout or throw yields `fallback`. */
+  async #bounded<T>(call: () => Promise<T>, fallback: T): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<T>(resolve => { timer = setTimeout(() => resolve(fallback), this.#options.portTimeoutMs ?? 10_000); });
+    try { return await Promise.race([call().catch(() => fallback), timeout]); } finally { clearTimeout(timer); }
+  }
+
+  /** Admission refusals that depend on host state; rechecked after queueing. */
+  async #hostRefusal() {
+    const { ledger, probe } = this.#options;
+    if (this.#hostBlocked) return "broker_host_liveness_unknown";
+    const usage = await ledger.quarantineUsage().catch(() => null);
+    if (!usage || usage.blocking > 0) return "broker_host_liveness_unknown";
+    if (usage.operations >= BROKER_BOUNDS.quarantineOperations || usage.bytes >= BROKER_BOUNDS.quarantineBytes) return "broker_quarantine_capacity";
+    if (await this.#bounded(() => probe.rootFsUsedPercent(), 100) >= BROKER_BOUNDS.rootFsRefusePercent) return "broker_disk_pressure";
+    return null;
   }
 
   async #runGrant(envelope: Envelope) {
-    const { clock, ledger, policy, probe } = this.#options;
+    const { clock, ledger, policy } = this.#options;
     this.#mailboxes.set(envelope.grantId, []);
     let grant: Grant;
     try { grant = parseGrant(envelope); } catch { return; }
@@ -171,65 +206,96 @@ export class BrokerHost {
     if (grant.policyDigest !== policy.digest) return this.#reject(grant, "broker_policy_mismatch");
     if (grant.manifestRootDigest !== policy.pins.manifestRootDigest || grant.imageId !== policy.pins.imageId) return this.#reject(grant, "broker_image_pin_mismatch");
     if (grant.effectiveTimeoutMs !== vector.timeoutMs) return this.#reject(grant, "broker_timeout_mismatch");
-    if (await probe.rootFsUsedPercent() >= BROKER_BOUNDS.rootFsRefusePercent) return this.#reject(grant, "broker_disk_pressure");
-    const usage = await ledger.quarantineUsage();
-    if (usage.operations >= BROKER_BOUNDS.quarantineOperations || usage.bytes >= BROKER_BOUNDS.quarantineBytes) return this.#reject(grant, "broker_quarantine_capacity");
+    const refusal = await this.#hostRefusal();
+    if (refusal) return this.#reject(grant, refusal);
     try {
       await this.#gate.acquire(grant.grantId, grant.companyId, Math.min(clock.now() + BROKER_BOUNDS.queueWaitMs, grant.expiresAt), clock, this.#options.pollMs ?? 20);
     } catch (error) { return this.#reject(grant, error instanceof Error ? error.message : "broker_admission_refused"); }
-    try { await this.#execute(grant, vector); } finally { this.#gate.release(grant.grantId); }
+    try {
+      // Host state can change while queued.
+      const late = await this.#hostRefusal();
+      if (late) return await this.#reject(grant, late);
+      if (clock.now() >= grant.expiresAt) return await this.#reject(grant, "broker_grant_expired");
+      await this.#execute(grant, vector);
+    } finally { this.#gate.release(grant.grantId); }
   }
 
   async #execute(grant: Grant, vector: SealedVector) {
     const { clock, ledger, docker, policy } = this.#options;
-    if (clock.now() >= grant.expiresAt) return this.#reject(grant, "broker_grant_expired");
     const spec: ContainerSpec = { grantId: grant.grantId, cidfile: path.join(this.#options.scratchRoot, `${grant.grantId}.cid`),
       seccompFile: this.#options.seccompFile, argv: vector.argv, cwd: vector.cwd, pins: policy.pins };
-    await ledger.journal(grant.grantId, { event: "intent_create" }, clock.now());
+    // The create intent must be durable before any external effect; without it, nothing is created.
+    try { await ledger.journal(grant.grantId, { event: "intent_create" }, clock.now()); } catch {
+      return this.#reject(grant, "broker_journal_unavailable");
+    }
     let containerId: string;
     try {
       containerId = await docker.create(spec);
       if (!/^[a-f0-9]{64}$/.test(containerId)) throw new DockerAmbiguousError("broker_cidfile_invalid");
     } catch (error) {
       if (error instanceof DockerAmbiguousError) {
-        await this.#quarantine(grant, null, "broker_create_ambiguous");
+        await this.#quarantine(grant, null, "broker_create_ambiguous", true);
         return this.#result(grant, { state: "setup_failed", containerId: null, stopReason: "broker_create_ambiguous",
           cleanup: { status: "quarantined", container: "unknown", cgroup: "unknown", mounts: "unknown", reason: "broker_create_ambiguous" } });
       }
-      await ledger.journal(grant.grantId, { event: "create_refused" }, clock.now());
+      await this.#journal(grant.grantId, { event: "create_refused" });
       return this.#result(grant, { state: "setup_failed", containerId: null, stopReason: "broker_create_failed",
         cleanup: { status: "verified", container: "absent", cgroup: "absent", mounts: "absent" } });
     }
-    await ledger.journal(grant.grantId, { event: "created", containerId }, clock.now());
+    try { return await this.#runCreated(grant, vector, containerId); } catch {
+      // Anything unexpected after create: stop, remove by recorded ID, verify, else quarantine.
+      return this.#stopAndCollect(grant, containerId, "broker_internal_failure", true, null);
+    }
+  }
+
+  async #runCreated(grant: Grant, vector: SealedVector, containerId: string) {
+    const { clock, ledger, docker, policy } = this.#options;
+    await this.#journal(grant.grantId, { event: "created", containerId });
     const expected = { grantId: grant.grantId, argv: vector.argv, cwd: vector.cwd };
-    const verifyConfig = async () => effectiveConfigMismatches(await docker.inspect(containerId), policy.pins, expected);
-    let mismatches = await verifyConfig().catch(() => ["inspect_failed"]);
+    const verifyConfig = () => this.#bounded(async () => effectiveConfigMismatches(await docker.inspect(containerId), policy.pins, expected), ["inspect_failed"]);
+    let mismatches = await verifyConfig();
     if (mismatches.length) return this.#stopBeforeStart(grant, containerId, `broker_effective_config_mismatch:${mismatches.join(",")}`, "setup_failed");
 
-    await this.#send(grant, "start_request", { containerId });
+    // Without a delivered start request no token can arrive; the grant then expires and is torn down.
+    await this.#report(grant, "start_request", { containerId });
     const decision = await this.#next(grant.grantId, envelope => envelope.type === "cancel"
       || (envelope.type === "start_token" && envelope.body.containerId === containerId), grant.expiresAt);
     if (!decision) return this.#stopBeforeStart(grant, containerId, "grant_expired", "stopped");
     if (decision.type === "cancel") return this.#stopBeforeStart(grant, containerId, "cancelled", "stopped");
     const token = decision.body as { tokenId?: unknown; expiresAt?: unknown; leaseExpiresAt?: unknown };
-    if (typeof token.tokenId !== "string" || typeof token.expiresAt !== "number" || typeof token.leaseExpiresAt !== "number"
-      || clock.now() >= token.expiresAt || clock.now() >= grant.expiresAt) return this.#stopBeforeStart(grant, containerId, "start_token_expired", "stopped");
+    if (typeof token.tokenId !== "string" || typeof token.expiresAt !== "number" || typeof token.leaseExpiresAt !== "number") {
+      return this.#stopBeforeStart(grant, containerId, "start_token_invalid", "stopped");
+    }
+    if (token.expiresAt > token.leaseExpiresAt) return this.#stopBeforeStart(grant, containerId, "start_token_outlives_lease", "stopped");
     if (!await ledger.consumeToken(grant.grantId, token.tokenId)) return this.#stopBeforeStart(grant, containerId, "start_token_reused", "stopped");
     // X06: verify the image ID and effective configuration again immediately before every start.
-    mismatches = await verifyConfig().catch(() => ["inspect_failed"]);
+    mismatches = await verifyConfig();
     if (mismatches.length) return this.#stopBeforeStart(grant, containerId, `broker_effective_config_mismatch:${mismatches.join(",")}`, "setup_failed");
-
-    await ledger.journal(grant.grantId, { event: "intent_start", tokenId: token.tokenId }, clock.now());
-    try { await docker.start(containerId); } catch {
-      return this.#stopBeforeStart(grant, containerId, "broker_start_failed", "setup_failed");
+    if (!await this.#journal(grant.grantId, { event: "intent_start", tokenId: token.tokenId })) {
+      return this.#stopBeforeStart(grant, containerId, "broker_journal_unavailable", "setup_failed");
     }
+    // Final gate with no await between it and start: token, grant and lease all unexpired, no pending cancel.
+    const now = clock.now();
+    const gate = now >= token.expiresAt ? "start_token_expired" : now >= grant.expiresAt ? "grant_expired"
+      : now >= token.leaseExpiresAt ? "lease_expired"
+      : (this.#mailboxes.get(grant.grantId) ?? []).some(message => message.type === "cancel") ? "cancelled" : null;
+    if (gate) return this.#stopBeforeStart(grant, containerId, gate, "stopped");
+    const startCall = docker.start(containerId);
+    // From here the command may be running: supervision owns it whatever start, reporting or journaling do.
     const startedAt = clock.now();
-    await ledger.journal(grant.grantId, { event: "started" }, startedAt);
-    await this.#send(grant, "started", { containerId, tokenId: token.tokenId });
+    const startOk = await this.#bounded(() => startCall.then(() => true), false);
+    if (!startOk) return this.#stopAndCollect(grant, containerId, "broker_start_failed", true, startedAt);
+    await this.#journal(grant.grantId, { event: "started" });
+    await this.#report(grant, "started", { containerId, tokenId: token.tokenId });
+    return this.#supervise(grant, containerId, startedAt, token.leaseExpiresAt);
+  }
 
-    let leaseExpiresAt = token.leaseExpiresAt, stopReason: string | null = null, waitDone = false;
+  /** Lease, cancel and timeout enforcement. Never depends on reporting succeeding. */
+  async #supervise(grant: Grant, containerId: string, startedAt: number, initialLease: number) {
+    const { clock, docker } = this.#options;
+    let leaseExpiresAt = initialLease, stopReason: string | null = null, waitDone = false;
     let exitCode: number | null = null, waitFailed = false;
-    const waiting = docker.wait(containerId).then(code => { exitCode = code; }, () => { waitFailed = true; }).finally(() => { waitDone = true; });
+    void docker.wait(containerId).then(code => { exitCode = code; }, () => { waitFailed = true; }).finally(() => { waitDone = true; });
     while (!waitDone) {
       for (const message of (this.#mailboxes.get(grant.grantId) ?? []).splice(0)) {
         if (message.type === "lease" && typeof message.body.leaseExpiresAt === "number") leaseExpiresAt = Math.max(leaseExpiresAt, message.body.leaseExpiresAt);
@@ -238,79 +304,109 @@ export class BrokerHost {
       const now = clock.now();
       if (now >= leaseExpiresAt) stopReason ??= "lease_expired";
       if (now - startedAt >= grant.effectiveTimeoutMs) stopReason ??= "timeout";
-      if (stopReason) {
-        await ledger.journal(grant.grantId, { event: "stop", reason: stopReason }, now);
-        await docker.kill(containerId).catch(() => {});
-        break;
-      }
+      if (stopReason) break;
       await clock.sleep(this.#options.pollMs ?? 20);
     }
-    await waiting;
+    if (!waitDone) return this.#stopAndCollect(grant, containerId, stopReason!, false, startedAt, () => waitDone, () => ({ exitCode, waitFailed }));
+    return this.#collect(grant, containerId, { stopReason: null, exitCode, waitFailed, livenessUnknown: false });
+  }
+
+  /**
+   * Stop by recorded ID with a bounded wait. Kill is attempted before any
+   * journaling. If the command is not seen to exit within the grace period,
+   * liveness is unknown; teardown still runs and decides whether the host blocks.
+   */
+  async #stopAndCollect(grant: Grant, containerId: string, reason: string, unexpected: boolean, startedAt: number | null,
+    exited: () => boolean = () => false, status: () => { exitCode: number | null; waitFailed: boolean } = () => ({ exitCode: null, waitFailed: false })) {
+    const { clock, docker } = this.#options;
+    await this.#bounded(() => docker.kill(containerId), undefined);
+    await this.#journal(grant.grantId, { event: "stop", reason });
+    const deadline = clock.now() + (this.#options.stopGraceMs ?? 10_000);
+    let lastKill = clock.now();
+    while (!exited() && clock.now() < deadline) {
+      await clock.sleep(this.#options.pollMs ?? 20);
+      if (clock.now() - lastKill >= 1_000) { lastKill = clock.now(); await this.#bounded(() => docker.kill(containerId), undefined); }
+    }
+    const seenExit = exited();
+    const { exitCode, waitFailed } = status();
+    return this.#collect(grant, containerId, { stopReason: reason, exitCode, waitFailed: waitFailed || (unexpected && startedAt !== null && !seenExit),
+      livenessUnknown: !seenExit && startedAt !== null });
+  }
+
+  async #collect(grant: Grant, containerId: string, input: { stopReason: string | null; exitCode: number | null; waitFailed: boolean; livenessUnknown: boolean }) {
     const capture = new OutputCapture();
-    await docker.logs(containerId, capture).catch(() => {});
+    await this.#bounded(() => this.#options.docker.logs(containerId, capture), undefined);
     const output = capture.finish();
-    await ledger.journal(grant.grantId, { event: waitFailed ? "wait_failed" : "exited", exitCode, stopReason }, clock.now());
-    const cleanup = await this.#teardown(grant, containerId);
-    return this.#result(grant, { state: waitFailed ? "wait_failed" : stopReason ? "stopped" : "exited", containerId,
-      exitCode: waitFailed ? null : exitCode, stopReason, ...output, cleanup });
+    await this.#journal(grant.grantId, { event: input.waitFailed ? "wait_failed" : "exited", exitCode: input.exitCode, stopReason: input.stopReason, livenessUnknown: input.livenessUnknown });
+    const cleanup = await this.#teardown(grant, containerId, true);
+    return this.#result(grant, { state: input.waitFailed ? "wait_failed" : input.stopReason ? "stopped" : "exited", containerId,
+      exitCode: input.waitFailed ? null : input.exitCode, stopReason: input.stopReason, ...output, cleanup });
   }
 
   async #stopBeforeStart(grant: Grant, containerId: string, reason: string, state: "stopped" | "setup_failed") {
-    await this.#options.ledger.journal(grant.grantId, { event: "not_started", reason }, this.#options.clock.now());
-    const cleanup = await this.#teardown(grant, containerId);
+    await this.#journal(grant.grantId, { event: "not_started", reason });
+    const cleanup = await this.#teardown(grant, containerId, false);
     return this.#result(grant, { state, containerId, stopReason: reason, cleanup });
   }
 
   /** Remove by recorded ID, then require authoritative absence of each owned resource. */
-  async #teardown(grant: Grant, containerId: string): Promise<CleanupStatus> {
-    const { docker, probe, ledger, clock } = this.#options;
-    await ledger.journal(grant.grantId, { event: "intent_remove", containerId }, clock.now());
-    let echoed: string | null = null;
-    try { echoed = await docker.remove(containerId); } catch { /* checked below */ }
-    const container = await docker.inspect(containerId).then(found => found === null ? "absent" : "present", () => "unknown");
-    const cgroup = await probe.cgroupProcesses(containerId).then(count => count === 0 ? "absent" : count === null ? "unknown" : "present", () => "unknown");
-    const mounts = await probe.mountsReferencing(containerId).then(count => count === 0 ? "absent" : count === null ? "unknown" : "present", () => "unknown");
+  async #teardown(grant: Pick<Grant, "grantId">, containerId: string, mayHaveRun: boolean): Promise<CleanupStatus> {
+    const { docker, probe } = this.#options;
+    await this.#journal(grant.grantId, { event: "intent_remove", containerId });
+    const echoed = await this.#bounded(() => docker.remove(containerId), null as string | null);
+    const container = await this.#bounded(() => docker.inspect(containerId).then(found => found === null ? "absent" : "present"), "unknown");
+    const cgroup = await this.#bounded(() => probe.cgroupProcesses(containerId).then(count => count === 0 ? "absent" : count === null ? "unknown" : "present"), "unknown");
+    const mounts = await this.#bounded(() => probe.mountsReferencing(containerId).then(count => count === 0 ? "absent" : count === null ? "unknown" : "present"), "unknown");
     const verified = echoed === containerId && container === "absent" && cgroup === "absent" && mounts === "absent";
-    await ledger.journal(grant.grantId, { event: "teardown", container, cgroup, mounts, echoed: echoed === containerId }, clock.now());
+    await this.#journal(grant.grantId, { event: "teardown", container, cgroup, mounts, echoed: echoed === containerId });
     if (verified) return { status: "verified", container, cgroup, mounts };
     const reason = echoed !== containerId ? "broker_remove_unconfirmed" : `broker_resource_not_absent:${[container !== "absent" && "container", cgroup !== "absent" && "cgroup", mounts !== "absent" && "mounts"].filter(Boolean).join(",")}`;
-    await this.#quarantine(grant, containerId, reason);
+    // Processes may still run if the cgroup is not proven empty, or a started container is not proven gone.
+    const blocksHost = cgroup !== "absent" || (mayHaveRun && container !== "absent");
+    await this.#quarantine(grant, containerId, reason, blocksHost);
     return { status: "quarantined", container, cgroup, mounts, reason };
   }
 
-  async #quarantine(grant: Pick<Grant, "grantId">, containerId: string | null, reason: string) {
-    // Evidence is the journal itself; its size is counted against the cap.
-    await this.#options.ledger.quarantine(grant.grantId, { reason, containerId, bytes: 64 * 1024 });
+  async #quarantine(grant: Pick<Grant, "grantId">, containerId: string | null, reason: string, blocksHost: boolean) {
+    try { await this.#options.ledger.quarantine(grant.grantId, { reason, containerId, blocksHost }); } catch {
+      // Without a durable record, block in memory; an unrecorded quarantine must not admit overlapping work.
+      this.#hostBlocked ??= `broker_quarantine_unrecorded:${grant.grantId}`;
+    }
   }
 
   async #result(grant: Grant, partial: Partial<BrokerResultBody> & Pick<BrokerResultBody, "state" | "containerId" | "cleanup">) {
     const empty = new OutputCapture().finish();
     const body: Omit<BrokerResultBody, "grantId"> = { exitCode: null, stopReason: null, output: empty.output, truncated: empty.truncated, outputSha256: empty.outputSha256, ...partial };
-    await this.#send(grant, "result", body);
-    await this.#options.ledger.journal(grant.grantId, { event: "result_sent", state: body.state, cleanup: body.cleanup.status }, this.#options.clock.now());
-    if (body.cleanup.status === "verified") await this.#options.ledger.finish(grant.grantId);
+    const sent = await this.#report(grant, "result", body);
+    await this.#journal(grant.grantId, { event: "result_sent", sent, state: body.state, cleanup: body.cleanup.status });
+    if (body.cleanup.status === "verified") await this.#options.ledger.finish(grant.grantId).catch(() => {});
   }
 
   /**
    * Broker restart sweep. Unfinished grants are torn down only by their
-   * recorded container ID; with no recorded ID after a create intent, or any
-   * failed absence check, the grant stays quarantined.
+   * recorded container ID. A damaged or unreadable history, or a create
+   * intent with no recorded ID, stays quarantined and blocks the host.
    */
   async recover() {
-    const { ledger, clock } = this.#options;
+    const { ledger, docker } = this.#options;
     const outcomes: Array<{ grantId: string; outcome: "verified" | "quarantined" | "finished" }> = [];
     for (const entry of await ledger.unfinished()) {
       if (entry.quarantined) { outcomes.push({ grantId: entry.grantId, outcome: "quarantined" }); continue; }
-      const created = [...entry.events].reverse().find(event => event.event === "created");
-      const intended = entry.events.some(event => event.event === "intent_create");
-      const containerId = typeof created?.containerId === "string" ? created.containerId : null;
-      if (!containerId) {
-        if (intended) { await this.#quarantine(entry, null, "broker_restart_create_ambiguous"); outcomes.push({ grantId: entry.grantId, outcome: "quarantined" }); }
-        else { await ledger.journal(entry.grantId, { event: "restart_never_created" }, clock.now()); await ledger.finish(entry.grantId); outcomes.push({ grantId: entry.grantId, outcome: "finished" }); }
+      if (entry.damaged) {
+        await this.#quarantine(entry, null, "broker_restart_journal_damaged", true);
+        outcomes.push({ grantId: entry.grantId, outcome: "quarantined" });
         continue;
       }
-      await this.#options.docker.kill(containerId).catch(() => {});
-      const cleanup = await this.#teardown({ grantId: entry.grantId } as Grant, containerId);
+      const created = [...entry.events].reverse().find(event => event.event === "created");
+      const intended = entry.events.some(event => event.event === "intent_create");
+      const containerId = typeof created?.containerId === "string" && /^[a-f0-9]{64}$/.test(created.containerId) ? created.containerId : null;
+      if (!containerId) {
+        if (intended || created) { await this.#quarantine(entry, null, "broker_restart_create_ambiguous", true); outcomes.push({ grantId: entry.grantId, outcome: "quarantined" }); }
+        else { await this.#journal(entry.grantId, { event: "restart_never_created" }); await ledger.finish(entry.grantId); outcomes.push({ grantId: entry.grantId, outcome: "finished" }); }
+        continue;
+      }
+      await this.#bounded(() => docker.kill(containerId), undefined);
+      const cleanup = await this.#teardown(entry, containerId, true);
       if (cleanup.status === "verified") await ledger.finish(entry.grantId);
       outcomes.push({ grantId: entry.grantId, outcome: cleanup.status });
     }

@@ -69,7 +69,7 @@ CTO's five invalidators, and this residual is reported for the CTO to rule on.
 
 ## Stop latency (lease-bounded)
 
-The lease is 3000 ms, renewed every 1000 ms. Once authority is revoked the control plane stops
+The lease is 3000 ms, renewed every 1000 ms. The start token lives 2000 ms. Once authority is revoked the control plane stops
 renewing and sends `cancel`, and the broker kills the command on whichever comes first: the cancel
 or lease expiry. The worst case without cancel is the renewal interval plus the lease, 4000 ms.
 
@@ -77,6 +77,32 @@ Measured with a real clock against the fake broker (not real Docker):
 
 - Cancel delivered: **941 ms** and **930 ms** (two runs).
 - Cancel dropped, so only lease expiry stops it: **2821 ms** and **2872 ms** (two runs).
+
+## Broker host safety rules (Security Reviewer round 1)
+
+- **Start gate.** The start token lives 2000 ms and the lease 3000 ms, and the broker refuses a
+  token that outlives its lease. After the last inspect and the `intent_start` journal write, the
+  broker checks token, grant and lease expiry, and any pending cancel, with no await between that
+  check and the `docker start` call.
+- **Supervision is independent of reporting.** Once `docker start` is called, journal and send
+  failures are recorded and ignored. Lease, cancel and timeout enforcement continue. Every Docker
+  and host call is bounded by wall-clock time (`portTimeoutMs`, default 10 s). Kill is attempted
+  before journaling, and repeated each second until the command is seen to exit or `stopGraceMs`
+  (default 10 s) passes.
+- **Unknown liveness blocks the host.** A cgroup that is not proven empty, or a started container
+  not proven gone, becomes a *blocking* quarantine. While one exists the broker refuses every new
+  grant (`broker_host_liveness_unknown`) until an operator clears it. If that quarantine cannot be
+  recorded, or a handler fails unexpectedly, the broker blocks itself in memory.
+- **Per-grant reply boxes.** The broker writes each grant's replies to `to-control/<grantId>/`, and
+  the control side reads only its own grant's box. No coordinator, in this process or another
+  replica, can consume another grant's replies. A settled grant's box is removed; an unknown one is
+  kept for reconciliation.
+- **Damaged history is never "never created".** A journal that cannot be read (other than missing),
+  a line that does not parse, or a cut-short last write marks the grant damaged. Restart recovery
+  puts it in a blocking quarantine and deletes nothing. Only a grant with no journal at all is
+  finished as never created, because the create intent is synced before any create.
+- **Admission is rechecked after queueing**, and quarantine evidence is counted at its actual size
+  on disk (journal plus record), not a fixed estimate.
 
 ## Host-consumer matrix (U7)
 

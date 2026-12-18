@@ -102,7 +102,7 @@ export async function authorizeStart<C extends LockedRunContext>(db: Db, input: 
 }) {
   if (!/^[a-f0-9]{64}$/.test(input.containerId)) fail("broker_container_id_invalid");
   return db.transaction(async tx => {
-    const locked = await input.lockRun(tx), { run } = locked;
+    const locked = await input.lockRun(tx as unknown as Tx), { run } = locked;
     await input.trace?.("fence:run_locked");
     const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, input.companyId)).for("share");
     if (company?.status !== "active") fail("broker_start_company_inactive");
@@ -120,7 +120,7 @@ export async function authorizeStart<C extends LockedRunContext>(db: Db, input: 
     if (confinement?.mode !== "broker" || confinement.workspaceKey !== operation!.workspaceKey
       || confinement.workspaceGeneration !== operation!.workspaceGeneration) fail("broker_start_workspace_generation_changed");
     if (confinement?.mode === "broker" && confinement.policyDigest !== operation!.policyDigest) fail("broker_start_policy_changed");
-    await input.recheck(tx, locked);
+    await input.recheck(tx as unknown as Tx, locked);
     const tokenId = randomBytes(16).toString("hex");
     const tokenExpiresAt = input.now + BROKER_BOUNDS.startTokenTtlMs;
     const leaseExpiresAt = input.now + BROKER_BOUNDS.leaseMs;
