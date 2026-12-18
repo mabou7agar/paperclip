@@ -82,6 +82,7 @@ def trusted_path(path, directory=False):
 def operator_capture(approval, expected, *, target=None):
     """For an authorized local operator only. No agent route or arbitrary commands."""
     import subprocess
+    import tempfile
     require(os.geteuid() == 0, 'operator required')
     base = Path('/srv/buildfarm')
     root = Path('/var/lib/paperclip-doctor-receipts')
@@ -95,10 +96,16 @@ def operator_capture(approval, expected, *, target=None):
         return hashlib.sha256(manifest.read_bytes()).hexdigest()
 
     def run(output):
-        return subprocess.run(
-            [str(base / 'tools/bf'), 'doctor'], cwd=base, stdin=subprocess.DEVNULL,
-            stdout=output, stderr=subprocess.STDOUT, check=False,
-        ).returncode
+        # The stock tools expand HOME and SSH_CLIENT under set -u. Keep
+        # operator credentials out of the synthetic SSH and Git fixtures.
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                       HOME=home, SSH_CLIENT='local-health',
+                       LC_ALL='C.UTF-8', USER='root', LOGNAME='root')
+            return subprocess.run(
+                [str(base / 'tools/bf'), 'doctor'], cwd=base, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, check=False, env=env,
+            ).returncode
 
     binding = None
     if target is not None:

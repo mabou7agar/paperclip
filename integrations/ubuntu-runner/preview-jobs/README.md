@@ -128,3 +128,53 @@ Never delete claims, poll a missing receipt, or repeat the doctor command.
 The runner must be trusted. Install only the three named modules in its reader
 directory. The format filter follows the reviewed bf and bf-access print
 statements. Verify against the next authorized capture before relying on it.
+
+### Missing post-install health results
+
+Install paperclip-health.path and paperclip-health.service on the board. Use a
+private root-owned health directory beside events, with inbox, jobs and claims
+(mode 0700) and policy.json (0600) pinning enabled, company, host, helper and
+helper_sha256. Enable the path only after verifying the runner reader pins.
+Every trusted release supervisor must call health_gate.installation_finished
+on verified installation completion with its original immutable profile,
+full installed build SHA, protected operator-install-<first eight hex> document,
+and actual stopped, verdict, holds, attempts and observed (Unix seconds).
+The profile approval is the stable SHA256 of the operator policy grant.
+Only a confirmed stopped job with no terminal verdict, no recovery attempts
+and no other holds qualifies. A failed result or a disconnect is not missing.
+No agent may write to this directory or select the inventory, helper or event.
+This applies to all supported Feature filters on this inventory.
+
+The receiver checks current issue state and document, holds a shared deployment
+lock during capture, checks idle capacity at admission, hashes all installed
+files, and uses one durable claim per manifest. No polling, launch retries or
+test dispatch. Busy, ambiguous and failed cases require inspection. Do not
+clear the claim. Successful receipts go to the existing attachment ledger and
+still require normal Platform verification. Inspect private results locally.
+Rollback disables the health path and restores the previous board symlink.
+
+The stock doctor requires non-login service defaults for HOME and SSH_CLIENT.
+Use a temporary empty home and a local audit label. Never borrow SSH credentials.
+The reader recognizes the stock slot summary and identity table for all captures,
+without treating it as a key authorization or exposing its contents. It accepts
+free light slot lines only. Preflight rejects live heavy or light locks, reservations
+and queued work. These are point-in-time admission checks. The shared deployment
+lock stays held to prevent installation changes. The operator must use the original
+board timestamp on repeated event notifications. A held event leaves the inbox.
+
+Before enabling, provision /var/lib/paperclip-doctor-receipts on the runner
+as root with mode 0700. Enable the path after checking sandbox connectivity.
+Allow up to one hour of queue age (five preceding 650-second captures).
+Revalidate task and install evidence at dispatch. Stale events are terminal
+and need inspection. A refused.json claim means no capture began. An
+interrupted claim without a result is ambiguous. Neither permits replay.
+The existing handoff consumer needs the pinned helper path and digest in
+the private spool to authenticate its board writer.
+
+Install admission.py, doctor_receipt.py and doctor_recovery.py in the private
+runner module directory first. Verify the three SHA-256 digests against the
+board release on every configured runner. Check a read-only preflight refusal
+under the service sandbox before enabling paperclip-health.path. The consumer
+drains the inbox snapshot and logs recorded holds without failing the unit.
+Monitor jobs/*/hold and path activation. Roll back matched reader modules
+alongside the board release with both queues idle.

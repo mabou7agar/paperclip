@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch trusted missing health receipts
+[Path]
+DirectoryNotEmpty=/opt/paperclip/operators/preview-jobs/health/inbox
+[Install]
+WantedBy=multi-user.target

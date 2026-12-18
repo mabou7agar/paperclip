@@ -42,6 +42,11 @@ def check_log(data, project, selector):
     require(verdicts == ['doctor: all checks passed'] and lines[-1] == verdicts[0],
             'missing or contradictory verdict')
     allowed = (r'ok +.+|note +.+|== [^=]+ ==|test databases present: [0-9]+|'
+               r'heavy slots: [1-9]\d* configured, 0 in use|  (?:slot|light) \d+ +free|'
+               r'light slots \(filtered runs only, [0-9]+g each\): [1-9]\d* configured|'
+               r'queue: empty|authorized agent keys:| +IDENTITY +ADDED +FINGERPRINT +TYPE|'
+               r' +[a-zA-Z0-9_-]+ +\d{4}-\d{2}-\d{2} +SHA256:[a-zA-Z0-9+/=]+ +[\w@.-]+|'
+               r'test runs recorded: [0-9]+ \(last: [^()\r\n]+\)|'
                r'disk /: [0-9]+% used, [0-9.]+[A-Za-z]* free')
     require(all(re.fullmatch(allowed, line) and 'COULD NOT MEASURE' not in line
                 and 'access: FAILED' not in line for line in lines[:-1]), 'adverse finding')

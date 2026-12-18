@@ -1,0 +1,14 @@
+[Unit]
+Description=Capture one missing post-install health result
+StartLimitIntervalSec=60
+StartLimitBurst=30
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/paperclip/operators/preview-jobs/current/health_gate.py
+Restart=no
+UMask=0077
+TimeoutStartSec=72min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/paperclip/operators/preview-jobs
