@@ -191,3 +191,28 @@ doctor: all checks passed
              patch('subprocess.run') as run:
             doctor_receipt.operator_capture('a'*64,'b'*64)
             self.assertNotIn('GIT_CONFIG_NOSYSTEM',run.call_args.kwargs['env'])
+
+    def test_corrected_gate_requires_bound_terminal_failure(self):
+        from doctor_receipt import capture
+        from doctor_recovery import bind
+        from health_preflight import check_previous
+        receipts = self.root/'receipts'
+        receipts.mkdir(mode=0o700)
+        p = self.p
+        def fail(stream):
+            stream.write(b'doctor: FAILED\n')
+            return 1
+        failed = capture(receipts,p['approval'],p['manifest'],lambda:p['manifest'],fail,binding=bind(p))
+        target = dict(p,approval='4'*64)
+        change = dict(previousApproval=p['approval'],previousReader='5'*64,reviewedReader='6'*64,
+                      failedLog=failed['logSha256'],approvedFullCheck=True)
+        for invalid in (None,dict(change,failedLog='0'*64),dict(change,approvedFullCheck=False),
+                        dict(change,previousReader='6'*64)):
+            with self.assertRaises(ValueError):
+                check_previous(receipts,target,invalid,'6'*64)
+        with self.assertRaises(ValueError):
+            check_previous(receipts,dict(target,version=6),change,'6'*64)
+        check_previous(receipts,target,change,'6'*64)
+        capture(receipts,target['approval'],p['manifest'],lambda:p['manifest'],fail,binding=bind(target))
+        with self.assertRaises(ValueError):
+            check_previous(receipts,dict(target,approval='7'*64),change,'6'*64)

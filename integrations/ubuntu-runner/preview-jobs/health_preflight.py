@@ -51,10 +51,48 @@ def idle_locks(base):
     return locks
 
 
+def check_previous(receipts, target, correction, current_reader):
+    """Permit one operator-attested correction of a failed indivisible gate."""
+    from admission import protected, require
+    from doctor_recovery import bind, read_private
+    import re
+
+    matches = []
+    for folder in receipts.iterdir():
+        protected(folder, True)
+        claim = json.loads(read_private(folder/'claim.json'))
+        if claim['manifest'] == target['manifest']:
+            matches.append((folder, claim))
+    if correction is None:
+        if matches:
+            raise ValueError('existing receipt or attempt')
+        return
+    require(len(matches) == 1, 'need exactly one prior attempt')
+    folder, claim = matches[0]
+    prior = correction['previousApproval']
+    require(re.fullmatch('[a-f0-9]{64}', prior) and prior != target['approval']
+            and folder.name == prior and claim['approval'] == prior and
+            claim['binding'] == bind(dict(target, approval=prior)), 'different scope')
+    old = correction['previousReader']
+    require(re.fullmatch('[a-f0-9]{64}', old) and old != current_reader
+            and correction['reviewedReader'] == current_reader
+            and correction['approvedFullCheck'] is True, 'no approved change')
+    raw = read_private(folder/'terminal.json')
+    require(raw == read_private(folder/'process.json'), 'conflicting receipts')
+    result = json.loads(raw)
+    log = read_private(folder/'doctor.log', 4 << 20)
+    require(result['approval'] == prior and result['verdict'] == 'hold'
+            and type(result['exitCode']) is int and result['exitCode'] == 1
+            and result['before'] == result['after'] == target['manifest']
+            and result['logSha256'] == correction['failedLog'] == hashlib.sha256(log).hexdigest()
+            and log.rstrip().splitlines()[-1] == b'doctor: FAILED', 'unverified failure')
+
+
 def preflight():
     base = Path('/srv/buildfarm')
     modules = Path('/opt/paperclip/doctor')
-    target, expected = json.load(sys.stdin)
+    target, expected, *extra = json.load(sys.stdin)
+    correction, = extra or [None]
     for folder in (modules, *modules.parents):
         if folder.is_symlink() or folder.stat().st_uid or folder.stat().st_mode & 0o022:
             raise ValueError('unsafe directory')
@@ -74,9 +112,9 @@ def preflight():
     receipts = Path('/var/lib/paperclip-doctor-receipts')
     from admission import protected
     protected(receipts, True)
-    for receipt in receipts.iterdir():
-        if json.loads((receipt/'claim.json').read_bytes())['manifest'] == target['manifest']:
-            raise ValueError('existing receipt or attempt')
+    fcntl.flock(os.open(receipts, os.O_RDONLY | os.O_DIRECTORY),
+                fcntl.LOCK_EX | fcntl.LOCK_NB)
+    check_previous(receipts, target, correction, expected['doctor_receipt.py'])
     for lock in locks[2:]:
         lock.close()
     locks[0].close()

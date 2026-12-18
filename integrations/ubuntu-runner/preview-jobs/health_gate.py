@@ -60,7 +60,7 @@ def handle(event, config, issue, root, launch, now):
     return on_termination(root.parent / 'events', p)
 
 
-def launch(p):
+def launch(p, *, correction=None):
     hashes = {name: hashlib.sha256((HERE/name).read_bytes()).hexdigest()
               for name in ('admission.py','doctor_receipt.py','doctor_recovery.py')}
     raw = subprocess.check_output(
@@ -68,7 +68,7 @@ def launch(p):
          '--quiet', '--unit=paperclip-health-' + p['manifest'], '-p', 'RuntimeMaxSec=600',
          '-p', 'KillMode=control-group', '-p', 'UMask=0077',
          '/usr/bin/python3', '-IB', '-c', (HERE/'health_preflight.py').read_text()],
-        input=json.dumps([scope_for(p), hashes]).encode(), timeout=650)
+        input=json.dumps([scope_for(p), hashes, correction]).encode(), timeout=650)
     return json.loads(raw)
 
 

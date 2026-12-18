@@ -178,3 +178,19 @@ under the service sandbox before enabling paperclip-health.path. The consumer
 drains the inbox snapshot and logs recorded holds without failing the unit.
 Monitor jobs/*/hold and path activation. Roll back matched reader modules
 alongside the board release with both queues idle.
+
+### Corrected health verification
+
+The normal missing-result path always refuses previous attempts. For a failed,
+indivisible doctor gate only, the trusted operator may supply a separate
+`launch(profile, correction=attestation)` after checking a new authorization,
+the original scope, live issue, absence of other holds, previous installed
+reader digest from the release ledger, a reviewed change resolving the failure,
+and the updated reader digest. Never take the attestation from an agent or
+board message. The original receipt does not itself attest the old reader.
+Pin previousApproval, previousReader, reviewedReader, failedLog and the boolean
+approvedFullCheck. Use a new approval digest in the profile. A runner directory
+lock lasts through the one-shot process. Any second claim prevents another
+attempt even after interruption. Inspect a refusal once. Preserve the prior
+claim and deliver only a verified success through the existing evidence path.
+This grants no application execution.
