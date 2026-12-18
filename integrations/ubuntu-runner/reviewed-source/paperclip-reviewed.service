@@ -1,0 +1,18 @@
+[Unit]
+Description=Stage reviewed source without execution
+StartLimitIntervalSec=60
+StartLimitBurst=30
+ConditionPathIsDirectory=/var/lib/paperclip-source/jobs
+ConditionPathIsDirectory=/var/lib/paperclip-source/events
+[Service]
+Type=oneshot
+Environment=HOME=/root INCUS_CONF=/root/.config/incus
+ExecStart=/usr/bin/python3 -IB /opt/paperclip/operators/reviewed-source/current/deliver.py
+Restart=no
+UMask=0077
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paperclip-source
+LimitFSIZE=1073741824

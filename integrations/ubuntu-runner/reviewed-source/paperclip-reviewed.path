@@ -1,0 +1,6 @@
+[Unit]
+Description=Receive operator-verified source grants
+[Path]
+DirectoryNotEmpty=/var/lib/paperclip-source/inbox
+[Install]
+WantedBy=multi-user.target
