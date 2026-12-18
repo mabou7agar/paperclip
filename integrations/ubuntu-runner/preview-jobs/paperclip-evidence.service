@@ -1,0 +1,14 @@
+[Unit]
+StartLimitIntervalSec=60
+StartLimitBurst=3
+Description=Deliver terminal Paperclip evidence
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/paperclip/operators/preview-jobs/current/events.py
+Restart=no
+UMask=0077
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/paperclip/operators/preview-jobs

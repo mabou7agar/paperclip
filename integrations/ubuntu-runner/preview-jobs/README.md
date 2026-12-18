@@ -7,3 +7,71 @@ Apply buildfarm.patch to the reviewed runner source with the normal installation
 Run handoff.py PROFILE as the board operator after successful teardown and before closing the dependency. Install in a dedicated private release directory under a stable private ledger directory. The trusted JSON profile pins host (Incus), archive, preview, actor, project, app, runner, runner_sha256, cases (locale-width), endpoint, status, error, company UUID, issue UUID, assignee UUID, version, helper and helper_sha256. This adapter only accepts the buildfarm AI error capture v2 and receipt v1. It attaches only verified screenshots and projected response facts to the designated task. No board comments, authorization decisions, provider launches, raw HAR or credential uploads. Missing or ambiguous captures fail closed. Consult attachment hashes and the persistent ledger for uncertain results. Only the normal dependency closure should notify QA.
 
 To arm delivery when a job is admitted, start handoff.py once with wait_seconds (0–3600) in the trusted profile. This observes only the local terminal marker. A ready marker alone never triggers an upload. No dispatch or repeated upload on failure. Restore accepts the MySQL 8 explicit utf8mb4 spelling for columns already collated utf8mb4_unicode_ci. All row data must remain byte-identical.
+
+## Optional reviewed test admission
+
+Install admission.py and publish.py beside hook.py and snapshot.py on the existing
+private Build-1 instance, with immutable root-owned parents. Apply admission.patch
+and buildfarm.patch through the reviewed buildfarm release, then pin the resulting
+manifest. Keep the existing template-policy file (empty for no legacy pins).
+No agent may write to the operator directories, select the host, or invoke the
+publisher. This adapter consumes protected operator attestations. An agent's
+JSON or a PR comment is never an attestation.
+
+Create /var/lib/paperclip-checks and its grants directory as root mode 0700.
+Its policy.json (0600) contains enabled and projects keyed by runner project.
+Each entry pins company UUID, actors (array of runner identities), security,
+lead and cto reviewer UUIDs, image (immutable Docker ID), manifest (SHA256)
+and syntheticTemplates (array of reviewed cache_key hashes). Never share a
+running application, writable dependencies, test credentials or tenant databases.
+Reuse the existing machine, immutable image, bf-deps cache and synthetic seed.
+Changing a pin causes a cold template or denies the grant.
+
+On the protected review completion event the trusted operator must check native
+decisions, dependency readiness, current holds and previous results before
+supplying the attestation to python3 -IB publish.py on standard input. See
+test_lifecycle.py for the schema. Bind votes to fingerprint([scope, manifest,
+image, issue]). The operator owns this trust boundary. The adapter does not
+read live board state. Withhold or revoke the grant on cancellation or drift.
+Pin ready to the SHA256 of the Composer event ready.json. Revoke an unclaimed
+grant with publish.py revoke and JSON containing its scope and approval.
+Revocations remain in the private revoked directory. A consumed grant needs a
+new commit, including after failure. No wildcard or network-facing publisher. Only grant a filter after confirming
+the full set of tests it matches on the pinned revision. PHPUnit filters can
+match multiple methods or class names. Limit validity to at most one hour.
+
+Use normal bf-test with the full SHA, Feature suite, exact class filter and
+serial mode. Existing enabled filters still use native admission. A previously
+disabled filter needs an unused grant, a private run database, the original
+operator Composer ready receipt and no hold. Admission commits once before
+setup. After interruption reconcile attempts.sqlite against native runs.
+Never delete the ledger or resubmit to repair a missing response.
+
+## Evidence events on the board host
+
+Install the reviewed preview-jobs directory as current under
+/opt/paperclip/operators/preview-jobs. Preserve the existing handoff.sqlite.
+Create events, events/inbox and events/jobs there as private root directories.
+Install both paperclip-evidence units and enable the path unit only after
+verification. The protected operator publishes the existing handoff profile
+after teardown (zero wait only), via atomic rename
+of a private file into inbox named by the SHA256 of its exact bytes.
+Only trusted operator profiles may select the pinned helper and Incus host.
+The service consumes them once. Inspect jobs for hold or a missing verified
+marker after interruption. No task wake, retry, or provider call is made.
+Only the synthetic error capture schema above is supported.
+
+Keep the existing handoff process separate from the spool if observing a live
+job. On service failure inspect the journal and inbox permissions. Three rapid
+failures stop activation. Reconcile unconfirmed uploads by server hash, repair
+the spool, reset the failed path and service, and restart the path only.
+Never copy claimed jobs back into the inbox.
+
+Revoke expired unclaimed grants before publishing replacement approvals.
+Use only a forced-command bf-agent identity from a protected SSH key mapping.
+Never authorize a caller with arbitrary shell or direct sudo access.
+The native run network is dedicated to one job and subject to bf access
+egress rules. It is not an offline network. Both dependency overlays must
+be warm. Setup takes a scoped lock and confirms both mounts before claiming
+the test. A setup failure leaves the grant unspent. The application image
+is run by ID while the cache key uses its original configured tag.

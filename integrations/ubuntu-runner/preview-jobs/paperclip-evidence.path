@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch for verified runner teardown events
+[Path]
+DirectoryNotEmpty=/opt/paperclip/operators/preview-jobs/events/inbox
+[Install]
+WantedBy=multi-user.target

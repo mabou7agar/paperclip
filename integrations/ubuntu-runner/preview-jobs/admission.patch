@@ -1,0 +1,84 @@
+--- a/tools/bf-runner
++++ b/tools/bf-runner
+@@ -783,4 +783,20 @@
+     esac
+   done
++  local admitted_by=native reviewed_tag= reviewed_key= reviewed_fd=
++  local -a reviewed_check=()
++  if [ "$suite_ok" != 1 ] && [ "$BF_ROOT" = /srv/buildfarm ] &&
++     [ "$db_mode" = run ] && [ "$mode" = serial ] && [ "$exclusive" = 0 ] &&
++     [ "$suite" = Feature ] && [ -d /var/lib/paperclip-checks/grants ]; then
++    # This path only supplements a rejected filter. Never alter project.env.
++    local reviewed_image
++    reviewed_image="$(docker image inspect --format '{{.Id}}' "$BF_TEST_IMAGE")" || die "missing image"
++    reviewed_check=("$project" "$commit" "$suite" "$filter" "$identity" "$reviewed_image")
++    if reviewed_key="$(/usr/bin/python3 -IB /opt/paperclip-preview-jobs/admission.py check "${reviewed_check[@]}" 2>/dev/null)"; then
++      admitted_by=reviewed
++      suite_ok=1
++    else
++      reviewed_check=()
++    fi
++  fi
+   if [ "$suite_ok" != 1 ]; then
+     # Name the filter-bound entries explicitly, so the refusal tells an agent
+@@ -887,4 +903,14 @@
+   "$BF" heavy-queue-check || qrc=$?
+   [ "$qrc" = 0 ] || exit "$qrc"
++
++  if [ "$admitted_by" = reviewed ]; then
++    [ "$full_sha" = "$commit" ] || die "reviewed revision changed"
++    [[ "$reviewed_key" =~ ^[0-9a-f]{64}$ ]] || die "invalid reviewed vendor key"
++    exec {reviewed_fd}>"/var/lib/paperclip-checks/$project-$commit-$filter.lock" || die "review lock unavailable"
++    flock -n "$reviewed_fd" || die "reviewed setup in progress"
++    [ "$(/usr/bin/python3 -IB /opt/paperclip-preview-jobs/admission.py check "${reviewed_check[@]}")" = "$reviewed_key" ] || die "reviewed grant changed"
++    reviewed_tag="$BF_TEST_IMAGE"
++    BF_TEST_IMAGE="$reviewed_image"
++  fi
+
+   # --- clean run directory -------------------------------------------------
+@@ -1320,7 +1346,13 @@
+     local kind key entry how
+     for kind in vendor node_modules; do
+-      key="$("$DEPS" key "$kind" "$appsrc" "$BF_TEST_IMAGE" 2>/dev/null)" || continue
++      key="$("$DEPS" key "$kind" "$appsrc" "${reviewed_tag:-$BF_TEST_IMAGE}" 2>/dev/null)" || continue
++      if [ "${#reviewed_check[@]}" -gt 0 ] && [ "$kind" = vendor ]; then
++        [ "$key" = "$reviewed_key" ] || die "dependency receipt mismatch"
++      fi
+       how=shared
+       if ! entry="$("$DEPS" path "$project" "$kind" "$key" 2>/dev/null)"; then
++        if [ "$admitted_by" = reviewed ]; then
++          die "reviewed dependency cache missing"
++        fi
+         say "deps       $kind: first run with this lock; building the shared copy (once per lock)"
+         # Bounded like the suite (OSA-247): npm runs the lock's install
+@@ -1368,4 +1400,16 @@
+   fi
+
++  local execution_filter="$filter"
++  if [ "$admitted_by" = reviewed ]; then
++    [ "${#reviewed_check[@]}" = 6 ] && [ -n "$reviewed_key" ] && [ -n "$reviewed_fd" ] &&
++      [ "$BF_TEST_IMAGE" = "$reviewed_image" ] && [ "$full_sha" = "$commit" ] &&
++      [ "$db_mode" = run ] && [ "$mode" = serial ] &&
++      [ -n "$vendor_lower" ] && [ -n "$node_lower" ] || die "reviewed setup incomplete"
++    [ "$("$DEPS" path "$project" vendor "$reviewed_key")" = "$vendor_lower" ] || die "vendor entry changed"
++    [ "$(/usr/bin/python3 -IB /opt/paperclip-preview-jobs/admission.py claim "${reviewed_check[@]}")" = "$reviewed_key" ] || die "review claim failed"
++    execution_filter='/(?:^|\\)'"$filter"'::/'
++  elif [ "$admitted_by" != native ]; then
++    die "missing admission"
++  fi
+   # --- run it --------------------------------------------------------------
+   {
+@@ -1401,5 +1445,5 @@
+   # validated suite and filter, passed as argv, never through a shell.
+   say "commands (run inside $BF_TEST_IMAGE, against the database above):"
+-  "$runner" --describe "$suite" "$filter" | sed 's/^/  /' \
++  "$runner" --describe "$suite" "$execution_filter" | sed 's/^/  /' \
+     || say "  (the runner could not describe its commands; they are in the log)"
+   [ -z "$vendor_lower" ] || say "  composer install installs nothing: vendor/ is the shared copy"
+@@ -1506,5 +1550,5 @@
+     CONTAINER_NAME="$cname" \
+     CONTAINER_MEMORY="${app_memory:-${BF_HEAVY_SLOT_MEMORY:-}}" \
+-    PHPUNIT_FILTER="$filter" \
++    PHPUNIT_FILTER="$execution_filter" \
+     LOG_NAME="suite" \
+     SKIP_NPM_CI="$skip_npm" \
