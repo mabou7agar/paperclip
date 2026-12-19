@@ -408,6 +408,9 @@ export async function claimDueTimerHeartbeatForAgent(
 
 /** Queue admission and dispatch share the service lifecycle callbacks and execution ownership. */
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
+  // One warning per (saved wake, source run) per process for a stranded queue
+  // the release admission left deferred; later passes stay quiet.
+  const heldStrandedQueueWarnings = new Set<string>();
   const {
     setRunStatus,
     setWakeupStatus,
@@ -2113,12 +2116,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
         }
       }
-      await releaseIssueExecutionAndPromote(latest, { suppressImmediateRecovery: true, resumeStrandedQueue: true }).then(() => {
+      const promotedStranded = await releaseIssueExecutionAndPromote(latest, { suppressImmediateRecovery: true, resumeStrandedQueue: true }).then(() => {
         if (latest.runtimeMode === "native") releasedNativeSources.add(releaseSource);
+        return true;
       }).catch(err => {
         scope.onError?.(err);
         logger.warn({ err, queueId: wake.id }, "failed to promote stranded comments");
+        return false;
       });
+      // A release can hold the queue without an error (for example an
+      // unreconciled source run). Say so, or the saved wake waits silently.
+      const warningKey = `${wake.id}:${latest.id}`;
+      if (promotedStranded && !heldStrandedQueueWarnings.has(warningKey)) {
+        const [held] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+        if (held) {
+          heldStrandedQueueWarnings.add(warningKey);
+          logger.warn({ queueId: wake.id, companyId: wake.companyId, issueId: String(wake.payload?.issueId),
+            agentId: wake.agentId, sourceRunId: latest.id, sourceRunStatus: latest.status, sourceRunErrorCode: latest.errorCode,
+            sourceRuntimeMode: latest.runtimeMode }, "stranded queue left deferred after release admission");
+        }
+      }
     }
 
     // The cancellation marker is durable intent. Retry while its exact queue

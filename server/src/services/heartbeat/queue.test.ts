@@ -19,6 +19,7 @@ import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
+import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
@@ -920,11 +921,21 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     vi.mocked(controlDeps.wakeQueue.releaseIssueExecution).mockImplementation(release);
     const control = createHeartbeatRunControl(db, controlDeps);
     deps.releaseIssueExecutionAndPromote.mockImplementation(control.releaseIssueExecutionAndPromote);
-    for (let pass = 0; pass < 2; pass++) {
-      await createHeartbeatQueue(db, deps).resumeQueuedRuns();
-      await expectSavedMessages(messages);
-      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company.id))).toHaveLength(1);
-    }
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      const queue = createHeartbeatQueue(db, deps);
+      for (let pass = 0; pass < 2; pass++) {
+        await queue.resumeQueuedRuns();
+        await expectSavedMessages(messages);
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company.id))).toHaveLength(1);
+      }
+      // A held stranded queue is reported once per saved wake and source run, not silently kept.
+      const held = warn.mock.calls.filter(([, message]) => message === "stranded queue left deferred after release admission");
+      expect(held.length).toBeGreaterThan(0);
+      expect(held[0][0]).toMatchObject({ issueId: issue.id, agentId: recipient.id });
+      expect(new Set(held.map(([fields]) => `${(fields as { queueId: string }).queueId}:${(fields as { sourceRunId: string }).sourceRunId}`)).size)
+        .toBe(held.length);
+    } finally { warn.mockRestore(); }
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledTimes(runtimeMode === "native" ? 2 : 6);
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
