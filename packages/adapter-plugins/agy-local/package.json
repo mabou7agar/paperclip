@@ -12,5 +12,8 @@
     ".": "./src/index.js",
     "./server": "./src/server.js",
     "./ui-parser": "./src/ui-parser.js"
+  },
+  "engines": {
+    "node": ">=24.11.0"
   }
 }
