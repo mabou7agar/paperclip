@@ -401,7 +401,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect((await db.select().from(issueComments).where(eq(issueComments.id, message.id)))[0].body).toBe(message.body);
   });
 
-  it.each(["settled", "adapter_entered", "process_recorded"])("promotes the assignee's held answer after a stale-gate cancelled question run (%s)", async kind => {
+  it.each(["settled", "adapter_entered", "process_recorded", "usage_recorded", "exit_code"])("promotes the assignee's held answer after a stale-gate cancelled question run (%s)", async kind => {
     // OSA-869: a reviewer's question run was cancelled by the stale-dispatch
     // gate after preparation started, because the question was answered
     // meanwhile. Without a receipt the run read as unreconciled and the
@@ -417,9 +417,11 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const startedAt = new Date(Date.now() - 60_000);
     await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt, runtimeModeResolvedAt: startedAt,
       executionStage: "settled", finishedAt: new Date(), processPid: kind === "process_recorded" ? 4242 : null,
+      exitCode: kind === "exit_code" ? 0 : null,
       resultJson: { stopReason: "issue_interaction_changed", timeoutSource: "stale_queued_run_gate", timeoutFired: false,
         timeoutConfigured: false, effectiveTimeoutSec: 0 },
-      usageJson: { accountingProviderWorkStarted: false } }).where(eq(heartbeatRuns.id, runId));
+      usageJson: { accountingProviderWorkStarted: false, ...(kind === "usage_recorded" ? { inputTokens: 1 } : {}) },
+    }).where(eq(heartbeatRuns.id, runId));
     const wakeId = await seedDeferredWake({ companyId, agentId: assigneeId, issueId, requestedByActorId: "responsible-user",
       payload: { mutation: "interaction", interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered",
         sourceRunId: runId, _paperclipWakeContext: { issueId, wakeReason: "issue_commented" } } });
