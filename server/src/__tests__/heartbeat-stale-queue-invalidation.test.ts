@@ -1404,6 +1404,30 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     } finally { heartbeat.stopTaskDrain(); }
   });
 
+  it("settles a final-handoff gate cancellation that writes no pre-dispatch receipt in the executor", async () => {
+    // OSA-869 follow-up: only interaction_changed and waiting_for_response
+    // gate cancellations carry a receipt. Any other stale code at the final
+    // handoff must still be settled by the executor, or the task's queue waits.
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Closed during startup", status: "in_review", assigneeAgentId: agentId }).returning();
+    const [interaction] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id,
+      kind: "ask_user_questions", addresseeAgentId: agentId, payload: { version: 1, questions: [] } }).returning();
+    const { runId } = await seedQueuedRun({ companyId, agentId, issueId: issue.id, wakeReason: "interaction_pending",
+      contextExtras: { source: "issue.interaction.created", interactionId: interaction.id, interactionKind: interaction.kind } });
+    beforeContinuationDispatchCheck = async () => { await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issue.id)); };
+    await heartbeat.resumeQueuedRuns();
+    expect(await waitForCondition(async () => (await heartbeat.getRun(runId))?.status === "cancelled")).toBe(true);
+    await heartbeat.waitForRunExecutionDrain(runId);
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(settled.errorCode).not.toBe("issue_interaction_changed");
+    expect(settled.errorCode).not.toBe("issue_waiting_for_response");
+    expect(settled.resultJson?.timeoutSource).toBe("stale_queued_run_gate");
+    expect(Object.keys(settled.resultJson ?? {}).filter(key => key.startsWith("preDispatch"))).toEqual([]);
+    expect(settled.resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, settled)).toBe(false);
+    expect(countExecuteCallsForRun(runId)).toBe(0);
+  }, 90_000);
+
   it("cancels an addressed card resolved after claim at the final provider handoff", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const [issue] = await db.insert(issues).values({ companyId, title: "Question answered during startup", status: "in_review", assigneeAgentId: agentId }).returning();

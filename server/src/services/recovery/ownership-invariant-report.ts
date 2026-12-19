@@ -435,9 +435,10 @@ async function checkHeldInteractionAnswers(db: Db, now: Date, limit: number): Pr
     and exists (select 1 from issues i where i.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and i.company_id = ${agentWakeupRequests.companyId} and i.assignee_agent_id = ${agentWakeupRequests.agentId}
       and i.execution_run_id is null and i.status not in ('done', 'cancelled')
+      -- Only a done blocker resolves its dependent (issue dependency readiness).
       and not exists (select 1 from ${issueRelations} r join issues blocker on blocker.id = r.issue_id
         where r.company_id = i.company_id and r.related_issue_id = i.id and r.type = 'blocks'
-          and blocker.status not in ('done', 'cancelled'))
+          and blocker.status <> 'done')
       and not exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = i.company_id
         and ${issueRecoveryActions.sourceIssueId} = i.id and ${issueRecoveryActions.status} in ('active', 'escalated')))
     and not exists (select 1 from heartbeat_runs live_run where live_run.company_id = ${agentWakeupRequests.companyId}

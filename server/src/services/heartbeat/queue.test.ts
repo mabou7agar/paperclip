@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, authUsers, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, authUsers, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -23,6 +23,8 @@ import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 import { answeredQuestionWakeKey } from "../blocked-task-question-answer.js";
 import { settleStaleGateCancellationFromEvidence } from "../legacy-execution-recovery.js";
+import { applyOwnershipReportBackstops } from "../native-runtime/native-finalization-reconciler.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { createOwnershipReportState, DEFERRED_INTERACTION_ANSWER_HELD, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
@@ -908,7 +910,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
-  it.each(["settled", "adapter_event", "lease_held", "no_usage_receipt", "handed_off"] as const)(
+  it.each(["settled", "adapter_event", "lease_held", "no_usage_receipt", "handed_off", "open_blocker"] as const)(
     "OSA-869: recovery settles a stale-gate cancelled question run from its receipts and delivers the held answer (%s)", async variant => {
       // Production shape: the assignee asked, a reviewer's question run was
       // cancelled by the checkout-conflict gate after "run started" with no
@@ -969,11 +971,33 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
             source: "issue.interaction.respond", interactionId: interaction.id, interactionKind: "ask_user_questions",
             interactionStatus: "answered", mutation: "interaction", sourceRunId: asked.id } } }).returning();
 
+      const report = async () => runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: false });
+      const flagged = async () => (await report()).violations.filter(violation => violation.recordId === answer.id);
+      if (variant === "open_blocker") {
+        // A task waiting on an open blocker (any status but done) is held visibly: not reported.
+        const [blocker] = await db.insert(issues).values({ companyId: company.id, title: "Open blocker", status: "cancelled" }).returning();
+        await db.insert(issueRelations).values({ companyId: company.id, issueId: blocker.id, relatedIssueId: issue.id, type: "blocks" });
+        expect(await flagged()).toEqual([]);
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker.id));
+        expect(await flagged()).toHaveLength(1);
+        return;
+      }
       // Before recovery the report flags the held answer: nothing visible holds the task.
-      const flagged = async () => (await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: false }))
-        .violations.filter(violation => violation.recordId === answer.id);
-      expect(await flagged()).toEqual([expect.objectContaining({ rule: "I4_exactly_once_intent", kind: "wake_request_deferred",
-        reason: DEFERRED_INTERACTION_ANSWER_HELD, issueId: issue.id, companyId: company.id })]);
+      const before = await report();
+      expect(before.violations.filter(violation => violation.recordId === answer.id)).toEqual([expect.objectContaining({
+        rule: "I4_exactly_once_intent", kind: "wake_request_deferred", reason: DEFERRED_INTERACTION_ANSWER_HELD,
+        issueId: issue.id, companyId: company.id })]);
+      // The backstop hints the saved wake itself, so its release admission revisits it.
+      const hinted = vi.fn();
+      const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, hinted);
+      try {
+        const held = before.violations.filter(violation => violation.recordId === answer.id);
+        // Already reported: no hint, since the hint itself wakes the report worker.
+        expect(await applyOwnershipReportBackstops(db, { ...before, violations: held, newViolations: [] })).toEqual({ retryNeeded: false });
+        expect(hinted).not.toHaveBeenCalled();
+        expect(await applyOwnershipReportBackstops(db, { ...before, violations: held, newViolations: held })).toEqual({ retryNeeded: false });
+      } finally { unsubscribe(); }
+      expect(hinted).toHaveBeenCalled();
 
       const deps = callbacks(db);
       deps.getAgent.mockImplementation(async id => id === assignee.id ? assignee : reviewer);

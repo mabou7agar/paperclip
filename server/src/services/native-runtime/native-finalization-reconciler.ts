@@ -855,8 +855,10 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
   }
   // A held answer carries no executionWait, so the company promotion above
   // would not touch it: hint the saved wake itself. Its release admission
-  // settles a stale-gate source run from evidence, or keeps holding it.
-  for (const violation of report.violations.filter(row => row.reason === DEFERRED_INTERACTION_ANSWER_HELD)) {
+  // settles a stale-gate source run from evidence, or keeps holding it. Only
+  // on first report: the hint itself wakes this worker, so re-hinting a held
+  // row would repeat a full pass every interval.
+  for (const violation of (report.newViolations ?? []).filter(row => row.reason === DEFERRED_INTERACTION_ANSWER_HELD)) {
     if (!violation.companyId) continue;
     await db.transaction(tx => notifyDeferredExecutionWork(tx, { companyId: violation.companyId!, requestId: violation.recordId }))
       .catch(error => { retryNeeded = true; logger.warn({ err: error, requestId: violation.recordId }, "held answer backstop hint failed"); });
