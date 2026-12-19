@@ -30,6 +30,27 @@ const staleDispatchReconciliationExemptions = {
 const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExemptions)
   .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
 
+/** Accounting may record a zero-work receipt after cancellation. Any other
+ * usage, or a receipt that says provider work started, is execution evidence. */
+function isZeroWorkUsage(usage: Run["usageJson"]): boolean {
+  return usage === null || (usage.accountingProviderWorkStarted === false &&
+    Object.keys(usage).every(key => ["ledgerScope", "accountingReceiptReady", "accountingReceiptSequence",
+      "accountingReceiptSourceId", "accountingProviderWorkStarted", "accountingReceiptSourceFences"].includes(key)));
+}
+
+/** The queued-run gate cancelled this legacy run for a stale dispatch code
+ * that is not itself a reconciliation wait, with no exit code and no usage
+ * beyond a zero-work receipt. This does not prove that no provider work ran:
+ * only the executor that knows its adapter was never entered can add that. */
+export function isStaleDispatchGateCancellation(
+  run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson" | "exitCode" | "usageJson">,
+): boolean {
+  return run.runtimeMode === "legacy" && run.status === "cancelled" &&
+    staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) &&
+    run.resultJson?.stopReason === run.errorCode && run.resultJson?.timeoutSource === "stale_queued_run_gate" &&
+    run.exitCode === null && isZeroWorkUsage(run.usageJson);
+}
+
 /** A dispatch cancellation is not an interrupted provider attempt. Historical
  * rows need no new receipt, but every retained execution reference must agree. */
 export function neverStartedDispatchCancellationPredicate() {
@@ -104,11 +125,7 @@ export async function isPreDispatchReviewWaitVerified(db: Db, run: Run): Promise
       isNull(heartbeatRuns.exitCode),
     )).limit(1);
     if (!terminal) return false;
-    // Accounting may have recorded a zero-work receipt after cancellation.
-    const usage = terminal.usage;
-    if (usage !== null && (usage.accountingProviderWorkStarted !== false ||
-        Object.keys(usage).some(key => !["ledgerScope", "accountingReceiptReady", "accountingReceiptSequence",
-          "accountingReceiptSourceId", "accountingProviderWorkStarted", "accountingReceiptSourceFences"].includes(key)))) return false;
+    if (!isZeroWorkUsage(terminal.usage)) return false;
     return hasNoRetainedDispatchEvidence(db, run);
   }
   if (!isPreDispatchReviewWait(run)) return false;

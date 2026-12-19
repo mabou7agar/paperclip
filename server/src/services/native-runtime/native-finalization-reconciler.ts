@@ -18,6 +18,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import {
   createOwnershipReportState,
   DEFERRED_INTENT_NOT_PROMOTED,
+  DEFERRED_INTERACTION_ANSWER_HELD,
   USER_COMMENT_DROPPED_BY_STALE_RUN,
   USER_COMMENT_WITHOUT_WAKE,
   ownershipReportFingerprint,
@@ -26,6 +27,7 @@ import {
   type OwnershipReport,
 } from "../recovery/ownership-invariant-report.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
+import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -850,6 +852,16 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
       retryNeeded = true;
       logger.warn({ err: error, commentId: violation.recordId }, "could not save a user comment without a wake");
     }
+  }
+  // A held answer carries no executionWait, so the company promotion above
+  // would not touch it: hint the saved wake itself. Its release admission
+  // settles a stale-gate source run from evidence, or keeps holding it. Only
+  // on first report: the hint itself wakes this worker, so re-hinting a held
+  // row would repeat a full pass every interval.
+  for (const violation of (report.newViolations ?? []).filter(row => row.reason === DEFERRED_INTERACTION_ANSWER_HELD)) {
+    if (!violation.companyId) continue;
+    await db.transaction(tx => notifyDeferredExecutionWork(tx, { companyId: violation.companyId!, requestId: violation.recordId }))
+      .catch(error => { retryNeeded = true; logger.warn({ err: error, requestId: violation.recordId }, "held answer backstop hint failed"); });
   }
   const companies = new Set(report.violations.filter(violation => violation.reason === DEFERRED_INTENT_NOT_PROMOTED)
     .flatMap(violation => violation.companyId ? [violation.companyId] : []));

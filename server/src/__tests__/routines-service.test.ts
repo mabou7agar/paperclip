@@ -19,7 +19,9 @@ import {
   folders,
   heartbeatRuns,
   instanceSettings,
+  issueComments,
   issueInboxArchives,
+  issueThreadInteractions,
   issues,
   projectWorkspaces,
   projects,
@@ -1079,6 +1081,123 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues).toHaveLength(2);
     expect(routineIssues.map((issue) => issue.id)).toContain(previousIssue.id);
     expect(routineIssues.map((issue) => issue.id)).toContain(run.linkedIssueId);
+  });
+
+  async function seedIdleInReviewRoutineIssue(
+    f: Awaited<ReturnType<typeof seedFixture>>,
+    opts: { originFingerprint?: string; routine?: Routine } = {},
+  ) {
+    const routine = opts.routine ?? f.routine;
+    const issue = await f.issueSvc.create(f.companyId, {
+      projectId: routine.projectId,
+      title: routine.title,
+      status: "todo",
+      priority: routine.priority,
+      assigneeAgentId: routine.assigneeAgentId,
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: randomUUID(),
+      originFingerprint: opts.originFingerprint ?? "older-revision-fingerprint",
+    });
+    await db
+      .update(issues)
+      .set({ status: "in_review", createdAt: new Date(Date.now() - 86_400_000) })
+      .where(eq(issues.id, issue.id));
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId: f.companyId,
+      issueId: issue.id,
+      kind: "ask_user_questions",
+      status: "pending",
+      title: "Digest follow-up",
+      createdByAgentId: f.agentId,
+      addresseeUserId: "board-user",
+      effectiveResolverPolicy: "human_only",
+      payload: {
+        version: 1,
+        questions: [{ id: "next", prompt: "Act on this digest?", options: [{ id: "yes", label: "Yes" }], selectionMode: "single", required: true, allowOther: true }],
+      },
+    });
+    return { issue, interactionId };
+  }
+
+  it("supersedes an idle in_review execution issue when a new one is created", async () => {
+    const f = await seedFixture();
+    const { issue: previous, interactionId } = await seedIdleInReviewRoutineIssue(f);
+
+    const run = await f.svc.runRoutine(f.routine.id, { source: "manual" });
+    expect(run.status).toBe("issue_created");
+    expect(run.linkedIssueId).not.toBe(previous.id);
+
+    const [closed] = await db.select().from(issues).where(eq(issues.id, previous.id));
+    expect(closed?.status).toBe("done");
+    const [fresh] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+    expect(fresh?.status).toBe("todo");
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, previous.id));
+    expect(comments.map((comment) => comment.body)).toContain(`Superseded by ${fresh!.identifier}`);
+    const [interaction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, interactionId));
+    expect(interaction?.status).not.toBe("pending");
+  });
+
+  it("keeps an in_review execution issue open while a heartbeat run is live on it", async () => {
+    const f = await seedFixture();
+    const bound = await seedIdleInReviewRoutineIssue(f);
+    const boundRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: boundRunId, companyId: f.companyId, agentId: f.agentId, status: "running",
+      contextSnapshot: { issueId: bound.issue.id },
+    });
+    await db.update(issues).set({ executionRunId: boundRunId }).where(eq(issues.id, bound.issue.id));
+    const snapshotOnly = await seedIdleInReviewRoutineIssue(f);
+    await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, status: "queued",
+      contextSnapshot: { issueId: snapshotOnly.issue.id },
+    });
+
+    // Different fingerprints: neither is coalesced, so a new issue is created.
+    const run = await f.svc.runRoutine(f.routine.id, { source: "manual" });
+    expect(run.status).toBe("issue_created");
+
+    const rows = await db
+      .select({ id: issues.id, status: issues.status })
+      .from(issues)
+      .where(eq(issues.originId, f.routine.id));
+    expect(rows).toHaveLength(3);
+    expect(rows.find((row) => row.id === bound.issue.id)?.status).toBe("in_review");
+    expect(rows.find((row) => row.id === snapshotOnly.issue.id)?.status).toBe("in_review");
+  });
+
+  it("still coalesces into a live in_review execution issue without closing it", async () => {
+    const f = await seedFixture();
+    const first = await f.svc.runRoutine(f.routine.id, { source: "manual" });
+    expect(first.status).toBe("issue_created");
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, first.linkedIssueId!));
+
+    const second = await f.svc.runRoutine(f.routine.id, { source: "manual" });
+    expect(second.status).toBe("coalesced");
+    expect(second.linkedIssueId).toBe(first.linkedIssueId);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, first.linkedIssueId!));
+    expect(issue?.status).toBe("in_review");
+  });
+
+  it("leaves idle in_review execution issues open for always_enqueue routines", async () => {
+    const f = await seedFixture();
+    const routine = await f.svc.update(f.routine.id, { concurrencyPolicy: "always_enqueue" }, {});
+    const { issue: previous, interactionId } = await seedIdleInReviewRoutineIssue(f, { routine: routine! });
+
+    const run = await f.svc.runRoutine(f.routine.id, { source: "manual" });
+    expect(run.status).toBe("issue_created");
+    const [kept] = await db.select().from(issues).where(eq(issues.id, previous.id));
+    expect(kept?.status).toBe("in_review");
+    const [interaction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, interactionId));
+    expect(interaction?.status).toBe("pending");
   });
 
   it("creates draft routines without a project or default assignee", async () => {
