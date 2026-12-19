@@ -150,17 +150,26 @@ export function buildCodexAcpConfig(config: Record<string, unknown>): Record<str
     if (match) networkAccess = match[1] === "true";
   }
 
-  // ACP approvals and Codex's native sandbox are separate controls. Use the
-  // same bypass decision as the CLI lane, then apply the native preset before
-  // every turn (including resumed sessions). Explicit restrictions win.
+  // ACP approvals and Codex's native sandbox are separate controls. Like the
+  // Claude lane (--dangerously-skip-permissions), Codex runs without its own
+  // OS sandbox (bubblewrap/landlock/seatbelt) and relies on Paperclip's
+  // container/sandbox isolation: "agent-full-access" = approval "never" +
+  // "danger-full-access". The acpx engine applies this preset to every
+  // codex-acp process, including resumed sessions (via INITIAL_AGENT_MODE, see
+  // acpx-engine/execute.ts). Only restrictions the agent config asks for
+  // explicitly keep a native sandbox: deny-all/approve-reads or a read-only
+  // sandbox => "read-only"; dangerouslyBypassApprovalsAndSandbox=false,
+  // explicit sandbox/approval args, or an explicit network denial => "agent".
+  // The controller-derived PAPERCLIP_RUNNER_NETWORK_ACCESS=disabled no longer
+  // downgrades to the native sandbox, matching the Claude lane (OSA-1031).
   const codexArgs = buildCodexExecArgs(config, { networkAccess }).args;
   const readOnly = permissionMode === "deny-all" || permissionMode === "approve-reads"
     || codexArgs.some((arg, index) => /^(?:--sandbox=|-s=)read-only$/.test(arg)
       || /^(?:(?:--config=|-c=?)\s*)?sandbox_mode\s*=\s*["']?read-only["']?$/.test(arg)
       || (arg === "read-only" && ["--sandbox", "-s"].includes(codexArgs[index - 1] ?? "")));
   const codexSessionMode = readOnly ? "read-only"
-    : networkAccess && env.PAPERCLIP_RUNNER_NETWORK_ACCESS !== "disabled"
-      && codexArgs.includes("--dangerously-bypass-approvals-and-sandbox") ? "agent-full-access" : "agent";
+    : networkAccess && codexArgs.includes("--dangerously-bypass-approvals-and-sandbox")
+      ? "agent-full-access" : "agent";
 
   return {
     ...config,
