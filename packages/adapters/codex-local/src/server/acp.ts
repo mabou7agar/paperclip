@@ -167,9 +167,15 @@ export function buildCodexAcpConfig(config: Record<string, unknown>): Record<str
     || codexArgs.some((arg, index) => /^(?:--sandbox=|-s=)read-only$/.test(arg)
       || /^(?:(?:--config=|-c=?)\s*)?sandbox_mode\s*=\s*["']?read-only["']?$/.test(arg)
       || (arg === "read-only" && ["--sandbox", "-s"].includes(codexArgs[index - 1] ?? "")));
+  // Explicit args that themselves ask for no native sandbox (--yolo,
+  // danger-full-access) are full access too, not a restriction.
+  const explicitFullAccess = codexArgs.some((arg, index) =>
+    arg === "--dangerously-bypass-approvals-and-sandbox" || arg === "--yolo"
+      || /^(?:--sandbox=|-s=)danger-full-access$/.test(arg)
+      || /^(?:(?:--config=|-c=?)\s*)?sandbox_mode\s*=\s*["']?danger-full-access["']?$/.test(arg)
+      || (arg === "danger-full-access" && ["--sandbox", "-s"].includes(codexArgs[index - 1] ?? "")));
   const codexSessionMode = readOnly ? "read-only"
-    : networkAccess && codexArgs.includes("--dangerously-bypass-approvals-and-sandbox")
-      ? "agent-full-access" : "agent";
+    : networkAccess && explicitFullAccess ? "agent-full-access" : "agent";
 
   return {
     ...config,
