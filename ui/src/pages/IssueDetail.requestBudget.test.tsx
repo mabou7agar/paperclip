@@ -565,6 +565,39 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(queuedCommentPolls).toEqual([]);
   });
 
+  it("does not poll full history for an idle In Progress task and still refreshes invalidated history", async () => {
+    vi.useFakeTimers();
+    liveState.issue = { ...BASE_ISSUE, status: "in_progress", executionRunId: null };
+    liveState.liveRuns = [];
+    const historyReads = () => requests.filter((r) => /\/api\/issues\/[^/]+\/runs(\?|$)/.test(r.split(" ")[1] ?? ""));
+
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(client.getQueryCache().findAll({ queryKey: queryKeys.issues.runs(ISSUE_KEY) }).length).toBeGreaterThan(0);
+
+    const initialReads = historyReads().length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(historyReads()).toHaveLength(initialReads);
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.issues.runs(ISSUE_KEY) });
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(historyReads().length).toBeGreaterThan(initialReads);
+  });
+
   it("requires hover dwell before firing navigation prefetch so sweeping across task links fires 0 requests", async () => {
     vi.useFakeTimers();
     function SweepRow({ id }: { id: string }) {

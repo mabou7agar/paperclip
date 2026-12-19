@@ -16,6 +16,7 @@ import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
+import { issueService, type IssuePostCommitAction } from "../issues.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
@@ -648,6 +649,34 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(run).toMatchObject({ agentId: f.agent.id, status: "queued" });
     expect(run.contextSnapshot).toMatchObject({ issueId: f.issue.id, wakeReason: "chat_task_completed" });
     expect(f.deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it("notifies chat completion delivery after a caller-owned close commits and queues the closed-task follow-up check", async () => {
+    const f = await waitingConversationFixture();
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
+      status: "succeeded", finishedAt: new Date(), contextSnapshot: { issueId: f.issue.id, conversationSessionGeneration: 0 } }).returning();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Handed-off task",
+      status: "in_progress", createdByAgentId: f.agent.id }).returning();
+    await recordChatHandoff(db, task, source.id);
+    const notified = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatCompletion, notified);
+    try {
+      const actions: IssuePostCommitAction[] = [];
+      await db.transaction(async tx => {
+        await issueService(db).update(task.id, { status: "done" }, tx, [], actions);
+        expect(notified).not.toHaveBeenCalled();
+      });
+      await vi.waitFor(() => expect(notified).toHaveBeenCalledTimes(1));
+      expect(actions).toEqual([{ type: "check_closed_issue_follow_ups", companyId: task.companyId, issueId: task.id }]);
+      const rolledBack: IssuePostCommitAction[] = [];
+      await expect(db.transaction(async tx => {
+        await issueService(db).update(task.id, { status: "todo" }, tx, [], rolledBack);
+        throw new Error("rollback");
+      })).rejects.toThrow("rollback");
+      expect(notified).toHaveBeenCalledTimes(1);
+      expect((await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, task.id)))
+        .map(row => row.status)).toEqual(["pending"]);
+    } finally { unsubscribe(); }
   });
 
   async function fixture(status = "running") {
