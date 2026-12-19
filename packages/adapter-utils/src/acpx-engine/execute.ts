@@ -2175,6 +2175,18 @@ async function buildRuntime(input: {
       );
     }
     if (codexStartupConfig.value) env.CODEX_CONFIG = codexStartupConfig.value;
+    // codex-acp keeps the session mode (approval + native sandbox preset) only
+    // in memory, and every session/new, session/load and session/resume resets
+    // it to process.env.INITIAL_AGENT_MODE (default "agent" = on-request +
+    // workspace-write). acpx replays the desired mode only for freshly created
+    // sessions, and on resumed runs set_config_option lands on a throwaway
+    // control process, so without this every resumed turn silently ran under
+    // Codex's workspace-write sandbox (bwrap) instead of the requested
+    // "agent-full-access" (OSA-1031). Seed the requested mode into every
+    // codex-acp process. Set after the config-env loop so user env cannot
+    // override it, and kept out of resolvedAdapterEnv: requestedAgentMode is
+    // already part of the session fingerprint.
+    if (requestedAgentMode) env.INITIAL_AGENT_MODE = requestedAgentMode;
   }
 
   let skillPromptInstructions = "";
