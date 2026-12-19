@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, authUsers, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -21,6 +21,9 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
+import { answeredQuestionWakeKey } from "../blocked-task-question-answer.js";
+import { settleStaleGateCancellationFromEvidence } from "../legacy-execution-recovery.js";
+import { createOwnershipReportState, DEFERRED_INTERACTION_ANSWER_HELD, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
 
@@ -903,6 +906,132 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
       .toMatchObject({ status: "queued", startedAt: null });
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it.each(["settled", "adapter_event", "lease_held", "no_usage_receipt", "handed_off"] as const)(
+    "OSA-869: recovery settles a stale-gate cancelled question run from its receipts and delivers the held answer (%s)", async variant => {
+      // Production shape: the assignee asked, a reviewer's question run was
+      // cancelled by the checkout-conflict gate after "run started" with no
+      // pre-dispatch receipt, and its executor ended before any settlement.
+      // The assignee's saved answer stayed deferred with nothing to promote it.
+      const [company] = await db.insert(companies).values({ name: "OSA-869 shape", issuePrefix: "OS" }).returning();
+      const [assignee] = await db.insert(agents).values({ companyId: company.id, name: "Backend Engineer B", role: "engineer",
+        status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+      const [reviewer] = await db.insert(agents).values({ companyId: company.id, name: "QA Engineer", role: "qa",
+        status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+      const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Blocked on a question", status: "in_progress",
+        assigneeAgentId: assignee.id }).returning();
+      const at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+      const [asked] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: assignee.id, status: "succeeded",
+        runtimeMode: "legacy", invocationSource: "assignment", contextSnapshot: { issueId: issue.id }, createdAt: at(40),
+        startedAt: at(40), finishedAt: at(38) }).returning();
+      // The assignee asked the reviewer and parked the task on that question.
+      const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id,
+        createdByAgentId: assignee.id, addresseeAgentId: reviewer.id, sourceRunId: asked.id, continuationPolicy: "wake_assignee",
+        kind: "ask_user_questions", status: "answered", resolvedByAgentId: reviewer.id, resolvedAt: new Date(),
+        payload: { version: 1, questions: [{ id: "q", prompt: "Which recipe?", selectionMode: "single",
+          options: [{ id: "a", label: "Recipe A" }] }] } }).returning();
+      const unblockDescriptor = { owner: { agentId: assignee.id }, action: `Consume recipe answer ${interaction.id}, then finish` };
+      const [parked] = await db.update(issues).set({ status: "blocked", unblockDescriptor }).where(eq(issues.id, issue.id)).returning();
+      await db.insert(activityLog).values({ companyId: company.id, actorType: "agent", actorId: assignee.id, agentId: assignee.id,
+        runId: asked.id, action: "issue.updated", entityType: "issue", entityId: issue.id,
+        details: { status: "blocked", statusVersion: parked.statusVersion, unblockDescriptor } });
+      await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: assignee.id, status: "cancelled", runtimeMode: "legacy",
+        invocationSource: "automation", errorCode: "answer_continuation_held", contextSnapshot: { issueId: issue.id }, createdAt: at(37),
+        finishedAt: at(37), resultJson: { stopReason: "answer_continuation_held", timeoutSource: "stale_queued_run_gate" } });
+      const usage: Record<string, unknown> = { ledgerScope: { issueId: issue.id, projectId: null, billingCode: null },
+        accountingReceiptReady: false, accountingReceiptSequence: 0, accountingReceiptSourceId: randomUUID(),
+        accountingProviderWorkStarted: false, accountingReceiptSourceFences: {} };
+      if (variant === "handed_off") usage.budgetDispatch = { reservationId: randomUUID(), handedOffAt: at(36).toISOString() };
+      const [question] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: reviewer.id, status: "cancelled",
+        runtimeMode: "legacy", invocationSource: "automation", errorCode: "issue_interaction_changed",
+        error: "Cancelled because the addressed interaction was resolved, changed, or is no longer authorized",
+        contextSnapshot: { issueId: issue.id, wakeReason: "interaction_pending", interactionId: interaction.id },
+        createdAt: at(36), startedAt: at(36), runtimeModeResolvedAt: at(35), executionStage: "settled", finishedAt: at(35),
+        usageJson: variant === "no_usage_receipt" ? null : usage,
+        resultJson: { stopReason: "issue_interaction_changed", timeoutFired: false, timeoutSource: "stale_queued_run_gate",
+          timeoutConfigured: false, effectiveTimeoutSec: 0 } }).returning();
+      const events = [["lifecycle", "info", "Using implementation profile codex"],
+        ["legacy.case_handoff_cleanup_intent", "info", "Recorded owned local cleanup before legacy provider dispatch."],
+        ["lifecycle", "info", "run started"], ...(variant === "adapter_event" ? [["adapter.invoke", "info", "adapter invoked"]] : []),
+        ["lifecycle", "warn", "Cancelled because the addressed interaction was resolved, changed, or is no longer authorized"],
+        ["lifecycle", "info", "run scratch cleaned"], ["lifecycle", "info", "task.run.measured"]];
+      await db.insert(heartbeatRunEvents).values(events.map(([eventType, level, message], index) => ({ companyId: company.id,
+        runId: question.id, agentId: reviewer.id, seq: index + 1, eventType, stream: "system", level, message })));
+      await db.insert(environmentLeases).values({ companyId: company.id, issueId: issue.id, heartbeatRunId: question.id,
+        provider: "local", status: variant === "lease_held" ? "active" : "expired", releasedAt: variant === "lease_held" ? null : at(35) });
+      const [answer] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: assignee.id,
+        source: "automation", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "agent",
+        requestedByActorId: reviewer.id, requestedAt: at(36), createdAt: at(36), idempotencyKey: answeredQuestionWakeKey(interaction.id),
+        payload: { issueId: issue.id, mutation: "interaction", sourceRunId: asked.id, interactionId: interaction.id,
+          interactionKind: "ask_user_questions", interactionStatus: "answered", externalChatContinuation: false,
+          _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_commented",
+            source: "issue.interaction.respond", interactionId: interaction.id, interactionKind: "ask_user_questions",
+            interactionStatus: "answered", mutation: "interaction", sourceRunId: asked.id } } }).returning();
+
+      // Before recovery the report flags the held answer: nothing visible holds the task.
+      const flagged = async () => (await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: false }))
+        .violations.filter(violation => violation.recordId === answer.id);
+      expect(await flagged()).toEqual([expect.objectContaining({ rule: "I4_exactly_once_intent", kind: "wake_request_deferred",
+        reason: DEFERRED_INTERACTION_ANSWER_HELD, issueId: issue.id, companyId: company.id })]);
+
+      const deps = callbacks(db);
+      deps.getAgent.mockImplementation(async id => id === assignee.id ? assignee : reviewer);
+      const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+        resolveResponsibleUserId: async () => "responsible-user",
+        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+        resolveSessionBeforeForWakeup: async () => null,
+      }), recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+      const controlDeps = runControlCallbacks(db);
+      vi.mocked(controlDeps.wakeQueue.releaseIssueExecution).mockImplementation(release);
+      deps.releaseIssueExecutionAndPromote.mockImplementation(createHeartbeatRunControl(db, controlDeps).releaseIssueExecutionAndPromote);
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        await createHeartbeatQueue(db, deps).resumeQueuedRuns();
+        const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, question.id));
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, answer.id));
+        const held = warn.mock.calls.filter(([, message]) => message === "stranded queue left deferred after release admission");
+        if (variant !== "settled") {
+          // Any execution evidence keeps the hold, and keeps it visible.
+          expect(source.resultJson?.executionRecovery).toBeUndefined();
+          expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+          expect(held).toEqual([[expect.objectContaining({ queueId: answer.id, sourceRunId: question.id }), expect.any(String)]]);
+          expect(await flagged()).toHaveLength(1);
+          return;
+        }
+        expect(source.resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+        // Settling a stale-gate cancellation has no side effect on the task itself.
+        const [task] = await db.select().from(issues).where(eq(issues.id, issue.id));
+        expect(task.status).toBe("blocked");
+        expect(held).toEqual([]);
+        expect(wake).toMatchObject({ status: "queued", runId: expect.any(String) });
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!)))[0])
+          .toMatchObject({ agentId: assignee.id, contextSnapshot: expect.objectContaining({ issueId: issue.id }) });
+        expect(await flagged()).toEqual([]);
+      } finally { warn.mockRestore(); }
+    });
+
+  it.each(["issue_not_found", "issue_not_in_progress", "issue_assignee_changed", "issue_waiting_for_response",
+    "issue_continuation_waiting_on_review", "issue_dependencies_blocked", "issue_blocked", "issue_execution_lock_changed",
+    "issue_terminal_status", "issue_review_participant_changed", "issue_interaction_changed", "answer_continuation_held",
+    "execution_reconciliation_required"])("settles a %s stale-gate cancellation from evidence without touching the task", async errorCode => {
+    const { company, agent, issue, run } = await fixture("running");
+    await db.update(issues).set({ status: "blocked", executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issue.id));
+    const [before] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({ status: "cancelled", runtimeMode: "legacy", errorCode, finishedAt: new Date(),
+      usageJson: { accountingProviderWorkStarted: false },
+      resultJson: { stopReason: errorCode, timeoutSource: "stale_queued_run_gate", timeoutFired: false } }).where(eq(heartbeatRuns.id, run.id));
+    const wakes = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, company.id));
+    const settled = await settleStaleGateCancellationFromEvidence(db, { companyId: company.id, runId: run.id });
+    if (errorCode === "execution_reconciliation_required") expect(settled).toBeNull();
+    else expect(settled?.resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+    const [after] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect({ status: after.status, statusVersion: after.statusVersion, assigneeAgentId: after.assigneeAgentId })
+      .toEqual({ status: before.status, statusVersion: before.statusVersion, assigneeAgentId: agent.id });
+    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, company.id)))
+      .toEqual(wakes);
+    // A second reading changes nothing.
+    expect(await settleStaleGateCancellationFromEvidence(db, { companyId: company.id, runId: run.id })).toBeNull();
   });
 
   it.each(["legacy", "native"])("periodic recovery preserves a paused recipient through the real %s release adapter", async runtimeMode => {

@@ -511,6 +511,26 @@ export async function settleCancelledLegacyPreparation(
   });
 }
 
+/**
+ * The same settlement without the executor, for a run whose executor already
+ * finished (for example before a restart, or before this settlement existed).
+ * The stale-dispatch gate cancels a running legacy run only under the run
+ * lock and before the provider handoff: the checkout-conflict gate runs
+ * before the adapter, and the resolved-interaction gate refuses a run already
+ * handed off. A cancelled run never runs again, so that receipt proves the
+ * adapter was not entered after it. The explicit zero-work accounting receipt
+ * (which also excludes a budget handoff) and the settlement's own guards (no
+ * process, session, execution event or held lease) cover anything before it.
+ */
+export async function settleStaleGateCancellationFromEvidence(
+  db: Db, input: { companyId: string; runId: string },
+): Promise<Run | null> {
+  const [run] = await db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  if (!run || !isStaleDispatchGateCancellation(run) || run.usageJson?.accountingProviderWorkStarted !== false) return null;
+  return settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false });
+}
+
 /** Capture the required-file obligation before unrelated host writes. Keeps
  * execution ownership while the adapter's host finalization is still running. */
 export async function recordLegacyWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource) {
