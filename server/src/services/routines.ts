@@ -6,7 +6,7 @@ import { verifyAppWebhook } from "./app-webhook.js";
 import { authenticateWebhookCreationRun, validateCreationRun } from "./task-creation-provenance.js";
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1605,6 +1605,75 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
   }
 
+  /**
+   * Coalescing only matches open issues with a live heartbeat run, so an idle
+   * `in_review` copy (e.g. a digest waiting on an unanswered card) never
+   * coalesces and each run adds another one. Once a newer execution issue
+   * exists, close the older idle in_review copies of the same routine origin.
+   * Matched on origin, not fingerprint, so copies from earlier revisions go too.
+   * Best effort: never fails the dispatch.
+   */
+  async function supersedeIdleInReviewExecutionIssues(input: {
+    companyId: string;
+    routineId: string;
+    originKind: string;
+    originId: string;
+    newIssueId: string;
+  }) {
+    try {
+      const newIssue = await db
+        .select({ id: issues.id, identifier: issues.identifier, createdAt: issues.createdAt })
+        .from(issues)
+        .where(and(eq(issues.id, input.newIssueId), eq(issues.companyId, input.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!newIssue) return;
+      const stale = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, input.companyId),
+            eq(issues.originKind, input.originKind),
+            eq(issues.originId, input.originId),
+            eq(issues.status, "in_review"),
+            visibleIssueCondition(),
+            ne(issues.id, newIssue.id),
+            lt(issues.createdAt, newIssue.createdAt),
+            isNull(issues.executionRunId),
+            notExists(
+              db
+                .select({ id: heartbeatRuns.id })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.companyId, issues.companyId),
+                    inArray(heartbeatRuns.status, LIVE_HEARTBEAT_RUN_STATUSES),
+                    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = cast(${issues.id} as text)`,
+                  ),
+                ),
+            ),
+          ),
+        );
+      const label = newIssue.identifier ?? newIssue.id;
+      for (const row of stale) {
+        try {
+          await issueSvc.update(row.id, { status: "done", actorUserId: null, actorAgentId: null });
+          await issueSvc.addComment(row.id, `Superseded by ${label}`, {}, { authorType: "system" });
+        } catch (err) {
+          logger.warn(
+            { err, routineId: input.routineId, issueId: row.id, supersededBy: newIssue.id },
+            "failed to supersede idle in_review routine execution issue",
+          );
+        }
+      }
+    } catch (err) {
+      logger.warn(
+        { err, routineId: input.routineId, issueId: input.newIssueId },
+        "failed to look up idle in_review routine execution issues to supersede",
+      );
+    }
+  }
+
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
     return finalizeRoutineRun(executor, runId, patch);
   }
@@ -2014,6 +2083,21 @@ export function routineService(
         return failed ?? createdRun;
       }
     });
+
+    if (
+      !reusedExistingRun &&
+      run.status === "issue_created" &&
+      run.linkedIssueId &&
+      input.routine.concurrencyPolicy === "coalesce_if_active"
+    ) {
+      await supersedeIdleInReviewExecutionIssues({
+        companyId: input.routine.companyId,
+        routineId: input.routine.id,
+        originKind: issueOriginKind,
+        originId: issueOriginId,
+        newIssueId: run.linkedIssueId,
+      });
+    }
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
