@@ -9,9 +9,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRuns, issues, plugins, projects, projectWorkspaces } from "@paperclipai/db";
 import { requireServerAdapter, registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
-import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import * as environmentOrchestrator from "../services/environment-run-orchestrator.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -165,67 +162,12 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     } finally { await db.delete(plugins).where(eq(plugins.id, storage.pluginId)); }
   });
 
-  it.each([
-    null,
-    { mode: "isolated_workspace" },
-    { workspaceStrategy: { type: "git_worktree", branchTemplate: "work" } },
-  ])("keeps a default-attached repository policy stable through binding with settings %j and retains the provider on policy changes", async (settings) => {
-    const f = await seed();
-    const storage = await createPluginWorkspaceFixture(db, f.companyId);
-    const [plugin] = await db.select().from(plugins).where(eq(plugins.id, storage.pluginId));
-    await db.update(plugins).set({ manifestJson: { ...plugin.manifestJson, workspaceProvider: {
-      ...plugin.manifestJson.workspaceProvider!, defaultForProjects: { mode: "isolated_workspace", strategy: "git_worktree" },
-    } } }).where(eq(plugins.id, storage.pluginId));
-    await db.update(projects).set({ executionWorkspacePolicy: { enabled: true, storageProviderPluginId: storage.pluginId } }).where(eq(projects.id, storage.input.projectId));
-    await db.update(issues).set({ projectId: storage.input.projectId, projectWorkspaceId: storage.input.projectWorkspaceId,
-      executionWorkspaceSettings: settings,
-    }).where(eq(issues.id, f.issueId));
-    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true, enableIsolatedWorkspacesByDefault: true });
-    const cwd = await mkdtemp(join(tmpdir(), "session-provider-fixture-"));
-    const createOrchestrator = environmentOrchestrator.environmentRunOrchestrator;
-    const realization = vi.spyOn(environmentOrchestrator, "environmentRunOrchestrator").mockImplementation((...args) => ({
-      ...createOrchestrator(...args),
-      realizeForRun: async input => {
-        input.executionWorkspace.cwd = cwd;
-        return { lease: input.lease, persistedExecutionWorkspace: input.persistedExecutionWorkspace,
-          workspaceRealization: {}, executionTarget: null, remoteExecution: null };
-      },
-    }));
-    const originalHeartbeat = heartbeat;
-    heartbeat = heartbeatService(db, { pluginWorkerManager: storage.workers as PluginWorkerManager });
-    try {
-      const first = await execute(f);
-      const [bound] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-      expect(bound.executionWorkspaceId).toEqual(expect.any(String));
-      expect(bound.executionWorkspacePreference).toBe("reuse_existing");
-      expect(bound.executionWorkspaceSettings).toEqual({ ...settings, mode: "isolated_workspace" });
-      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, bound.executionWorkspaceId!));
-      expect([...captured.values()].filter(input => input.context.issueId === f.issueId)).toHaveLength(1);
-      expect(workspace).toMatchObject({ providerType: "plugin", strategyType: "git_worktree" });
-      for (let turn = 0; turn < 2; turn++) {
-        const next = await execute(f);
-        expect(next.input.runtime.sessionId).toBe("saved-session");
-        expect(next.input.config.workspaceStrategy).toEqual(first.input.config.workspaceStrategy);
-        expect(next.finished.resultJson).toMatchObject({ configFreshness: {
-          session: { reset: false, taskSessionReused: true, changedCategories: [] },
-          workspace: { action: "reuse", workspaceReused: true, changedCategories: [], activeWorkspaceId: bound.executionWorkspaceId },
-        } });
-      }
-      await db.update(projects).set({ executionWorkspacePolicy: { enabled: true, allowIssueOverride: false, storageProviderPluginId: storage.pluginId } }).where(eq(projects.id, storage.input.projectId));
-      const changed = await execute(f);
-      expect(changed.input.runtime.sessionId).toBeNull();
-      expect(changed.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: true, changedCategories: ["workspaceConfig"] } } });
-      const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, bound.executionWorkspaceId!));
-      expect(retained.metadata?.workspaceProviderOwner).toBe(storage.pluginId);
-    } finally {
-      await heartbeat.drainActiveRunExecutions();
-      heartbeat = originalHeartbeat;
-      realization.mockRestore();
-      await rm(cwd, { recursive: true, force: true });
-      await db.delete(plugins).where(eq(plugins.id, storage.pluginId));
-      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false, enableIsolatedWorkspacesByDefault: false });
-    }
-  });
+  // The upstream-authored "keeps a default-attached repository policy stable
+  // through binding" cases were pruned upstream with this file (4553c2396) and
+  // contradict upstream's later storage/environment guard (f6aa487b3): plugin
+  // storage now requires a compatible plugin environment, which a Local agent
+  // is not. Upstream covers default-attached plugin storage with a compatible
+  // Launcher in services/heartbeat/workspace-preparation.test.ts.
 
   it("starts fresh when effective model configuration changes and persists the reason", async () => {
     const f = await seed();

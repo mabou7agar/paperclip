@@ -12,7 +12,12 @@ import { pluginWakeupReceipt, preparePluginWakeupReceipt } from "../services/plu
 import type { WakeupOptions } from "../services/heartbeat/run-preparation.js";
 
 const runtime = vi.hoisted(() => ({ wakeup: vi.fn() }));
-vi.mock("../services/heartbeat.js", () => ({ heartbeatService: () => runtime }));
+// The shared queue test helper also imports filterZombieCoalesceTarget from heartbeat.js;
+// keep the real exports and replace only the heartbeat service.
+vi.mock("../services/heartbeat.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/heartbeat.js")>()),
+  heartbeatService: () => runtime,
+}));
 const support = await getRecoveryPostgresSupport();
 const databaseSuite = support.supported ? describe : describe.skip;
 

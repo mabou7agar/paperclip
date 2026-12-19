@@ -77,7 +77,12 @@ d("heartbeat context_snapshot expression index migration", () => {
       "EXPLAIN SELECT id FROM agent_wakeup_requests WHERE company_id = '00000000-0000-0000-0000-000000000001' AND status = 'deferred_issue_execution' AND payload ->> 'issueId' = 'x' LIMIT 1",
     );
     const wakeText = wakePlan.map((r) => Object.values(r)[0]).join("\n");
-    expect(wakeText).toContain("agent_wakeup_requests_company_payload_issue_idx");
+    // Upstream's narrower active-status partial index (0535_happy_luminals)
+    // also covers this predicate; the planner may choose either one.
+    expect(wakeText).toMatch(/Index (?:Only )?Scan using agent_wakeup_requests_company_(?:payload_issue|active_issue)_idx/);
+    expect(wakeText).toContain("Index Cond:");
+    expect(wakeText).toContain("company_id");
+    expect(wakeText).toContain("issueId");
 
     // Idempotency: re-running the migration statements against an already
     // migrated database must be a no-op, not an error.

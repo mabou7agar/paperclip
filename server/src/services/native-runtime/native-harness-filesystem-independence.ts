@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import type { Stats } from "node:fs";
 import { lstat, open, opendir, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { basename, join, posix } from "node:path";
+import { basename, join } from "node:path";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { agentTaskSessions, companySkillRepositorySnapshots, companySkillVersions, environmentLeases,
   heartbeatRuns, issues, nativeHarnessBackups, nativeRunnerCheckpoints, nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -12,10 +12,11 @@ import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
-import { skillPackageStore } from "../skill-package-store.js";
+import { skillPackageStore, skillVersionFileMap } from "../skill-package-store.js";
 import { skillPackageManifest } from "../skill-package-files.js";
-import { assertSkillSnapshotPath, skillFileBytes } from "../skill-snapshot.js";
-import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "../skill-repository-package.js";
+import { assertSkillSnapshotPath, skillSnapshotHash } from "../skill-snapshot.js";
+import { repositoryRuntimeFiles } from "../skill-package-runtime.js";
+import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper } from "../skill-repository-package.js";
 import { captureLegacyDurablePrpCheckpoint, inspectDurablePrpCheckpointHeader, parseNativeExecutionInput,
   type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
@@ -38,6 +39,8 @@ import { verifyDurableNativeHarnessBackup } from "./native-harness-backup-storag
 const KEY = "nativeHarnessFilesystemIndependence";
 const SCHEMA = "paperclip.native-harness-filesystem-independence.v1";
 const WEB_SCHEMA = "paperclip.native-harness-web-evidence.v1";
+const CODEX_WEB_PROFILE_BEFORE_AUTH_REFRESH = "6f10c4b4424e84defcdb4c7e932921d09ea73dc0f39c96e61777c8b20c5f637b";
+const CODEX_WEB_PROFILE_WITH_AUTH_REFRESH = "e5248e68685fb06ae32336d9517d7054e8aff785bdfb220b4481823a82ff8e78";
 const terminal = ["succeeded", "failed", "cancelled", "interrupted", "timed_out"];
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const digest = (value: unknown) => nativeSha256(JSON.parse(JSON.stringify(value)));
@@ -149,7 +152,19 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
   return { anchor, execution, source, factsDigest, runs };
 }
 
+// Conversion deadlines are mutable, even at first preservation. Older v1
+// proofs omit the wrapper. The runtime digest still checks projected bytes.
+function versionDigest(version: typeof companySkillVersions.$inferSelect, previous?: string) {
+  const { repositoryWrapper, ...row } = version;
+  const stable = { ...row, migrationAt: null };
+  const original = digest(stable);
+  return repositoryWrapper == null || previous === original ? original : digest({ ...stable, repositoryWrapper });
+}
+
 async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
+  const previous = anchor.runnerProfileJson?.[KEY] as Receipt | undefined;
+  const inlineProofs = new Map<string, string>();
+  const prior = new Map(Array.isArray(previous?.versions) ? previous.versions.map(row => [row.id, row.digest]) : []);
   const preservation = readRuntimeSkillPreservation(anchor);
   const versions: Array<typeof companySkillVersions.$inferSelect> = [], packages = new Map<string, typeof companySkillRepositorySnapshots.$inferSelect>();
   const sources = [anchor];
@@ -167,11 +182,38 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
     if (skill.versionId) {
       const [version] = await db.select().from(companySkillVersions).where(and(eq(companySkillVersions.companyId, anchor.companyId), eq(companySkillVersions.id, skill.versionId)));
       if (!version) fail();
-      if (!versions.some(row => row.id === version.id)) versions.push(version);
+      if (versions.some(row => row.id === version.id)) continue;
       const id = version.repositorySnapshotId ?? version.packageSnapshotId;
-      if (!id) continue;
-      const [row] = await db.select().from(companySkillRepositorySnapshots).where(and(eq(companySkillRepositorySnapshots.companyId, anchor.companyId), eq(companySkillRepositorySnapshots.id, id)));
-      if (!row) fail(); packages.set(id, row);
+      const [row] = id ? await db.select().from(companySkillRepositorySnapshots).where(and(
+        eq(companySkillRepositorySnapshots.companyId, anchor.companyId), eq(companySkillRepositorySnapshots.id, id))) : [];
+      if (id && !row) fail();
+      // First-run versions can be converted after preservation. Bind their
+      // content and file mapping across that transition. Existing archive
+      // proofs still require the exact package receipt.
+      if (!version.repositorySnapshotId && !version.releaseId && (!row || prior.has(version.id))) {
+        const proof = versionDigest({ ...version, fileInventory: [],
+          packageSnapshotId: row?.contentHash ?? skillSnapshotHash(version.fileInventory),
+          packageFileMap: row ? version.packageFileMap : skillVersionFileMap(version.fileInventory) });
+        if (!prior.has(version.id) || prior.get(version.id) === proof) {
+          if (row && (row.storage?.provider !== "s3" || !row.storage.durable)) fail();
+          inlineProofs.set(version.id, proof);
+          versions.push(version);
+          continue;
+        }
+      }
+      // Existing release proofs bind the complete inline files. Keep that
+      // proof only if the new archive and mappings reproduce the same inputs.
+      if (prior.has(version.id) && version.releaseId && !version.repositorySnapshotId && version.fileInventory.length) {
+        const inline = { ...version, packageSnapshotId: null, packageFileMap: null, migrationAt: null };
+        if (prior.get(version.id) === versionDigest(inline)) {
+          if (row && (row.storage?.provider !== "s3" || !row.storage.durable || row.contentHash !== skillSnapshotHash(inline.fileInventory)
+            || digest(version.packageFileMap) !== digest(skillVersionFileMap(inline.fileInventory)))) fail();
+          versions.push(inline);
+          continue;
+        }
+      }
+      if (row) packages.set(row.id, row);
+      versions.push(version);
     } else {
       const asset = sourcePreservation?.assets.find(asset => asset.key === skill.key && asset.runtimeName === skill.runtimeName);
       if (!asset) fail();
@@ -183,16 +225,17 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
   }
   for (const row of packages.values()) if (row.storage?.provider !== "s3" || row.storage.durable !== true) fail();
   return { versions, packages, preservation,
-    bindings: { versions: versions.map(row => ({ id: row.id, digest: digest(row) })).sort((a, b) => a.id.localeCompare(b.id)),
+    bindings: { versions: versions.map(row => ({ id: row.id, digest: inlineProofs.get(row.id) ?? versionDigest(row, prior.get(row.id)) })).sort((a, b) => a.id.localeCompare(b.id)),
       packages: [...packages.values()].map(row => ({ id: row.id, digest: digest({ id: row.id, companyId: row.companyId,
         contentHash: row.contentHash, storage: row.storage }) })).sort((a, b) => a.id.localeCompare(b.id)) } };
 }
 
 function matchingReceipt(value: unknown, facts: Awaited<ReturnType<typeof databaseFacts>>, input: Scope,
-  bindings: Awaited<ReturnType<typeof assetBindings>>["bindings"], controller: ControllerBinding, web?: WebBinding): Receipt | null {
+  bindings: Awaited<ReturnType<typeof assetBindings>>["bindings"], controller: ControllerBinding, web?: WebBinding,
+  factsDigest = facts.factsDigest): Receipt | null {
     const receipt = value as Receipt | undefined;
     if (receipt?.schema !== (web ? WEB_SCHEMA : SCHEMA) || receipt.selectedSessionId !== input.selectedSessionId || receipt.scopeDigest !== input.scopeDigest
-      || receipt.lastRunId !== facts.anchor.id || receipt.sourceRunId !== facts.source.id || receipt.factsDigest !== facts.factsDigest
+      || receipt.lastRunId !== facts.anchor.id || receipt.sourceRunId !== facts.source.id || receipt.factsDigest !== factsDigest
       || !/^[a-f0-9]{64}$/.test(receipt.sourceCapabilityFingerprint) || !/^[a-f0-9]{64}$/.test(receipt.localFactsDigest)
       || !Number.isFinite(Date.parse(receipt.observedAt)) || !Array.isArray(receipt.packages) || !Array.isArray(receipt.versions)) return null;
     return digest(bindings) === receipt.assetsDigest && digest(receipt.packages) === digest(bindings.packages)
@@ -384,7 +427,7 @@ async function controllerBinding(db: Db, facts: Awaited<ReturnType<typeof databa
 
 async function preserveControllerEvidence(db: Db, facts: Awaited<ReturnType<typeof databaseFacts>>, input: Scope & {
   source: OriginalHarnessVolumeCapability; storage: StorageService; signal: AbortSignal;
-}, history?: CapturedHistory, web?: CapturedWeb): Promise<ControllerBinding> {
+}, history?: CapturedHistory, web?: CapturedWeb, existing?: ControllerBinding): Promise<ControllerBinding> {
   const material = await readLegacyNativeControllerArchiveSource(facts.source);
   if (material.paths.root !== scopedRunnerdStateRoot(facts.execution)) fail();
   if (material.controller === undefined && !web) {
@@ -410,6 +453,19 @@ async function preserveControllerEvidence(db: Db, facts: Awaited<ReturnType<type
     if (captured.records.size !== checkpoint.records.size || [...captured.records].some(([key, value]) => {
       const durable = checkpoint.records.get(key); return durable === undefined || digest(JSON.parse(value)) !== digest(JSON.parse(durable));
     })) fail();
+  }
+  if (existing) {
+    if (!existing.archive || existing.archive.controllerDigest !== (material.controller === undefined ? null : sha(material.controller))
+      || existing.archive.supervisorDigest !== (material.supervisor === undefined ? null : sha(material.supervisor))) fail();
+    const current = await controllerBinding(db, facts, existing.archive, false, history?.binding, web?.binding);
+    if (digest(current) !== digest(existing)) fail();
+    const descriptor = nativeControllerEvidenceDescriptor({ companyId: input.companyId, issueId: facts.anchor.nativeIssueId!,
+      runId: facts.source.id, controllerDigest: existing.archive.controllerDigest, supervisorDigest: existing.archive.supervisorDigest,
+      purpose: "filesystem_independence", history: history?.binding.entries, historyBindingDigest: history ? digest(history.binding) : undefined,
+      ...(web ? { web: { entries: web.binding.entries, bindingDigest: digest(web.binding) } } : {}) });
+    if (!await verifyDurableNativeHarnessBackup({ db, storage: input.storage, companyId: input.companyId,
+      scopeDigest: descriptor.scopeDigest, manifestSha256: descriptor.manifestSha256, backupId: existing.archive.id, signal: input.signal })) fail();
+    return current;
   }
   const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId),
     eq(nativeRunFinalizations.runId, facts.source.id)));
@@ -481,8 +537,12 @@ function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: 
     if (!web || typeof web.rootPresent !== "boolean" || typeof web.controllerAbsent !== "boolean" || !Array.isArray(web.entries)
       || !Array.isArray(web.skills) || !Array.isArray(web.excluded)
       || web.entries.length + web.excluded.length > NATIVE_CONTROLLER_WEB_LIMITS.entries
-      || web.profileDigest !== digest(webProfile(facts)) || digest(web.skills) !== digest(webSkills(facts))) return false;
+      || digest(web.skills) !== digest(webSkills(facts))) return false;
     const profiles = webProfile(facts), manifests = new Map(web.skills.map(skill => [skill.bundleDigest, skill.manifestDigest]));
+    const profileDigest = digest(profiles);
+    if (web.profileDigest !== profileDigest && !(resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "codex"
+      && profileDigest === CODEX_WEB_PROFILE_WITH_AUTH_REFRESH
+      && web.profileDigest === CODEX_WEB_PROFILE_BEFORE_AUTH_REFRESH)) return false;
     for (const [bundle, manifest] of manifests) if (!web.entries.some(entry => entry.path === `web-manifests/${bundle}.json`
       && entry.type === "file" && entry.sha256 === manifest)) return false;
     if (web.entries.some(entry => {
@@ -674,18 +734,20 @@ async function localFacts(facts: Awaited<ReturnType<typeof databaseFacts>>, asse
         let projectedFiles = manifest.files;
         if (version.repositorySnapshotId) {
           if (!version.repositorySkillPath) fail();
-          const wanted = new Set([version.repositorySkillPath, posix.join(posix.dirname(version.repositorySkillPath), "agents/openai.yaml")]);
-          const authored = [];
-          for (const file of manifest.files.filter(file => wanted.has(file.path))) {
+          let wrapper = version.repositoryWrapper;
+          if (wrapper == null) {
+            const file = manifest.files.find(file => file.path === version.repositorySkillPath);
+            if (!file) fail();
             const handle = await open(join(projected, REPOSITORY_CONTENT_DIR, file.path), constants.O_RDONLY | constants.O_NOFOLLOW);
-            try { const s = await handle.stat(); if (!s.isFile() || s.size !== file.size || s.size > 4 * 1024 * 1024) fail();
-              const bytes = await handle.readFile(); if (sha(bytes) !== file.sha256) fail();
-              authored.push({ ...file, content: bytes.toString(file.encoding) });
+            try {
+              const s = await handle.stat();
+              if (!s.isFile() || s.size !== file.size || s.size > 4 * 1024 * 1024) fail();
+              const bytes = await handle.readFile();
+              if (sha(bytes) !== file.sha256) fail();
+              wrapper = repositorySkillWrapper(file.path, { content: bytes.toString(file.encoding), encoding: file.encoding });
             } finally { await handle.close(); }
           }
-          projectedFiles = [...manifest.files.map(file => ({ ...file, path: `${REPOSITORY_CONTENT_DIR}/${file.path}` })),
-            ...repositorySkillProjection(authored, version.repositorySkillPath).filter(file => !file.path.startsWith(`${REPOSITORY_CONTENT_DIR}/`))
-              .map(file => { const bytes = skillFileBytes(file); return { ...file, size: bytes.length, sha256: sha(bytes), executable: Boolean(file.executable), encoding: file.encoding ?? "utf8" as const }; })];
+          projectedFiles = repositoryRuntimeFiles(manifest, version.repositorySkillPath, wrapper);
         } else if (version.packageFileMap) projectedFiles = version.packageFileMap.map(mapping => {
           const file = manifest.files.find(file => file.path === mapping.sourcePath); if (!file) fail(); return { ...file, path: mapping.path };
         });
@@ -707,18 +769,29 @@ async function localFacts(facts: Awaited<ReturnType<typeof databaseFacts>>, asse
 async function preserveWebEvidence(db: Db, input: Scope & {
   source: OriginalHarnessVolumeCapability; storage: StorageService; signal: AbortSignal;
 }) {
-  const facts = await databaseFacts(db, input, false, true), history = await captureAuthorityHistory(db, facts, input.signal);
+  const facts = await databaseFacts(db, input, false, true);
+  const previous = facts.anchor.runnerProfileJson?.[KEY] as Receipt | undefined;
+  const previousDigest = previous == null ? null : digest(previous);
+  if (previous != null && !previous.controller?.archive) fail();
+  const history = await captureAuthorityHistory(db, facts, input.signal);
   const web = await captureWebEvidence(facts, input.signal);
-  const controller = await preserveControllerEvidence(db, facts, input, history, web), bindings = { packages: [], versions: [] };
-  const previous = facts.anchor.runnerProfileJson?.[KEY];
+  const controller = await preserveControllerEvidence(db, facts, input, history, web, previous?.controller), bindings = { packages: [], versions: [] };
   if (previous != null) {
-    if (!await hasValidNativeHarnessFilesystemIndependence(db, input)) fail();
-    return { scopeDigest: input.scopeDigest, sourceRunId: facts.source.id, receiptDigest: digest(previous) };
+    if (!/^[a-f0-9]{64}$/.test(previous.factsDigest)
+      || !matchingReceipt(previous, facts, input, bindings, controller, web.binding, previous.factsDigest)) fail();
+    if (matchingReceipt(previous, facts, input, bindings, controller, web.binding)) {
+      if (!await hasValidNativeHarnessFilesystemIndependence(db, input)) fail();
+      await assertOriginalHarnessVolumeSource(input.source); input.signal.throwIfAborted();
+      return { scopeDigest: input.scopeDigest, sourceRunId: facts.source.id, receiptDigest: previousDigest! };
+    }
   }
   const receipt: Receipt = { schema: WEB_SCHEMA, selectedSessionId: input.selectedSessionId, scopeDigest: input.scopeDigest,
     lastRunId: facts.anchor.id, sourceRunId: facts.source.id, factsDigest: facts.factsDigest,
     sourceCapabilityFingerprint: input.source.fingerprint, localFactsDigest: web.localDigest,
     assetsDigest: digest(bindings), ...bindings, controller, web: web.binding, observedAt: new Date().toISOString() };
+  const previousReceiptState = previous ? { factsDigest: previous.factsDigest, localFactsDigest: previous.localFactsDigest,
+    sourceCapabilityFingerprint: previous.sourceCapabilityFingerprint, observedAt: previous.observedAt } : null;
+  if (previousReceiptState && digest({ ...receipt, ...previousReceiptState }) !== previousDigest) fail();
   let published = receipt;
   const publications: ActivityPublication[] = [];
   await db.transaction(async transaction => {
@@ -734,14 +807,16 @@ async function preserveWebEvidence(db: Db, input: Scope & {
     const existing = current.anchor.runnerProfileJson?.[KEY];
     if (existing != null) {
       const winner = matchingReceipt(existing, current, input, bindings, currentController, web.binding);
-      if (!winner) fail(); published = winner; return;
+      if (winner) { published = winner; return; }
     }
+    if ((existing == null ? null : digest(existing)) !== previousDigest) fail();
     await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...current.anchor.runnerProfileJson, [KEY]: receipt } })
       .where(and(eq(heartbeatRuns.id, current.anchor.id), eq(heartbeatRuns.companyId, input.companyId)));
     await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
       action: "native_harness_filesystem_independence_verified", entityType: "heartbeat_run", entityId: current.anchor.id,
       agentId: current.anchor.agentId, runId: current.anchor.id, details: { scopeDigest: input.scopeDigest, sourceRunId: current.source.id,
-        sourceCapabilityFingerprint: receipt.sourceCapabilityFingerprint, factsDigest: receipt.factsDigest, coverage: "web_evidence" } }, publications);
+        sourceCapabilityFingerprint: receipt.sourceCapabilityFingerprint, factsDigest: receipt.factsDigest, coverage: "web_evidence",
+        ...(previousReceiptState ? { previousReceiptDigest: previousDigest, previousReceiptState } : {}) } }, publications);
   });
   for (const publication of publications) publishActivity(publication);
   return { scopeDigest: input.scopeDigest, sourceRunId: facts.source.id, receiptDigest: digest(published) };
@@ -754,17 +829,27 @@ export async function preserveNativeHarnessFilesystemIndependence(db: Db, input:
   if (input.storage.provider !== "s3") fail();
   if (input.mode === "web_evidence") return preserveWebEvidence(db, input);
   const facts = await databaseFacts(db, input, false), assets = await assetBindings(db, facts.anchor, facts.source.id);
+  const previous = facts.anchor.runnerProfileJson?.[KEY] as Receipt | undefined;
+  const previousDigest = previous == null ? null : digest(previous);
+  if (previous != null && (previous.schema !== SCHEMA || !previous.controller)) fail();
   const history = await captureAuthorityHistory(db, facts, input.signal);
-  const controller = await preserveControllerEvidence(db, facts, input, history);
+  const controller = await preserveControllerEvidence(db, facts, input, history, undefined, previous?.controller);
   const local = await localFacts(facts, assets, input.storage, db, true, input.signal, controller), localFactsDigest = local.digest;
-  const previous = facts.anchor.runnerProfileJson?.[KEY];
   if (previous != null) {
-    if (!await hasValidNativeHarnessFilesystemIndependence(db, input)) fail();
-    return { scopeDigest: input.scopeDigest, sourceRunId: facts.source.id, receiptDigest: digest(previous) };
+    if (!/^[a-f0-9]{64}$/.test(previous.factsDigest)
+      || !matchingReceipt(previous, facts, input, assets.bindings, controller, undefined, previous.factsDigest)) fail();
+    if (matchingReceipt(previous, facts, input, assets.bindings, controller)) {
+      if (!await hasValidNativeHarnessFilesystemIndependence(db, input)) fail();
+      await assertOriginalHarnessVolumeSource(input.source); input.signal.throwIfAborted();
+      return { scopeDigest: input.scopeDigest, sourceRunId: facts.source.id, receiptDigest: previousDigest! };
+    }
   }
   const receipt: Receipt = { schema: SCHEMA, selectedSessionId: input.selectedSessionId, scopeDigest: input.scopeDigest,
     lastRunId: facts.anchor.id, sourceRunId: facts.source.id, factsDigest: facts.factsDigest,
     sourceCapabilityFingerprint: input.source.fingerprint, localFactsDigest, assetsDigest: digest(assets.bindings), ...assets.bindings, controller, observedAt: new Date().toISOString() };
+  const previousReceiptState = previous ? { factsDigest: previous.factsDigest, localFactsDigest: previous.localFactsDigest,
+    sourceCapabilityFingerprint: previous.sourceCapabilityFingerprint, observedAt: previous.observedAt } : null;
+  if (previousReceiptState && digest({ ...receipt, ...previousReceiptState }) !== previousDigest) fail();
   let publishedReceipt = receipt;
   const publications: ActivityPublication[] = [];
   await db.transaction(async transaction => {
@@ -788,16 +873,16 @@ export async function preserveNativeHarnessFilesystemIndependence(db: Db, input:
     const existing = current.anchor.runnerProfileJson?.[KEY];
     if (existing != null) {
       const winner = matchingReceipt(existing, current, input, currentAssets.bindings, currentController);
-      if (!winner) fail();
-      publishedReceipt = winner;
-      return;
+      if (winner) { publishedReceipt = winner; return; }
     }
+    if ((existing == null ? null : digest(existing)) !== previousDigest) fail();
     await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...current.anchor.runnerProfileJson, [KEY]: receipt } })
       .where(and(eq(heartbeatRuns.id, current.anchor.id), eq(heartbeatRuns.companyId, input.companyId)));
     await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
       action: "native_harness_filesystem_independence_verified", entityType: "heartbeat_run", entityId: current.anchor.id,
       agentId: current.anchor.agentId, runId: current.anchor.id, details: { scopeDigest: input.scopeDigest,
-        sourceRunId: current.source.id, sourceCapabilityFingerprint: receipt.sourceCapabilityFingerprint, factsDigest: receipt.factsDigest } }, publications);
+        sourceRunId: current.source.id, sourceCapabilityFingerprint: receipt.sourceCapabilityFingerprint, factsDigest: receipt.factsDigest,
+        ...(previousReceiptState ? { previousReceiptDigest: previousDigest, previousReceiptState } : {}) } }, publications);
   });
   for (const publication of publications) publishActivity(publication);
   return { scopeDigest: input.scopeDigest, sourceRunId: facts.source.id, receiptDigest: digest(publishedReceipt) };

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
-import { hostname, uptime } from "node:os";
+import { hostname } from "node:os";
+import { databaseClientOptionsFromEnv, databaseConnectionBudget, type DatabaseClientOptions } from "@paperclipai/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
 
@@ -63,10 +65,17 @@ function processSpaceHash(): string {
     const parts = [hostname()];
     if (process.platform === "linux") {
       parts.push(readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(), readlinkSync("/proc/self/ns/pid"));
+    } else if (process.platform === "darwin") {
+      // One bounded, read-only kernel identity observation per module. Rounded
+      // boot-time estimates can collide across hosts and cannot authorize PID
+      // comparisons. Old weak hashes simply stop matching this stronger proof.
+      const bootSession = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+        encoding: "utf8", timeout: 1_500, maxBuffer: 4_096, windowsHide: true,
+      }).trim().toLowerCase();
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(bootSession)) return UNKNOWN_PROCESS_SPACE;
+      parts.push(bootSession);
     } else {
-      // No PID namespaces here. The boot time keeps a rebooted host distinct;
-      // rounding can only make a record unmatched, which fails closed.
-      parts.push(String(Math.round((Date.now() - uptime() * 1000) / 600_000)));
+      return UNKNOWN_PROCESS_SPACE;
     }
     if (parts.some(part => !part)) return UNKNOWN_PROCESS_SPACE;
     return createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32);
@@ -117,6 +126,46 @@ export function resetCurrentProcessStartedAtForTests(): void {
 
 export function currentControllerBootId(): string {
   return bootId;
+}
+
+export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env): DatabaseClientOptions {
+  const fromEnv = databaseClientOptionsFromEnv(env);
+  const options: DatabaseClientOptions = { applicationName: `paperclip:${bootId}`, ...fromEnv };
+
+  // When an explicit container-wide DB connection ceiling is set (without
+  // per-process overrides), partition this process's nominal share across
+  // primary pool + nested dedicated lock connections (2 * dedicatedMax)
+  // + all fixed private pools (liveness, leases, checkpoint, file storage)
+  // + owned listener connections. Explicit deadlock-avoidance bypasses in
+  // `withDedicatedDbConnection` (`admitWithoutWaiting`, nested admission inside
+  // an open transaction, or wait-timeout fallback) can still transiently exceed
+  // this nominal budget rather than deadlocking the process.
+  const hasContainerCap = Boolean(env.PAPERCLIP_CONTAINER_DB_POOL_MAX?.trim());
+  const hasProcessOverride = Boolean(env.PAPERCLIP_PROCESS_DB_POOL_MAX?.trim());
+  const hasDedicatedOverride = Boolean(env.DATABASE_DEDICATED_CONNECTION_MAX?.trim());
+  if (hasContainerCap && !hasProcessOverride && !hasDedicatedOverride && typeof options.maxConnections === "number") {
+    const processBudget = options.maxConnections;
+    const { privatePools, listeners } = databaseConnectionBudget();
+    const fixedPoolReserve = privatePools + listeners;
+    // Need at least 1 primary connection + 2 dedicated slots (1 outer + 1 nested)
+    // on top of every reachable private pool and listener connection.
+    const minimumProcessBudget = fixedPoolReserve + 3;
+    if (processBudget < minimumProcessBudget) {
+      throw new Error(
+        `PAPERCLIP_CONTAINER_DB_POOL_MAX yields ${processBudget} connections for this process, ` +
+          `but at least ${minimumProcessBudget} are required (${fixedPoolReserve} fixed private/listener pools + 1 primary + 2 nested-safe dedicated).`,
+      );
+    }
+    const remaining = processBudget - fixedPoolReserve;
+    const role = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase() || "all";
+    const dedicatedMax = role === "web"
+      ? 1
+      : Math.max(1, Math.min(6, Math.floor((remaining - 1) / 6)));
+    options.dedicatedConnectionMax = dedicatedMax;
+    options.maxConnections = remaining - 2 * dedicatedMax;
+  }
+
+  return options;
 }
 
 const stampListeners = new Set<() => void>();
@@ -190,20 +239,6 @@ export function processStartsDefinitelyDiffer(
   const left = recorded instanceof Date ? recorded.getTime() : Date.parse(recorded ?? "");
   const right = observed instanceof Date ? observed.getTime() : Date.parse(observed ?? "");
   return Number.isFinite(left) && Number.isFinite(right) && Math.abs(left - right) >= PROCESS_START_PRECISION_MS;
-}
-
-/** True only with proof, in this process's own PID space, that the recorded
- * server process has exited. Another space, an unreadable space, this server,
- * or an ambiguous live PID returns false. */
-export async function controllerProcessExited(controller: ControllerProcess): Promise<boolean> {
-  if (controller.bootId === bootId || hostHash === UNKNOWN_PROCESS_SPACE || controller.hostHash !== hostHash) return false;
-  if (!processExists(controller.pid)) return true;
-  // Without a recorded start time a live PID can never prove exit; skip the probe.
-  if (!Number.isFinite(Date.parse(controller.processStartedAt ?? ""))) return false;
-  // The PID now belongs to a live process, possibly this restarted server.
-  // Only a definitely different start time proves the recorded process is gone.
-  const observed = await observedProcessStartedAt(controller.pid);
-  return observed !== null && processStartsDefinitelyDiffer(controller.processStartedAt, new Date(observed));
 }
 
 /** This process's PID-space hash. An unreadable space is stored as

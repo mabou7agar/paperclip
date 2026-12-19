@@ -3,6 +3,25 @@ import { CHAT_PROVIDERS, updateChatEndpointSchema } from "@paperclipai/shared";
 import { buildChatCommunicationGuidance, supportsChatCommunicationInstructions } from "./chat-communication-guidance.js";
 
 describe("initial medium communication guidance", () => {
+  it("builds Telegram direct-message and group guidance with optional owner preferences", () => {
+    const dm = buildChatCommunicationGuidance({
+      provider: "telegram",
+      isDirectMessage: true,
+      communicationInstructions: "Keep replies under 3 bullets.",
+    });
+    expect(dm).toContain("## Communication in Telegram");
+    expect(dm).toContain("This task began in Telegram.");
+    expect(dm).toContain("This is a direct conversation.");
+    expect(dm).toContain("Keep replies under 3 bullets.");
+
+    const group = buildChatCommunicationGuidance({
+      provider: "telegram",
+      isDirectMessage: false,
+    });
+    expect(group).toContain("## Communication in Telegram");
+    expect(group).toContain("shared Telegram group or forum topic");
+  });
+
   it.each([true, false])("requires result and review updates in Slack (direct=%s)", (isDirectMessage) => {
     const guidance = buildChatCommunicationGuidance({ provider: "slack", isDirectMessage });
     expect(guidance).toContain("When you have results, update the user in the originating Slack");

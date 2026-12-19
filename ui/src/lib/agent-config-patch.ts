@@ -18,7 +18,6 @@ export function omitUndefinedEntries(value: Record<string, unknown>) {
 
 export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay) {
   const patch: Record<string, unknown> = {};
-  const { runtimeConfig: runtimeOverride, ...runtimeFields } = overlay.runtime;
   if (overlay.runner !== undefined) patch.runner = overlay.runner;
 
   if (Object.keys(overlay.identity).length > 0) {
@@ -50,21 +49,22 @@ export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay)
     patch.replaceAdapterConfig = true;
   }
 
+  Object.assign(patch, overlay.runtime);
+
   if (
     Object.keys(overlay.heartbeat).length > 0
     || Object.keys(overlay.debug).length > 0
-    || runtimeOverride !== undefined
   ) {
-    const existingRc = (agent.runtimeConfig ?? {}) as Record<string, unknown>;
-    const nextRuntimeConfig = { ...((runtimeOverride as Record<string, unknown> | undefined) ?? existingRc) };
+    const existingRc = (patch.runtimeConfig ?? agent.runtimeConfig ?? {}) as Record<string, unknown>;
+    const nextRuntimeConfig: Record<string, unknown> = { ...existingRc };
 
     if (Object.keys(overlay.heartbeat).length > 0) {
-      const existingHb = (nextRuntimeConfig.heartbeat ?? {}) as Record<string, unknown>;
+      const existingHb = (existingRc.heartbeat ?? {}) as Record<string, unknown>;
       nextRuntimeConfig.heartbeat = { ...existingHb, ...overlay.heartbeat };
     }
 
     if (Object.keys(overlay.debug).length > 0) {
-      const existingDebug = (nextRuntimeConfig.debug ?? {}) as Record<string, unknown>;
+      const existingDebug = (existingRc.debug ?? {}) as Record<string, unknown>;
       const nextDebug = omitUndefinedEntries({ ...existingDebug, ...overlay.debug });
       if (Object.keys(nextDebug).length === 0) {
         delete nextRuntimeConfig.debug;
@@ -75,8 +75,6 @@ export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay)
 
     patch.runtimeConfig = nextRuntimeConfig;
   }
-
-  Object.assign(patch, runtimeFields);
 
   return patch;
 }

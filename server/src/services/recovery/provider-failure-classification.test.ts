@@ -38,11 +38,14 @@ describe("classifyAdapterFailureForRecovery", () => {
     expect(classifyContinuationFailure(run as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
   });
 
-  it.each(["kimi_auth_required", "acpx_auth_required", "gemini_auth_required"])("preserves recovery when %s did not produce an inline repair card", (errorCode) => {
+  // Upstream #24674 stops unauthenticated retry loops: a provider sign-in
+  // failure is non-retryable even without an inline repair card (see
+  // server/src/__tests__/ai-auth-failure.test.ts). Liveness still is not blocked.
+  it.each(["kimi_auth_required", "acpx_auth_required", "gemini_auth_required"])("does not block liveness, but does not auto-retry, when %s did not produce an inline repair card", (errorCode) => {
     const classification = classifyRunLiveness({ runStatus: "failed", issue: null, errorCode, authenticationRepairRequested: false });
     const run = { errorCode, ...classification };
     expect(isAiAuthenticationBlocked(run)).toBe(false);
-    expect(classifyContinuationFailure(run as never).kind).toBe("default");
+    expect(classifyContinuationFailure(run as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
   });
 
   it("never upgrades a control-plane backoff into a provider reset", () => {

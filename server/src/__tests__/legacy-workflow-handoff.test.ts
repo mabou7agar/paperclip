@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertLegacyRunTaskOwnership, isLegacyRunSelfHandoff, isWorkflowReviewReturn } from "../legacy-run-task-ownership.js";
+import { assertLegacyRunTaskOwnership, isLegacyRunSelfHandoff, isWorkflowReviewReturn } from "../run-task-ownership.js";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 
 const worker = "11111111-1111-4111-8111-111111111111", reviewer = "22222222-2222-4222-8222-222222222222";

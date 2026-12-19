@@ -12,10 +12,19 @@ const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? it : it.skip)("upgrades the old fork by SQL hash, retaining sessions, context and quota receipts without replaying renamed migrations", async () => {
   const database = await startEmbeddedPostgresTestDatabase("fork-upstream-upgrade-");
   cleanups.push(database.cleanup);
-  const sql = postgres(database.connectionString, { max: 1, onnotice: () => {} });
-  cleanups.push(async () => { await sql.end(); });
   // This is an isolated disposable cluster, never a configured application DB.
-  await sql.unsafe('DROP SCHEMA public CASCADE; DROP SCHEMA drizzle CASCADE; CREATE SCHEMA public; CREATE SCHEMA drizzle;');
+  // Start from an empty database: dropping the fully migrated template schema
+  // exhausts the default lock table now that the journal holds 580 migrations.
+  const admin = postgres(database.connectionString, { max: 1, onnotice: () => {} });
+  const emptyDatabaseName = `fork_upstream_upgrade_${randomUUID().replaceAll("-", "")}`;
+  await admin.unsafe(`CREATE DATABASE ${emptyDatabaseName} TEMPLATE template0`);
+  await admin.end();
+  const emptyDatabaseUrl = new URL(database.connectionString);
+  emptyDatabaseUrl.pathname = `/${emptyDatabaseName}`;
+  const connectionString = emptyDatabaseUrl.toString();
+  const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+  cleanups.push(async () => { await sql.end(); });
+  await sql.unsafe("CREATE SCHEMA drizzle;");
   await sql.unsafe('CREATE TABLE drizzle.__drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint)');
   const journal = JSON.parse(await readFile(new URL("./migrations/meta/_journal.json", import.meta.url), "utf8"));
   const base = journal.entries.slice(0, history.baseEntryCount) as Array<{ tag: string; when: number }>;
@@ -56,15 +65,15 @@ const support = await getEmbeddedPostgresTestSupport();
     policy: Array.from(await sql`SELECT to_jsonb(t) AS row FROM company_phase_routing t WHERE company_id=${companyId}`),
     probes: Array.from(await sql`SELECT to_jsonb(t) AS row FROM provider_quota_probes t WHERE company_id=${companyId}`),
   });
-  const before = await retained(), state = await inspectMigrations(database.connectionString);
+  const before = await retained(), state = await inspectMigrations(connectionString);
   expect(state.status).toBe("needsMigrations");
   if (state.status !== "needsMigrations") throw new Error("Expected pending upstream migrations");
   for (const entry of history.renames) expect(state.pendingMigrations).not.toContain(`${entry.newTag}.sql`);
-  await applyPendingMigrations(database.connectionString);
-  expect((await inspectMigrations(database.connectionString)).status).toBe("upToDate");
+  await applyPendingMigrations(connectionString);
+  expect((await inspectMigrations(connectionString)).status).toBe("upToDate");
   expect(await retained()).toEqual(before);
   const migrationRows = Array.from(await sql`SELECT * FROM drizzle.__drizzle_migrations ORDER BY id`);
-  await applyPendingMigrations(database.connectionString);
+  await applyPendingMigrations(connectionString);
   expect(Array.from(await sql`SELECT * FROM drizzle.__drizzle_migrations ORDER BY id`)).toEqual(migrationRows);
   expect(await retained()).toEqual(before);
 }, 240_000);

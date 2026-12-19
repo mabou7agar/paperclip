@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
+import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { isRestrictedSafeAgent } from "./restricted-agents.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
@@ -63,12 +64,48 @@ export function isRestrictedSafeRun(agent: { adapterType: string; adapterConfig:
   return isRestrictedSafeAgent(agent);
 }
 
+export function isLowTrustIsolatedEnvironmentDriver(
+  driver: string | null | undefined,
+  adapterType?: string | null,
+): boolean {
+  if (driver === "sandbox") {
+    return adapterType ? adapterSupportsRemoteManagedEnvironments(adapterType) : true;
+  }
+  if (driver === "plugin") {
+    return adapterType === "paperclip_runner";
+  }
+  return false;
+}
+
+export function assertLowTrustExecutionTarget(input: {
+  resolution: TrustPresetResolution;
+  executionTarget: { kind: string; transport?: string } | null | undefined;
+  /** The run's agent; a restricted-safe agent needs no sandbox (see assertLowTrustWorkspaceIsolation). */
+  agent?: { adapterType: string; adapterConfig: Record<string, unknown> | null | undefined } | null;
+}) {
+  if (input.resolution.kind === "denied") {
+    throw unprocessable(input.resolution.detail, {
+      code: input.resolution.reason,
+      source: input.resolution.source,
+    });
+  }
+  if (input.resolution.kind !== "low_trust_review") return;
+  if (isRestrictedSafeRun(input.agent)) return;
+  if (input.executionTarget?.kind === "remote" && input.executionTarget.transport === "sandbox") {
+    return;
+  }
+  throw unprocessable("Low-trust execution requires an isolated remote sandbox execution target.", {
+    code: "low_trust_requires_sandbox_environment",
+  });
+}
+
 export async function assertLowTrustWorkspaceIsolation(input: {
   db?: Db;
   resolution: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
   selectedEnvironmentDriver: string | null | undefined;
+  adapterType?: string | null;
   issue: { companyId: string; id?: string | null; projectId?: string | null } | null;
   /** The run's agent; a restricted-safe agent needs no sandbox. */
   agent?: { adapterType: string; adapterConfig: Record<string, unknown> | null | undefined } | null;
@@ -97,8 +134,8 @@ export async function assertLowTrustWorkspaceIsolation(input: {
     });
   }
   await assertLowTrustIssueWithinBoundary(input.db, input.resolution, input.issue);
-  if (input.selectedEnvironmentDriver !== "sandbox") {
-    throw unprocessable("Low-trust execution requires a sandbox environment driver.", {
+  if (!isLowTrustIsolatedEnvironmentDriver(input.selectedEnvironmentDriver, input.adapterType)) {
+    throw unprocessable("Low-trust execution requires a sandbox environment or Paperclip Runner plugin environment driver.", {
       code: "low_trust_requires_sandbox_environment",
     });
   }
