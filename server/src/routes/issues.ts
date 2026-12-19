@@ -1,3 +1,4 @@
+import { deferRestoredReview } from "../services/recovery/restored-review.js";
 import { ordinaryChatConversation } from "../services/owner-card-push.js";
 import { assertCanCreateProgressReview } from "../services/issue-review-progress.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -35,7 +36,7 @@ import {
   loadRunBoundIssue,
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
-import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { activeIssueInteractionCondition, pendingBlockInput, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
@@ -360,6 +361,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { claimReviewReturn, reviewReturnClaim } from "../services/review-return-owner.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -10908,6 +10910,19 @@ export function issueRoutes(
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
+        if (sourceStatusChanged && lockedIssue.status === "blocked" && issue.status === "in_review"
+            && outcome === "restored" && activeRecoveryAction.kind === "configuration_validation"
+            && activeRecoveryAction.cause === "configuration_incomplete" && !executionReconciliation
+            && req.actor.type === "board" && actionId === activeRecoveryAction.id) {
+          const wake = buildExecutionStageWakeup({
+            issueId: issue.id, previousState: null, nextState: parseIssueExecutionState(issue.executionState),
+            interruptedRunId: null, requestedByActorType: "user", requestedByActorId: actor.actorId,
+          });
+          if (wake && wake.wakeup.contextSnapshot.source === "issue.execution_stage") {
+            await deferRestoredReview(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+              actionId, userId: actor.actorId, context: wake.wakeup.contextSnapshot });
+          }
+        }
         return { issue, recoveryAction, chatRetry };
       });
       if (result.replayed) {
@@ -14340,6 +14355,37 @@ export function issueRoutes(
     },
   );
 
+  router.post("/v1/issues/:id/review-return", validate(reviewReturnClaim), async (req, res) => {
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId || req.actor.source === "mcp_oauth" || !req.actor.isInstanceAdmin || req.actor.runId) {
+      throw forbidden("Only the authenticated instance administrator who supplied the source can claim returns");
+    }
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    assertCompanyAccess(req, issue.companyId);
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const { auditId, statusVersion, state } = await claimReviewReturn(db, {
+      ...req.body, userId, companyId: issue.companyId, issueId: issue.id,
+    });
+    const wake = buildExecutionStageWakeup({
+      issueId: issue.id, previousState: null, nextState: state, interruptedRunId: null,
+      requestedByActorType: "user", requestedByActorId: userId,
+    });
+    let dispatched = false;
+    if (wake) {
+      try {
+        dispatched = Boolean(await enqueueStalledReviewDecisionWakeup(wake.agentId, {
+          ...wake.wakeup, idempotencyKey: "review-return:" + auditId,
+          contextSnapshot: { ...wake.wakeup.contextSnapshot, reviewReturnAuditId: auditId },
+        }));
+      } catch (error) {
+        logger.warn({ err: error, auditId }, "Review return committed but notification failed");
+      }
+    }
+    res.json({ auditId, statusVersion, dispatched });
+  });
+
   router.post(
     "/issues/:id/stalled-review-decision",
     validate(stalledReviewDecisionSchema),
@@ -15150,6 +15196,64 @@ export function issueRoutes(
       if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
         throw unprocessable("unblockDescriptor requires blocked status");
       }
+      const enteringBlocked =
+        existing.status !== "blocked" && updateFields.status === "blocked";
+      if (enteringBlocked) {
+        const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
+          ? [...new Set(req.body.blockedByIssueIds as string[])]
+          : null;
+        const hasUnresolvedBlocker = requestedBlockerIds
+          ? requestedBlockerIds.length > 0 &&
+            (await db
+              .select({ id: issueRows.id })
+              .from(issueRows)
+              .where(
+                and(
+                  eq(issueRows.companyId, existing.companyId),
+                  inArray(issueRows.id, requestedBlockerIds),
+                  notInArray(issueRows.status, ["done", "cancelled"]),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows.length > 0))
+          : (await svc.getDependencyReadiness(existing.id))
+              .unresolvedBlockerCount > 0;
+        const [interaction, pendingApproval] = await Promise.all([
+          pendingBlockInput(db, existing.companyId, existing.id),
+          db
+            .select({ id: approvals.id })
+            .from(issueApprovals)
+            .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+            .where(
+              and(
+                eq(issueApprovals.companyId, existing.companyId),
+                eq(issueApprovals.issueId, existing.id),
+                eq(approvals.status, "pending"),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null),
+        ]);
+        if (!hasUnresolvedBlocker && !pendingApproval && updateFields.unblockDescriptor === undefined &&
+            existing.status === "in_progress" && actor.actorType === "agent" && existing.assigneeAgentId === actor.agentId &&
+            (updateFields.assigneeAgentId === undefined || updateFields.assigneeAgentId === actor.agentId) &&
+            !updateFields.assigneeUserId) {
+          const wait = interaction.selfWait(actor.agentId, actor.runId);
+          if (wait) updateFields.unblockDescriptor = wait;
+        }
+        if (
+          !hasUnresolvedBlocker &&
+          !interaction.pending &&
+          !pendingApproval &&
+          !updateFields.unblockDescriptor
+        ) {
+          res.status(422).json({
+            error:
+              "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor",
+          });
+          return;
+        }
+      }
       const descriptor = updateFields.unblockDescriptor ?? null;
       if (descriptor && typeof descriptor === "object") {
         const owner = descriptor.owner;
@@ -15208,69 +15312,6 @@ export function issueRoutes(
             throw unprocessable(
               "Unblock owner user must be an active company member",
             );
-        }
-      }
-      const enteringBlocked =
-        existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
-        const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
-          ? [...new Set(req.body.blockedByIssueIds as string[])]
-          : null;
-        const hasUnresolvedBlocker = requestedBlockerIds
-          ? requestedBlockerIds.length > 0 &&
-            (await db
-              .select({ id: issueRows.id })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.companyId, existing.companyId),
-                  inArray(issueRows.id, requestedBlockerIds),
-                  notInArray(issueRows.status, ["done", "cancelled"]),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows.length > 0))
-          : (await svc.getDependencyReadiness(existing.id))
-              .unresolvedBlockerCount > 0;
-        const [pendingInteraction, pendingApproval] = await Promise.all([
-          db
-            .select({ id: issueThreadInteractions.id })
-            .from(issueThreadInteractions)
-            .where(
-              and(
-                eq(issueThreadInteractions.companyId, existing.companyId),
-                eq(issueThreadInteractions.issueId, existing.id),
-                eq(issueThreadInteractions.status, "pending"),
-                activeIssueInteractionCondition(),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
-          db
-            .select({ id: approvals.id })
-            .from(issueApprovals)
-            .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-            .where(
-              and(
-                eq(issueApprovals.companyId, existing.companyId),
-                eq(issueApprovals.issueId, existing.id),
-                eq(approvals.status, "pending"),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
-        ]);
-        if (
-          !hasUnresolvedBlocker &&
-          !pendingInteraction &&
-          !pendingApproval &&
-          !descriptor
-        ) {
-          res.status(422).json({
-            error:
-              "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor",
-          });
-          return;
         }
       }
       if (

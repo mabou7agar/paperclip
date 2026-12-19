@@ -117,7 +117,7 @@ const support = await getEmbeddedPostgresTestSupport();
       role: id === ctoAgentId ? "cto" : "engineer", status: "idle", adapterType: "process", adapterConfig: {} })));
     await db.update(companies).set({ defaultReviewEscalationAgentId: escalationAgentId }).where(eq(companies.id, companyId));
     await db.insert(issues).values({ id: issueId, companyId, title: "OSA-586", status: "in_review", assigneeAgentId: qaAgentId,
-      executionPolicy: twoStagePolicy, executionState: firstStagePending().executionState });
+      executionPolicy: twoStagePolicy as unknown as Record<string, unknown>, executionState: firstStagePending().executionState });
     await monitoringService(db).savePolicy(companyId, { mode: "alert_only" }, "owner");
     return { companyId, issueId };
   }

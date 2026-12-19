@@ -92,6 +92,8 @@ describeEmbeddedPostgres("question response delivery", () => {
 
   async function seed(
     args: {
+      boardQuestion?: boolean;
+      policy?: "none" | "wake_assignee";
       adapterType?: string;
       runtimeMode?: "legacy" | "native";
       sourceStatus?: string;
@@ -184,12 +186,13 @@ describeEmbeddedPostgres("question response delivery", () => {
       { id: issueId, companyId },
       {
         kind: "ask_user_questions",
-        continuationPolicy: "wake_assignee",
+        continuationPolicy: args.policy ?? "wake_assignee",
+        addresseeAgentId: args.boardQuestion ? agentId : null,
         sourceCommentId:
           args.attachSourceCommentToInteraction === false
             ? null
             : sourceCommentId,
-        sourceRunId,
+        sourceRunId: args.boardQuestion ? null : sourceRunId,
         payload: {
           version: 1,
           title: "Server choices",
@@ -262,7 +265,7 @@ describeEmbeddedPostgres("question response delivery", () => {
           },
         },
       },
-      { agentId, runId: sourceRunId },
+      args.boardQuestion ? { userId: "board-user" } : { agentId, runId: sourceRunId },
     );
     const answered = await interactionSvc.answerQuestions(
       { id: issueId, companyId, status: "in_progress" },
@@ -278,7 +281,7 @@ describeEmbeddedPostgres("question response delivery", () => {
           },
         ],
       },
-      { userId: "board-user" },
+      args.boardQuestion ? { agentId, runId: sourceRunId } : { userId: "board-user" },
     );
     if (answered.kind !== "ask_user_questions") throw new Error("Expected an ask_user_questions interaction");
     return {
@@ -291,6 +294,34 @@ describeEmbeddedPostgres("question response delivery", () => {
       interaction: answered,
     };
   }
+
+  it("keeps an addressed board answer with no continuation out of dispatch", async () => {
+    const { interaction } = await seed({ boardQuestion: true, policy: "none", sourceCommentBody: "Evidence only" });
+    const wakeup = vi.fn();
+    const service = questionResponseDeliveryService(db, { heartbeat: { wakeup } as never });
+    expect(interaction.status).toBe("answered");
+    expect(await db.select().from(issueQuestionResponseDeliveries)).toHaveLength(0);
+    await Promise.all([service.deliver(interaction.id), service.deliver(interaction.id)]);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+  });
+
+  it("keeps requested assignee delivery for addressed board questions", async () => {
+    const { interaction } = await seed({ boardQuestion: true, policy: "wake_assignee" });
+    expect(await db.select().from(issueQuestionResponseDeliveries)).toMatchObject([
+      { interactionId: interaction.id },
+    ]);
+  });
+
+  it("keeps native input delivery even with no follow-up requested", async () => {
+    const seeded = await seed({ policy: "none", sourceStatus: "running", adapterType: "paperclip_runner" });
+    const wakeup = vi.fn();
+    const resolveNativeQuestion = vi.fn().mockResolvedValue("queued" as const);
+    const service = questionResponseDeliveryService(db, { heartbeat: { wakeup } as never, resolveNativeQuestion });
+    expect(await service.deliver(seeded.interaction.id)).toMatchObject({ mode: "steered" });
+    expect(resolveNativeQuestion).toHaveBeenCalledTimes(1);
+    expect(wakeup).not.toHaveBeenCalled();
+  });
 
   it("queues an answer to a running successor instead of automatically steering", async () => {
     const seeded = await seed({ successorStatus: "running" });

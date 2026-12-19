@@ -1327,7 +1327,16 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // agent's review participation retains its separate recovery path.
         const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, input.companyId),
-          input.resumeStrandedQueue ? undefined : eq(heartbeatRuns.agentId, run.agentId),
+          // A promoted question for another agent does not take the issue lock.
+          // A late second release must not promote the blocked worker over it.
+          input.resumeStrandedQueue ? undefined : or(
+            eq(heartbeatRuns.agentId, run.agentId),
+            issueRow.status === "blocked" ? and(
+              inArray(heartbeatRuns.status, ["queued", "running"]),
+              sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'interaction_pending'`,
+              sql`${heartbeatRuns.contextSnapshot}->>'source' = 'issue.interaction.created'`,
+            ) : undefined,
+          ),
           input.resumeStrandedQueue ? undefined : sql`${heartbeatRuns.id} <> ${run.id}`,
           or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),

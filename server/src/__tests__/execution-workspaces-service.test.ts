@@ -51,7 +51,7 @@ import {
   startRuntimeServicesForWorkspaceControl,
   stopRuntimeServicesForExecutionWorkspace,
 } from "../services/workspace-runtime.ts";
-import { workspaceGitOperationScheduler } from "../services/workspace-git-operation-scheduler.ts";
+import { WorkspaceGitScanError, WORKSPACE_GIT_SCAN_ERROR_CODES, workspaceGitOperationScheduler } from "../services/workspace-git-operation-scheduler.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1008,6 +1008,54 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       else process.env.GIT_TRACE = previousTrace;
     }
   });
+
+  it("backs off terminal Git timeouts across restarts and requires fresh evidence before archive", async () => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    let clock = Date.now();
+    const restart = () => executionWorkspaceService(db, {
+      now: () => new Date(clock), workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000,
+    });
+    const timeout = new WorkspaceGitScanError(WORKSPACE_GIT_SCAN_ERROR_CODES.timeout, "private path");
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run").mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout);
+    try {
+      for (const delay of [300_000, 600_000]) {
+        const service = restart();
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + delay);
+        const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+        expect(row.metadata?.terminalCleanupRetry).toMatchObject({
+          failure: { reason: "workspace_git_scan_timeout", message: "Workspace Git status scan timed out" },
+        });
+        clock += delay - 1;
+        const calls = scan.mock.calls.length;
+        expect(await restart().sweepTerminalWorkspaces()).toMatchObject({ skippedBackoff: 1 });
+        expect(scan).toHaveBeenCalledTimes(calls);
+        await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
+        clock += 1;
+      }
+      expect((await restart().getCloseReadiness(seeded.executionWorkspaceId))?.deliveryState).toBe("merged_by_ancestry");
+      expect(await restart().sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+      const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+      expect(row.metadata?.terminalCleanupRetry).toBeUndefined();
+    } finally { scan.mockRestore(); }
+  }, 20_000);
+
+  it("keeps manual readiness fresh without releasing a backed-off automatic scan", async () => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run").mockRejectedValueOnce(
+      new WorkspaceGitScanError(WORKSPACE_GIT_SCAN_ERROR_CODES.timeout, "timeout"),
+    );
+    try {
+      expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+      const before = scan.mock.calls.length;
+      expect((await svc.getCloseReadiness(seeded.executionWorkspaceId))?.deliveryState).toBe("merged_by_ancestry");
+      const after = scan.mock.calls.length;
+      expect(after).toBeGreaterThan(before);
+      expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedBackoff: 1 });
+      expect(scan).toHaveBeenCalledTimes(after);
+      await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
+    } finally { scan.mockRestore(); }
+  }, 20_000);
 
   it("fails closed before archive when git status inspection is unavailable", async () => {
     const seeded = await seedAncestryTerminalWorkspace();

@@ -2074,6 +2074,60 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(interactions.find((interaction) => interaction.id === otherKind.id)?.status).toBe("pending");
   });
 
+  it("keeps parallel questions pending for different recipients and replaces only the intended one", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Parallel decisions");
+    const sender = randomUUID();
+    const first = randomUUID();
+    const second = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(sender, companyId, "Sender", "engineer"),
+      activeCodexAgentRow(first, companyId, "First", "engineer"),
+      activeCodexAgentRow(second, companyId, "Second", "engineer"),
+    ]);
+    const ask = (prompt: string, addresseeAgentId?: string) => interactionsSvc.create(
+      { id: issueId, companyId },
+      {
+        kind: "ask_user_questions",
+        resolverPolicy: "board_or_agents",
+        addresseeAgentId,
+        payload: {
+          version: 1,
+          questions: [{
+            id: "q", prompt, selectionMode: "single", options: [{ id: "yes", label: "Yes" }],
+          }],
+        },
+      },
+      { agentId: sender },
+    );
+    const original = await ask("Original", first);
+    const parallel = await ask("Parallel", second);
+    const board = await ask("Board");
+    const revised = await ask("Revision", first);
+    const rows = await interactionsSvc.listForIssue(issueId);
+    expect(rows.find(row => row.id === original.id)?.status).toBe("expired");
+    for (const card of [parallel, board, revised]) {
+      expect(rows.find(row => row.id === card.id)?.status).toBe("pending");
+    }
+  });
+
+  it("preserves confirmations for separate users during creation and historical sweep", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Separate confirmations");
+    const sender = randomUUID();
+    await db.insert(agents).values(activeCodexAgentRow(sender, companyId, "Sender", "engineer"));
+    for (const user of ["first", "second"]) {
+      await seedQuestionUser(companyId, user);
+      await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        addresseeUserId: user,
+        payload: { version: 1, prompt: "Confirm " + user },
+      }, { agentId: sender });
+    }
+    await expect(interactionsSvc.sweepSupersededPendingRequestConfirmations()).resolves.toEqual({ expired: 0 });
+    const rows = await interactionsSvc.listForIssue(issueId);
+    expect(rows.filter(row => row.status === "pending").map(row => row.addresseeUserId).sort())
+      .toEqual(["first", "second"]);
+  });
+
   it("supersedes an agent's own older pending ask_user_questions without crossing agent, kind, or issue", async () => {
     const { companyId, goalId, issueId } = await seedConfirmationIssue("Question supersedes older sibling");
     const otherIssueId = randomUUID();

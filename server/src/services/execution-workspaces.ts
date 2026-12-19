@@ -113,7 +113,7 @@ import { createGitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryReso
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
 import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
-import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
+import { isWorkspaceGitScanError, WORKSPACE_GIT_SCAN_ERROR_CODES, workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 import { isRuntimeOwnedGitBranch } from "./execution-workspace-branch-ownership.js";
 import {
   listCurrentRuntimeServicesForExecutionWorkspaces,
@@ -960,6 +960,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
   git: ExecutionWorkspaceCloseGitReadiness | null;
   warnings: string[];
   statusInspectionSucceeded: boolean;
+  failure?: TerminalWorkspaceFailure;
 }> {
   const warnings: string[] = [];
   const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
@@ -1045,6 +1046,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
   let dirtyEntryCount = 0;
   let untrackedEntryCount = 0;
   let statusInspectionSucceeded = false;
+  let failure: TerminalWorkspaceFailure | undefined;
   if (repoRoot) {
     try {
       const statusOutput = (await runExpensiveGitStatus({
@@ -1067,6 +1069,10 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
       }
       statusInspectionSucceeded = true;
     } catch (error) {
+      // Only the terminal sweep consumes this hint. A direct readiness check must stay fresh.
+      if (isWorkspaceGitScanError(error) && error.code === WORKSPACE_GIT_SCAN_ERROR_CODES.timeout) {
+        failure = { kind: "git", reason: error.code, message: "Workspace Git status scan timed out" };
+      }
       warnings.push(
         `Could not read git working tree status for "${workspacePath}": ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1110,6 +1116,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
     },
     warnings,
     statusInspectionSucceeded,
+    ...(failure ? { failure } : {}),
   };
 }
 
@@ -3997,7 +4004,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const { git, statusInspectionSucceeded } = inspected;
         if (!statusInspectionSucceeded) {
           if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
-          if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
+          if ("failure" in inspected && inspected.failure) await backOffTerminalWorkspace(workspace, inspected.failure);
           result.skippedUndelivered += 1;
           continue;
         }

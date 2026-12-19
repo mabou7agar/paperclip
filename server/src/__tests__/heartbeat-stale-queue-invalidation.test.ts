@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
+import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.js";
 import * as runState from "../services/heartbeat/run-state.js";
 import * as deferredNotifications from "../services/deferred-execution-notifications.js";
 import { eq, sql } from "drizzle-orm";
@@ -18,6 +19,7 @@ import {
   documentRevisions,
   documents,
   environmentLeases,
+  heartbeatRunEvents,
   nativeRunFinalizations,
   heartbeatRuns,
   issueComments,
@@ -1242,7 +1244,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id, kind: "request_confirmation",
         createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId: source.runId, effectiveResolverPolicy: kind === "human_only" ? "human_only" : "not_creator",
         continuationPolicy: kind === "no_continuation" ? "none" : kind === "rejected_on_accept" ? "wake_assignee_on_accept" : "wake_assignee",
-        payload: { version: 1, prompt: "Disposition and route the follow-up only", ...(kind === "governed" ? { toolAction: {} } : {}) } }).returning();
+        payload: { version: 1, prompt: "Disposition and route the follow-up only", ...(kind === "governed" ? { toolAction: {} as never } : {}) } }).returning();
       const decision = await seedQueuedRun({ companyId, agentId, issueId: kind === "wrong_resolver_task" ? child.id : parent.id,
         wakeReason: "interaction_pending", contextExtras: { source: "issue.interaction.created", interactionId: card.id,
           interactionKind: card.kind, dependencyBlockedInteraction: kind !== "ordinary_resolver" } });
@@ -1415,6 +1417,25 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     await heartbeat.waitForRunExecutionDrain(runId);
     const run = await heartbeat.getRun(runId);
     expect({ status: run?.status, errorCode: run?.errorCode }).toEqual({ status: "cancelled", errorCode: "issue_interaction_changed" });
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(saved.resultJson?.preDispatchInteractionChange).toEqual({
+      version: 1, providerWorkStarted: false, runId, interactionId: interaction.id,
+    });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, saved)).toBe(false);
+    for (const change of [undefined, { runId: randomUUID() }, { interactionId: randomUUID() }, { providerWorkStarted: true }]) {
+      const receipt = change && { version: 1, providerWorkStarted: false, runId, interactionId: interaction.id, ...change };
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db, {
+        ...saved, startedAt: new Date(), resultJson: { ...saved.resultJson, preDispatchInteractionChange: receipt },
+      })).toBe(true);
+    }
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, { ...saved, processPid: 42 })).toBe(true);
+    await db.update(heartbeatRuns).set({ usageJson: { accountingProviderWorkStarted: false, inputTokens: 1 } }).where(eq(heartbeatRuns.id, runId));
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, saved)).toBe(true);
+    await db.update(heartbeatRuns).set({ usageJson: saved.usageJson, exitCode: 0 }).where(eq(heartbeatRuns.id, runId));
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, saved)).toBe(true);
+    await db.update(heartbeatRuns).set({ exitCode: null }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 99999, eventType: "adapter.invoke" });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, saved)).toBe(true);
     expect(countExecuteCallsForRun(runId)).toBe(0);
   });
 

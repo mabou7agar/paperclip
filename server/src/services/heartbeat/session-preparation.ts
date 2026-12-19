@@ -396,14 +396,17 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
   // A delta is safe only when the selected provider session is exactly the
   // task session whose last dispatch supplied the baseline history.
   if (
-    executionContinuation?.resumeDelta &&
-    (!taskSessionForRun ||
-      !taskSession?.sessionDisplayId ||
-      runtimeForAdapter.sessionDisplayId !== taskSession.sessionDisplayId ||
-      resetTaskSession ||
-      context.forceFreshSession === true)
+    !taskSessionForRun ||
+    !taskSession?.sessionDisplayId ||
+    runtimeForAdapter.sessionDisplayId !== taskSession.sessionDisplayId ||
+    resetTaskSession ||
+    context.forceFreshSession === true
   ) {
-    delete executionContinuation.resumeDelta;
+    if (executionContinuation?.resumeDelta) delete executionContinuation.resumeDelta;
+    if (context.paperclipDeliveredPlanRevision) {
+      delete context.paperclipTaskMarkdownCompact;
+      delete context.paperclipTaskMarkdownAssignmentCompact;
+    }
   }
   const configFreshnessResultMetadata = {
     version: sessionConfigMetadata.version,

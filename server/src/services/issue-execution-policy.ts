@@ -1169,6 +1169,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       ? explicitAssignee ?? existingState.currentParticipant ?? null
       : explicitAssignee;
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
+  // Approval stages cannot fall back to a reviewer or to their own submitter.
+  // Detect an impossible handoff before spending a review turn.
+  if (returnAssignee && pendingStage.type === "review") {
+    const blocked = input.policy.stages.find(stage =>
+      stage.type === "approval" && !existingState?.completedStageIds.includes(stage.id) &&
+      !selectStageParticipant(stage, { exclude: returnAssignee }));
+    if (blocked) throw noEligibleParticipant(blocked);
+  }
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     preferred: preferredParticipant(pendingStage),

@@ -165,7 +165,7 @@ databaseSuite("durable plugin result wakeups", () => {
 
   it("preserves legacy keyed SDK calls when a plugin reuses its parent-child key", async () => {
     const f = await fixture();
-    await db.insert(plugins).values({ id: f.pluginId, pluginKey: "test.legacy-keys", packageName: "fixture", version: "1", status: "ready", manifestJson: {} });
+    await db.insert(plugins).values({ id: f.pluginId, pluginKey: "test.legacy-keys", packageName: "fixture", version: "1", status: "ready", manifestJson: {} as never });
     const otherIssueId = randomUUID();
     await db.insert(issues).values({ id: otherIssueId, companyId: f.companyId, title: "Second child", assigneeAgentId: f.agentId, status: "todo" });
     runtime.wakeup.mockReset().mockResolvedValueOnce({ id: randomUUID() }).mockResolvedValueOnce({ id: randomUUID() });
@@ -180,7 +180,7 @@ databaseSuite("durable plugin result wakeups", () => {
 
   it("refuses an SDK result wake addressed to an assignee who no longer owns the task", async () => {
     const f = await fixture();
-    await db.insert(plugins).values({ id: f.pluginId, pluginKey: "test.runner-owner", packageName: "fixture", version: "1", status: "ready", manifestJson: {} });
+    await db.insert(plugins).values({ id: f.pluginId, pluginKey: "test.runner-owner", packageName: "fixture", version: "1", status: "ready", manifestJson: {} as never });
     const { buildHostServices } = await import("../services/plugin-host-services.js");
     const host = buildHostServices(db, f.pluginId, "test.runner-owner", { forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }) } as never);
     await expect(host.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId,
@@ -190,7 +190,7 @@ databaseSuite("durable plugin result wakeups", () => {
 
   it("wires the SDK's public keyed request into native durable admission and recovers its saved outcome", async () => {
     const f = await fixture();
-    await db.insert(plugins).values({ id: f.pluginId, pluginKey: "test.runner-results", packageName: "fixture", version: "1", status: "ready", manifestJson: {} });
+    await db.insert(plugins).values({ id: f.pluginId, pluginKey: "test.runner-results", packageName: "fixture", version: "1", status: "ready", manifestJson: {} as never });
     runtime.wakeup.mockImplementation((agentId, options) => f.queue.trackWakeup(agentId, options));
     const { buildHostServices } = await import("../services/plugin-host-services.js");
     const eventBus = { forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }) };

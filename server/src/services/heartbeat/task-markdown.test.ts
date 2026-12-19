@@ -1,3 +1,4 @@
+import { selectPaperclipTaskMarkdown } from "@paperclipai/adapter-utils/server-utils";
 import { describe, expect, it } from "vitest";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 
@@ -28,6 +29,32 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("Do not invent material user intent or success criteria");
   });
 
+  it("omits a delivered plan only on compact adapter deltas and retains exact retrieval", () => {
+    const taskPlan = { documentId: "plan", revisionNumber: 7, revisionId: "rev7", body: "criteria ".repeat(15000) };
+    const input = { issue, taskPlan, repeatedPlan: true };
+    const full = buildPaperclipTaskMarkdown(input)!;
+    const compact = buildPaperclipTaskMarkdown({ ...input, includeDescription: false })!;
+    const context = {
+      paperclipTaskMarkdownAssignment: full, paperclipTaskMarkdownAssignmentCompact: compact,
+      paperclipWake: {
+        reason: "issue_commented", issue: { ...issue, status: "in_progress" },
+        commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 },
+        comments: [], fallbackFetchNeeded: false,
+      },
+    };
+    const resumed = { resumedSession: true };
+    expect(selectPaperclipTaskMarkdown(context, resumed)).toBe(compact.trim());
+    expect(compact).toContain("GET /api/issues/task-1/documents/plan/revisions/rev7");
+    expect(compact.length).toBeLessThan(full.length - 130000);
+    expect(selectPaperclipTaskMarkdown(context)).toContain(taskPlan.body.trim());
+    expect(selectPaperclipTaskMarkdown({ ...context, paperclipWake: null }, resumed)).toContain(taskPlan.body.trim());
+    expect(selectPaperclipTaskMarkdown({
+      ...context, paperclipWake: { ...context.paperclipWake, reason: "issue_assigned" },
+    }, resumed)).toContain(taskPlan.body.trim());
+    for (const options of [{ repeatedPlan: false }, { nativeRunner: true }]) {
+      expect(buildPaperclipTaskMarkdown({ ...input, includeDescription: false, ...options })).toContain(taskPlan.body.trim());
+    }
+  });
   it("preserves execution of a clear accepted plan without imposing clarification", () => {
     const markdown = buildPaperclipTaskMarkdown({
       issue: { ...issue, workMode: "planning" },

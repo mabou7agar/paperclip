@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { agentProviderLimitCooldown, planNativeStartupRetry } from "../services/native-runtime/native-startup-retry.js";
 import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -85,6 +86,65 @@ describePostgres("heartbeat provider usage limit wait", () => {
     resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
       category: "rate_limit", httpStatus: 429, retryability: "unknown",
       message: "API error: 429 This request would exceed your account's rate limit. Please try again later", ...overrides } },
+  });
+
+  it("isolates subscription, API and alternate routes even with inherited retry context", async () => {
+    const subscription = randomUUID(), api = randomUUID(), alternate = randomUUID();
+    const inherited = { aiConnection: { connectionId: subscription } };
+    const route = (connectionId: string) => ({ adapterDispatch: { phaseRoute: { connectionId } } });
+    const f = await seed([
+      { ...rateLimited(16), contextSnapshot: inherited },
+      { status: "succeeded", startedAt: new Date(), finishedAt: new Date(),
+        contextSnapshot: inherited, runnerProfileJson: route(api) },
+    ]);
+    for (const connectionId of [api, alternate, subscription]) {
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", status: "running",
+        contextSnapshot: inherited, runnerProfileJson: route(connectionId),
+      }).returning();
+      const binding = { companyId: f.companyId, agentId: f.agentId, runId: run.id };
+      const now = new Date();
+      const wait = await agentProviderLimitCooldown(db, { ...binding, now });
+      const retry = await planNativeStartupRetry({ db, binding, attempt: 1, retryable: true, failure: null, now });
+      expect(Boolean(wait)).toBe(connectionId === subscription);
+      expect(retry.providerCooldownAt).toEqual(wait?.resetAt ?? null);
+      if (connectionId !== subscription) {
+        const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+        const { deferRunForProviderLimit } = createProviderLimitWait(db, {} as never);
+        expect(await deferRunForProviderLimit(run, agent, { resumingAdmittedRun: false, conversation: false })).toBe(false);
+      }
+    }
+  });
+
+  it("holds the shared account once, isolates companies and clears only on same-account success", async () => {
+    const connectionId = randomUUID();
+    const contextSnapshot = { aiConnection: { connectionId } };
+    const f = await seed([{ ...rateLimited(10), contextSnapshot }]);
+    const other = await seed([]);
+    const now = new Date();
+    expect(await agentProviderLimitCooldown(db, { ...other, connectionId, now })).toBeNull();
+    const [agent] = await db.insert(agents).values({
+      companyId: f.companyId, name: "Other worker", adapterType, runtimeConfig: contextSnapshot,
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: agent.id, invocationSource: "automation", status: "running",
+      contextSnapshot: { aiConnection: { connectionId: randomUUID() } },
+    }).returning();
+    const schedule = vi.fn(async () => ({ outcome: "scheduled" }));
+    const { deferRunForProviderLimit } = createProviderLimitWait(db, {
+      setRunStatusIfRunning: async () => ({ updated: true }),
+      scheduleBoundedRetryForRun: schedule,
+      appendRunEvent: async () => undefined, setWakeupStatus: async () => undefined,
+      releaseIssueExecutionAndPromote: vi.fn(), finalizeAgentStatus: async () => undefined,
+    });
+    const options = { resumingAdmittedRun: false, conversation: false };
+    expect(await deferRunForProviderLimit(run, agent, options)).toBe(true);
+    await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", status: "succeeded",
+      startedAt: now, finishedAt: now, contextSnapshot,
+    });
+    expect(await deferRunForProviderLimit(run, agent, options)).toBe(false);
+    expect(schedule).toHaveBeenCalledOnce();
   });
 
   it("defers new work until the reported reset instead of dispatching a doomed run", async () => {

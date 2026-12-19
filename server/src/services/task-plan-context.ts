@@ -1,5 +1,6 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import {
+  heartbeatRuns,
   documentRevisions,
   documents,
   issueDocuments,
@@ -52,4 +53,27 @@ export async function getTaskPlanContext(input: {
   return plan && !input.exposeLowTrustRaw
     ? redactQuarantinedBodyForHigherTrust(plan)
     : plan;
+}
+
+// Scope the read to the successful session owner. Never load prior prompt text
+// into the current run or trust revision claims from the incoming wake payload.
+export async function sessionReceivedPlan(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  agentId: string;
+  lastRunId: string;
+  sessionId: string;
+  revisionId: string;
+}) {
+  const [receipt] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, input.lastRunId),
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.status, "succeeded"),
+    eq(heartbeatRuns.sessionIdAfter, input.sessionId),
+    or(isNull(heartbeatRuns.sessionIdBefore), eq(heartbeatRuns.sessionIdBefore, input.sessionId)),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
+    sql`${heartbeatRuns.contextSnapshot}->>'paperclipDeliveredPlanRevision' = ${input.revisionId}`,
+  ));
+  return Boolean(receipt);
 }

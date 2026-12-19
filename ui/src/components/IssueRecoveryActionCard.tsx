@@ -131,6 +131,7 @@ export interface IssueRecoveryActionCardProps {
 }
 
 const KIND_LABEL: Record<IssueRecoveryActionKind, string> = {
+  runner_result: "Runner Result",
   missing_disposition: "Missing Disposition",
   deliberate_wait_without_target: "Wait Without A Target",
   stranded_assigned_issue: "Stranded Task",
@@ -141,6 +142,8 @@ const KIND_LABEL: Record<IssueRecoveryActionKind, string> = {
 };
 
 const KIND_HEADLINE: Record<IssueRecoveryActionKind, string> = {
+  runner_result:
+    "A runner job for this task finished with a failed result. Paperclip resumes the task only within its recorded recovery policy; a result outside that policy needs a lead to decide what happens next.",
   missing_disposition:
     "This task's run finished, but no next step was chosen. Choose what happens next — try the task again, mark it done, or send it for review.",
   deliberate_wait_without_target:

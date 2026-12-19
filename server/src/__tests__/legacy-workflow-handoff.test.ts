@@ -34,7 +34,7 @@ describe("legacy workflow handoff authority", () => {
     expect(() => assertLegacyRunTaskOwnership({ ...run, resultJson: { legacyWorkflowHandoffIssueId: issue.id } }, handedOff, worker)).toThrow(expect.objectContaining({
       status: 403, details: { code: "issue_handed_off", issueId: issue.id },
     }));
-    expect(() => assertLegacyRunTaskOwnership({ ...run, agentId: reviewer }, handedOff, reviewer)).not.toThrow();
+    expect(() => assertLegacyRunTaskOwnership({ ...run, agentId: reviewer } as typeof run, handedOff, reviewer)).not.toThrow();
     // A compatible older review may retain the original assignee column.
     expect(() => assertLegacyRunTaskOwnership(run, { ...handedOff, assigneeAgentId: worker }, reviewer)).not.toThrow();
   });
@@ -52,7 +52,7 @@ describe("legacy workflow handoff authority", () => {
 
 // The reviewer's legacy run sends the task back to its worker under the same review stage.
 const inReview = { ...issue, status: transition.patch.status as string, assigneeAgentId: reviewer,
-  executionState: transition.patch.executionState };
+  executionState: transition.patch.executionState as Record<string, unknown> | null };
 const reviewRun = { ...run, id: "66666666-6666-4666-8666-666666666666", agentId: reviewer };
 const reviewReturn = applyIssueExecutionPolicyTransition({ issue: inReview, policy, requestedStatus: "in_progress",
   requestedAssigneePatch: {}, actor: { agentId: reviewer }, commentBody: "Fix the failing test" });

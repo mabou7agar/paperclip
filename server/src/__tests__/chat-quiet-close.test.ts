@@ -25,6 +25,7 @@ import {
   QUIET_CHAT_CLOSE_ACTION,
   QUIET_CHAT_CLOSE_DEFAULT_MINUTES,
   chatQuietCloseService,
+  closedChatTaskComment,
   findQuietChatCandidates,
   quietChatCloseMinutes,
   quietCloseComment,
@@ -191,6 +192,116 @@ describeEmbeddedPostgres("quiet chat sweep", () => {
     expect(activity[0]!.details).toMatchObject({ conversationId: chat.conversation.id, minutes: 30 });
     // The customer or staff member sees nothing: no message is queued to the chat.
     expect(await db.select().from(chatPublications).where(eq(chatPublications.conversationId, chat.conversation.id))).toEqual([]);
+  });
+
+  /** The person's /close (or /new) was published: the conversation is completed, its task left open. */
+  async function closeFromChat(chat: Awaited<ReturnType<typeof seedChat>>, command: "close" | "new" = "close") {
+    const at = new Date(chat.conversation.lastActivityAt!.getTime());
+    await db.insert(chatPublications).values({
+      companyId: chat.conversation.companyId, endpointId: chat.conversation.endpointId, conversationId: chat.conversation.id,
+      issueId: chat.issue.id, idempotencyKey: `control:${command}:${randomUUID()}`, state: "published",
+      payload: { classification: "external", source: "task_control", text: "This chat conversation is closed." } as never,
+      publishedAt: at, createdAt: at, updatedAt: at,
+    });
+    await db.update(chatConversations).set({ state: "completed" }).where(eq(chatConversations.id, chat.conversation.id));
+  }
+
+  it("settles the open task of a conversation the person closed with /close or /new", async () => {
+    const company = await seedCompany();
+    // The person's command can be the last message; they closed the chat themselves.
+    const closed = await seedChat(company, { status: "in_progress", lastDirection: "inbound" });
+    await closeFromChat(closed);
+    const renewed = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(renewed, "new");
+    expect(await candidateIds(closed.issue.id)).toEqual([closed.issue.id]);
+    expect(await candidateIds(renewed.issue.id)).toEqual([renewed.issue.id]);
+
+    await chatQuietCloseService(db).sweep();
+    for (const chat of [closed, renewed]) {
+      const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.id, chat.conversation.id));
+      expect(conversation!.state).toBe("completed");
+      const [issue] = await db.select().from(issues).where(eq(issues.id, chat.issue.id));
+      expect(issue!.status).toBe("done");
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, chat.issue.id));
+      expect(comments.find((comment) => comment.body === closedChatTaskComment(30))?.authorType).toBe("system");
+      const activity = await db.select().from(activityLog).where(and(eq(activityLog.entityId, chat.issue.id), eq(activityLog.action, QUIET_CHAT_CLOSE_ACTION)));
+      expect(activity).toHaveLength(1);
+      expect(activity[0]!.details).toMatchObject({ conversationId: chat.conversation.id, conversationClosedFromChat: true });
+      // Only the person's own control reply exists; the close sends nothing new.
+      const sent = await db.select().from(chatPublications).where(eq(chatPublications.conversationId, chat.conversation.id));
+      expect(sent.map((row) => row.idempotencyKey.split(":")[0])).toEqual(["control"]);
+    }
+  });
+
+  it("leaves a completed conversation alone unless a /close or /new completed it, and only when no other conversation is open", async () => {
+    const company = await seedCompany();
+    const otherwiseCompleted = await seedChat(company, { status: "in_progress" });
+    await db.update(chatConversations).set({ state: "completed" }).where(eq(chatConversations.id, otherwiseCompleted.conversation.id));
+    const notQuiet = await seedChat(company, { status: "in_progress", quietMinutes: 10 });
+    await closeFromChat(notQuiet);
+    const unpublished = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(unpublished);
+    await db.update(chatPublications).set({ state: "failed" }).where(eq(chatPublications.conversationId, unpublished.conversation.id));
+    const shared = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(shared);
+    await db.insert(chatConversations).values({
+      companyId: company.companyId, endpointId: company.endpointId, issueId: shared.issue.id,
+      externalConversationId: shared.conversation.externalConversationId, externalThreadId: shared.conversation.externalThreadId,
+      sessionGeneration: 2, externalLabel: "Alex", isDirectMessage: true, state: "active", lastActivityAt: minutesAgo(90),
+    });
+    for (const chat of [otherwiseCompleted, notQuiet, unpublished, shared]) expect(await candidateIds(chat.issue.id)).toEqual([]);
+  });
+
+  it("settles a task closed from the chat once: reopened later, it stays open", async () => {
+    const company = await seedCompany();
+    const chat = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(chat);
+    await chatQuietCloseService(db).sweep();
+    expect((await db.select().from(issues).where(eq(issues.id, chat.issue.id)))[0]!.status).toBe("done");
+    // A person's comment reopens the finished task and the agent leaves it in progress; it then goes quiet again.
+    await db.update(issues).set({ status: "in_progress", updatedAt: minutesAgo(40) }).where(eq(issues.id, chat.issue.id));
+    expect(await candidateIds(chat.issue.id)).toEqual([]);
+    await chatQuietCloseService(db).sweep();
+    expect((await db.select().from(issues).where(eq(issues.id, chat.issue.id)))[0]!.status).toBe("in_progress");
+    const activity = await db.select().from(activityLog).where(and(eq(activityLog.entityId, chat.issue.id), eq(activityLog.action, QUIET_CHAT_CLOSE_ACTION)));
+    expect(activity).toHaveLength(1);
+  });
+
+  it("reads the rules again before settling a task closed from the chat", async () => {
+    const company = await seedCompany();
+    const chat = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(chat);
+    const [candidate] = await findQuietChatCandidates(db, { now: new Date(), limit: 1, issueId: chat.issue.id });
+    expect(candidate?.conversationState).toBe("completed");
+    // A run was queued after the sweep read its candidates.
+    await db.insert(heartbeatRuns).values({ companyId: company.companyId, agentId: company.agentId, scopeKind: "issue", issueId: chat.issue.id, status: "queued" });
+    const closed = await db.transaction((tx) => chatQuietCloseService(db).closeCandidate(tx as never, candidate!, []));
+    expect(closed).toBe(false);
+    expect((await db.select().from(issues).where(eq(issues.id, chat.issue.id)))[0]!.status).toBe("in_progress");
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, chat.issue.id))).toEqual([]);
+  });
+
+  it("settles a task closed from the chat whichever of its tied completed conversations the sweep read", async () => {
+    const company = await seedCompany();
+    const chat = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(chat);
+    // The person used /new, then /close on the next session: two completed conversations, same last activity.
+    const next = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(next, "new");
+    const at = chat.conversation.lastActivityAt!;
+    await db.update(chatConversations).set({ issueId: chat.issue.id, sessionGeneration: 2, lastActivityAt: at }).where(eq(chatConversations.id, next.conversation.id));
+    await db.update(chatPublications).set({ issueId: chat.issue.id }).where(eq(chatPublications.conversationId, next.conversation.id));
+    const candidates = await findQuietChatCandidates(db, { now: new Date(), limit: 10, issueId: chat.issue.id });
+    expect(candidates.map((row) => row.conversationId).sort()).toEqual([chat.conversation.id, next.conversation.id].sort());
+    const rollback = new Error("rollback");
+    for (const candidate of candidates) {
+      let closed: boolean | undefined;
+      await db.transaction(async (tx) => {
+        closed = await chatQuietCloseService(db).closeCandidate(tx as never, candidate, []);
+        throw rollback;
+      }).catch((error) => { if (error !== rollback) throw error; });
+      expect(closed).toBe(true);
+    }
   });
 
   it("leaves surfaces that would not roll over open", async () => {
