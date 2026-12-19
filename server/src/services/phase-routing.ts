@@ -26,14 +26,16 @@ const CODEX_ACCOUNT_MODEL_REJECTION_RE = /The '[^'\r\n]{1,200}' model is not sup
  * started, so the next profile in the phase chain can take the task. Retrying
  * the same profile cannot succeed.
  */
-export function isRoutedModelRejection(run: { error: string | null }, route: { profile: { adapterType: string } | null; maxFallbackAttempts: number } | undefined): boolean {
-  return Boolean(route?.profile && route.profile.adapterType === "codex_local" && route.maxFallbackAttempts > 0
+export function isRoutedModelRejection(run: { error: string | null }, route: { profile: { adapterType: string } | null; maxFallbackAttempts: number; hasNextProfile?: boolean } | undefined): boolean {
+  return Boolean(route?.profile && route.profile.adapterType === "codex_local" && route.maxFallbackAttempts > 0 && route.hasNextProfile !== false
     && CODEX_ACCOUNT_MODEL_REJECTION_RE.test(run.error ?? ""));
 }
 export const phaseRouteDispatchSchema = z.object({
   phase: z.enum(["planning", "implementation", "review"]),
   workMode: z.enum(["planning", "standard"]).optional(),
   profile: phaseRouteProfileSchema.nullable(),
+  // The retry budget counts the entire chain, even profiles skipped for cooldown.
+  hasNextProfile: z.boolean().optional(),
   maxFallbackAttempts: z.number().int().nonnegative(),
   connectionId: z.string().nullable(),
   grantId: z.string().nullable(),
@@ -232,6 +234,7 @@ export function phaseRoutingService(db: Db) {
             mode: account.grant.kind === "organization" ? "shared" : "delegated",
             connectionId: account.connection.id, grantId: account.grant.id,
           } }, connectionId: account.connection.id, grantId: account.grant.id,
+          hasNextProfile: profile !== profiles[profiles.length - 1],
           maxFallbackAttempts: profiles.length - 1, retryAt: null, notes,
         };
       }

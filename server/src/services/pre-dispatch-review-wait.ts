@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -82,6 +82,34 @@ export async function isPreDispatchReviewWaitVerified(db: Db, run: Run): Promise
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), neverStartedDispatchCancellationPredicate(),
     )).limit(1);
     if (unstarted) return true;
+  }
+  // An addressed question can be answered while its recipient is preparing a workspace.
+  // Only the locked final dispatch gate can certify that the adapter never received it.
+  // Historical rows without that receipt still require reconciliation.
+  const receipt = run.resultJson?.preDispatchInteractionChange as Record<string, unknown> | undefined;
+  if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.finishedAt &&
+      run.errorCode === "issue_interaction_changed" && run.resultJson?.stopReason === run.errorCode &&
+      run.resultJson.timeoutSource === "stale_queued_run_gate" &&
+      receipt?.version === 1 && receipt.providerWorkStarted === false && receipt.runId === run.id &&
+      run.contextSnapshot?.source === "issue.interaction.created" &&
+      run.contextSnapshot.interactionKind === "ask_user_questions" &&
+      typeof receipt.interactionId === "string" && receipt.interactionId.length > 0 &&
+      receipt.interactionId === run.contextSnapshot.interactionId &&
+      run.processPid === null && run.processGroupId === null && run.processStartedAt === null &&
+      run.nativeIssueId === null && run.nativeSessionId === null && run.sessionIdAfter === null &&
+      run.resultJson.workspaceRestoreFailure !== "restore_unsafe_archive" && !hasRequiredWorkspaceRecovery(run.resultJson)) {
+    const [terminal] = await db.select({ usage: heartbeatRuns.usageJson }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, run.errorCode),
+      isNull(heartbeatRuns.exitCode),
+    )).limit(1);
+    if (!terminal) return false;
+    // Accounting may have recorded a zero-work receipt after cancellation.
+    const usage = terminal.usage;
+    if (usage !== null && (usage.accountingProviderWorkStarted !== false ||
+        Object.keys(usage).some(key => !["ledgerScope", "accountingReceiptReady", "accountingReceiptSequence",
+          "accountingReceiptSourceId", "accountingProviderWorkStarted", "accountingReceiptSourceFences"].includes(key)))) return false;
+    return hasNoRetainedDispatchEvidence(db, run);
   }
   if (!isPreDispatchReviewWait(run)) return false;
   return hasNoRetainedDispatchEvidence(db, run);

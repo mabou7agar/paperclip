@@ -7,7 +7,7 @@ vi.mock("../services/phase-availability-drills.js", () => ({ phaseAvailabilityDr
 vi.mock("../services/ai-connections.js", () => ({ aiConnectionService: () => ({ select }) }));
 vi.mock("../repositories/provider-quota.js", () => ({ providerQuotaRepository: () => ({ latestEvidence }) }));
 vi.mock("../repositories/phase-routing-settings.js", () => ({ phaseRoutingSettingsRepository: () => ({ get: getDefaults }) }));
-import { phaseRouteAdapterConfig, phaseRouteTaskKey, phaseRoutingService, quotaCooldownUntil } from "../services/phase-routing.js";
+import { isRoutedModelRejection, phaseRouteDispatchSchema, phaseRouteAdapterConfig, phaseRouteTaskKey, phaseRoutingService, quotaCooldownUntil } from "../services/phase-routing.js";
 
 const claude: PhaseRouteProfile = { id: "claude", adapterType: "claude_local", model: "claude-model", binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" } };
 const codex: PhaseRouteProfile = { id: "codex", adapterType: "codex_local", model: "codex-model", binding: { provider: "openai", method: "subscription", mode: "responsible_user" } };
@@ -171,6 +171,18 @@ describe("phase routing", () => {
     expect(phaseRoutingSchema.safeParse({ ...policy, planning: chain }).success).toBe(true);
     expect((await service().resolve({ ...input, runtimeConfig: { phaseRouting: { ...policy, planning: chain } } }))?.maxFallbackAttempts).toBe(11);
     expect((await service().resolve({ ...input, afterProfileId: "claude" }))?.profile?.id).toBe("codex");
+  });
+
+  it("does not enqueue an empty fallback after skipping a cooling primary", async () => {
+    latestEvidence.mockResolvedValueOnce({ status:"failed", finishedAt:now,
+      result:{providerQuotaRetryNotBefore:"2026-11-08T10:00:00Z"} });
+    const last = phaseRouteDispatchSchema.parse(await service().resolve(input));
+    const error = "The 'codex-model' model is not supported when using Codex with a ChatGPT account";
+    expect(last.profile?.id).toBe("codex");
+    expect(isRoutedModelRejection({error},last)).toBe(false);
+    const longer = {...policy, planning:[codex,claude]};
+    const first = phaseRouteDispatchSchema.parse(await service().resolve({...input,runtimeConfig:{phaseRouting:longer}}));
+    expect(isRoutedModelRejection({error},first)).toBe(true);
   });
 
   it("skips an exhausted account using durable receipts without a provider probe", async () => {

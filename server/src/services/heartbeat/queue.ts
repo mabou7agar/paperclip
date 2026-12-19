@@ -18,7 +18,7 @@ import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { currentExecutionStageReceiptSql } from "./execution-stage-receipt.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
@@ -1171,13 +1171,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (staleness.outcome === "cancelled" || staleness.outcome === "deferred") {
         applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+        const staleAnswer = staleness.outcome === "cancelled" && staleness.errorCode === "issue_not_in_progress" &&
+          hasInteractionContinuationWakeContext(parseObject(run.contextSnapshot));
         if (staleness.outcome === "cancelled" &&
-            (staleness.errorCode === "issue_assignee_changed" || staleness.errorCode === "issue_interaction_changed")) {
+            (staleAnswer || staleness.errorCode === "issue_assignee_changed" || staleness.errorCode === "issue_interaction_changed")) {
           // This run never entered the executor's cleanup/finally path. Its
           // obsolete owner or review identity can have a saved successor.
           // Promotion still rechecks every current execution gate.
           await releaseIssueExecutionAndPromote(run, {
             suppressImmediateRecovery: true,
+            ...(staleAnswer ? { resumeStrandedQueue: true } : {}),
             deferredPostCommitEffects,
           }).catch(err => {
             // The cancellation transaction retained/notified the durable
@@ -3210,10 +3213,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`,
           );
 
+          // An audited ownership correction can only notify its original pending
+          // reviewer. Fence late delivery and explicit recovery under the issue lock.
+          const returnAudit = readNonEmptyString(enrichedContextSnapshot.reviewReturnAuditId);
+          if (returnAudit && reason === "execution_review_requested") {
+            const [current] = await tx.select({ id: issues.id }).from(issues).where(and(
+              eq(issues.id, issueId), eq(issues.companyId, agent.companyId), eq(issues.status, "in_review"),
+              eq(issues.assigneeAgentId, agentId),
+              sql`${issues.executionState}->>'status' = 'pending'`,
+              sql`${issues.executionState}#>>'{currentParticipant,agentId}' = ${agentId}`,
+              sql`exists (select 1 from activity_log a where a.id::text = ${returnAudit}
+                and a.company_id = ${issues.companyId} and a.entity_id = ${issues.id}::text
+                and a.action = 'issue.review_return_claimed'
+                and a.details->>'stageId' = ${issues.executionState}->>'currentStageId'
+                and a.details->>'statusVersion' = ${issues.statusVersion}::text
+                and a.details->>'reviewer' = ${agentId})`,
+            ));
+            if (!current || opts.idempotencyKey !== "review-return:" + returnAudit) return { kind: "skipped" as const };
+          }
+
           // A concrete child-terminal event is consumed once, including after
           // its follow-up finishes. The issue lock fences concurrent delivery.
           // Skipped admission remains eligible when its real blocker changes.
           if (opts.idempotencyKey && (
+            (returnAudit && reason === "execution_review_requested") ||
             (reason === "issue_children_completed" && readNonEmptyString(enrichedContextSnapshot.completedChildIssueId)) ||
             (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && enrichedContextSnapshot.source === "workspace.finalize" &&
               typeof enrichedContextSnapshot.parentCompletionStatusVersion === "number")
@@ -4817,6 +4840,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const adoptedComments = pendingComments.filter((wake) => {
             if (wake.id === executionWaitRequestId) return true;
             if (wake.id === opts.queuedCommentInterruptId || wake.id === opts.queuedCommentRequestId) return true;
+            // A card can expire before dispatch. Only its own explicit receipts
+            // above may follow it; leave unrelated comments for normal promotion.
+            if (isInteractionResolutionWakePayload(payload ?? {}) ||
+                hasInteractionContinuationWakeContext(enrichedContextSnapshot)) return false;
             const deferredPayload = parseObject(wake.payload);
             const deferredContext = parseObject(
               deferredPayload[DEFERRED_WAKE_CONTEXT_KEY],
@@ -4846,6 +4873,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               agent.companyId, issueId, agentId, adoptedCommentIds);
           }
           await notifyChatRunMilestones(tx, { companyId: agent.companyId, issueId: issueId ?? undefined });
+          // A drained producer cannot start a provider. Signal the queue owner
+          // in the same transaction as the durable issue run.
+          await notifyQueuedRunDispatch(tx, { companyId: agent.companyId });
           const newRun = await tx
             .insert(heartbeatRuns)
             .values({

@@ -188,6 +188,14 @@ describe("isClaudeTransientUpstreamError", () => {
     ).toBe(false);
   });
 
+  it("treats final Claude balance refusals as quota only on the error surface", () => {
+    const errorMessage = "Claude run failed: subtype=success: Credit balance is too low";
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    expect(isClaudeProviderQuotaError({ stdout: errorMessage, errorMessage: "Other error" })).toBe(false);
+    expect(isClaudeProviderQuotaError({ errorMessage: "Credit balance is too low" })).toBe(true);
+  });
+
   it("classifies Claude session-limit windows as provider quota and extracts the retry time", () => {
     const now = new Date("2026-04-22T15:15:00.000Z");
     const errorMessage = "You've hit your session limit - resets at 4pm (America/Chicago).";

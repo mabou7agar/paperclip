@@ -1,0 +1,33 @@
+meta {
+  name: Claim Review Return
+  type: http
+  seq: 3
+}
+post {
+  url: {{baseUrl}}/api/v1/issues/{{issueId}}/review-return
+  body: json
+  auth: none
+}
+body:json {
+  {
+    "expectedStatusVersion": {{statusVersion}},
+    "stageId": "{{stageId}}",
+    "sourceIssueId": "{{sourceIssueId}}",
+    "sourceDocumentId": "{{sourceDocumentId}}",
+    "diffSha256": "{{diffSha256}}",
+    "sourceRevisionId": "{{sourceRevisionId}}",
+    "candidateSha": "{{candidateSha}}",
+    "confirmSourceCustody": true
+  }
+}
+docs {
+  Use the board session of the instance administrator who authored the current issue document.
+  The source must be on this issue or a directly blocked issue in the same project.
+  The review description must have one [Source](/PREFIX/issues/ID#document-KEY) revision UUID
+  followed by the full source packet ending in a fenced diff. Its header must include Candidate SHA
+  and Diff SHA256 DIGEST. Supply the exact IDs from the current source revision.
+  Confirm the exact source and pending first review before accepting return responsibility.
+  A successful response includes auditId, statusVersion and dispatched. If dispatch failed,
+  inspect the audit first. To resume a lost notification, add resumeAuditId with that auditId
+  to the original request. The queue checks the stage, version and prior receipt. No automatic retry.
+}

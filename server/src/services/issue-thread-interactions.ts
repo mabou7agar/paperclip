@@ -3630,7 +3630,10 @@ export function issueThreadInteractionService(
       }> = [];
       for (const row of rows) {
         if (!row.createdByAgentId) continue;
-        const groupKey = `${row.companyId}:${row.issueId}:${row.kind}:${row.createdByAgentId}`;
+        const groupKey = JSON.stringify([
+          row.companyId, row.issueId, row.kind, row.createdByAgentId,
+          row.addresseeAgentId, row.addresseeUserId,
+        ]);
         const newest = newestByGroup.get(groupKey);
         if (!newest) {
           newestByGroup.set(groupKey, row);
@@ -4179,6 +4182,9 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.kind, data.kind),
             eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+            // Parallel decisions for other recipients must stay independently answerable.
+            sql`${issueThreadInteractions.addresseeAgentId} IS NOT DISTINCT FROM ${row.addresseeAgentId}`,
+            sql`${issueThreadInteractions.addresseeUserId} IS NOT DISTINCT FROM ${row.addresseeUserId}`,
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
@@ -5613,9 +5619,13 @@ export function issueThreadInteractionService(
 
         if (!row) throw interactionAlreadyResolvedError();
         const answered = hydrateInteraction(row) as AskUserQuestionsInteraction;
-        // This answer updates conversation history only. It must not resume
-        // the completed source run or enqueue new work for the closed task.
-        if (!historicalAnswer) {
+        // A board question addressed directly to an agent may ask only for
+        // a record. Do not enqueue an assignee turn after it is answered.
+        // Run-bound questions still need the outbox to settle native input.
+        const recordOnly = row.continuationPolicy === "none" &&
+          row.createdByUserId != null && row.createdByAgentId == null &&
+          row.addresseeAgentId != null && row.sourceRunId == null;
+        if (!historicalAnswer && !recordOnly) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
           await tx
             .insert(issueQuestionResponseDeliveries)

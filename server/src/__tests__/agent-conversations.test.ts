@@ -35,7 +35,7 @@ import {
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
 import { documentService } from "../services/documents.js";
-import { getTaskPlanContext } from "../services/task-plan-context.js";
+import { getTaskPlanContext, sessionReceivedPlan } from "../services/task-plan-context.js";
 import { terminalizeLegacyExecution, LEGACY_RECOVERY_CAUSE } from "../services/legacy-execution-recovery.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -470,6 +470,28 @@ import {
       await db.update(issueThreadInteractions).set({ payload: { version: 1, prompt: "Proceed?" } })
         .where(eq(issueThreadInteractions.id, interaction!.id));
       expect((await buildPaperclipWakePayload(input))?.planReviewContext).toBeNull();
+    });
+    it("scopes compact plan receipts to a successful, stable task session and revision", async () => {
+      const issueId = randomUUID();
+      const revisionId = randomUUID();
+      const sessionId = randomUUID();
+      const run = await runFor(issueId, randomUUID(), { paperclipDeliveredPlanRevision: revisionId });
+      const receipt = { companyId, agentId, issueId, revisionId, sessionId, lastRunId: run.id };
+      const update = (values: Partial<typeof heartbeatRuns.$inferInsert>) =>
+        db.update(heartbeatRuns).set(values).where(eq(heartbeatRuns.id, run.id));
+      await update({ sessionIdAfter: sessionId });
+      expect(await sessionReceivedPlan(db, receipt)).toBe(false);
+      await update({ status: "succeeded" });
+      expect(await sessionReceivedPlan(db, receipt)).toBe(true);
+      for (const key of Object.keys(receipt)) {
+        expect(await sessionReceivedPlan(db, { ...receipt, [key]: randomUUID() })).toBe(false);
+      }
+      await update({ sessionIdBefore: randomUUID() });
+      expect(await sessionReceivedPlan(db, receipt)).toBe(false);
+      await update({ sessionIdBefore: sessionId });
+      expect(await sessionReceivedPlan(db, receipt)).toBe(true);
+      await update({ contextSnapshot: { issueId } });
+      expect(await sessionReceivedPlan(db, receipt)).toBe(false);
     });
     it("includes an initial handoff plan in the first execution prompt and pins approved revisions", async () => {
       const task = await issueService(db).create(companyId, {

@@ -1,0 +1,35 @@
+---
+title: "Recover work from verified answers and resource recovery"
+---
+
+## Worker and lead instructions
+
+- When the only wait is an ordinary question to another agent, ask it once with wake_assignee. If parking, explicitly use yourself as unblock owner and include the full question UUID in the action. A queued answer belongs to its delivery turn. On interaction_response_queued leave the task and assignee intact and stop. Consume the exact answer in its original task context. Never create a replacement question or retry wake.
+- For shared capacity failures, the authorized lead should reuse one open incident per resource and outage. Link each affected task to that incident through blockedByIssueIds, preserving every unrelated dependency. Never use another product task as a proxy for capacity. Record recovery evidence including resource, measured value, threshold and timestamp. Complete the incident once only when its own acceptance conditions hold. Let native dependency events resume eligible work. Before acting, check for an existing admission, run or result for the same revision and case. Reuse passed results. A resource recovery grants no new authority.
+- When the candidate is frozen and the required evidence is ready, submit in_review once through the configured workflow. Preserve the original task, plan, session, candidate and evidence. Verify independent reviewers and required provider separation. Where policy requires an external verdict outside the workflow, the authorized lead should request only missing verdicts once per candidate and role through existing addressed interactions. Check pending and completed requests first. Never bypass approval, security, scope or deployment gates. If no eligible reviewer exists, record the missing requirement once and wait for new evidence.
+
+## Server behavior
+
+If the assignee omits the descriptor when moving from in progress to blocked,
+the server can record one active ordinary non-document question from the same
+run to a different agent with wake_assignee. The assignee must be unchanged.
+An explicit descriptor, multiple active inputs, an approval or a dependency
+prevents inference. The existing delivery key, author, successful run and
+status version checks still govern admission. This does not repair old rows.
+
+## Storage
+
+Use the terminal workspace reaper for delivered work. Keep unresolved work,
+unpublished changes, evidence and active sessions. For isolated task directories,
+enable PAPERCLIP_GIT_RESTORE_POINTS_ENABLED and PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED
+with PAPERCLIP_TASK_DIRECTORY_RETENTION_DRY_RUN=true first. Check the encrypted
+restore path and skipped workspaces before enabling removal.
+
+The offline operator tool uses Python 3 on POSIX for directory-relative operations.
+Test it with `python3 -B -m unittest discover -s scripts -p test_recovery_backups.py`.
+For trusted, offline release copies only, run
+`python3 scripts/recovery_backups.py /absolute/releases offline-release-name`
+after retirement. Review the calendar day stamped in each filename. Only add `--apply` with
+exclusive access, verified restorable daily backups and a trusted root.
+Gzip validation verifies integrity, not database recoverability. The script
+does not prune live backups, release binaries, logs or workspace directories.

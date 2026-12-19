@@ -11,7 +11,7 @@ afterEach(async () => {
   for (const stop of cleanup.splice(0)) await stop();
   vi.useRealTimers();
 });
-function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean } = {}) {
+function fixture(input: { stale?: Array<{ id: string; companyId: string }>; due?: number; suppressed?: boolean; draining?: boolean } = {}) {
   vi.useFakeTimers();
   vi.setSystemTime(1_000_000);
   const dialect = new PgDialect();
@@ -35,7 +35,8 @@ function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean
   const worker = registerRunDispatchWork(coordinator, {
     promoteDueScheduledRetries: promote, nextScheduledRetryAt: next,
     resumeQueuedRunsAfterDrain: dispatch, schedulingSuppressed: async () => state.suppressed,
-  }, () => !state.draining && !state.standby);
+    staleQueuedRuns: async () => input.stale ?? [],
+  }, () => !state.draining && !state.standby, input.stale ? 30_000 : undefined);
   cleanup.push(() => coordinator.stop());
   return { db, state, promote, next, dispatch, coordinator, worker,
     notifyRetry: () => db.transaction(tx => notifyScheduledRetryDispatch(tx)),
@@ -44,6 +45,36 @@ function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean
 }
 
 describe("run dispatch obligations", () => {
+  it("recovers lost standalone queue signals once and still honors later release events", async () => {
+    const stale: Array<{ id: string; companyId: string }> = [];
+    const f = fixture({ stale });
+    await f.worker.ready;
+    f.dispatch.mockClear();
+    stale.push({ id: "a", companyId: "one" }, { id: "b", companyId: "one" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(f.dispatch).toHaveBeenCalledExactlyOnceWith({ companyId: "one" });
+    await f.notify({ companyId: "one" }); await f.settle();
+    expect(f.dispatch).toHaveBeenCalledTimes(2);
+    stale.splice(0, 2, { id: "c", companyId: "two" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.dispatch).toHaveBeenCalledTimes(3);
+    expect(f.dispatch).toHaveBeenLastCalledWith({ companyId: "two" });
+    expect(f.promote).toHaveBeenCalledOnce();
+  });
+  it("preserves missed standalone work while suppressed or draining", async () => {
+    const stale = [{ id: "a", companyId: "one" }];
+    const f = fixture({ stale, suppressed: true });
+    await f.worker.ready;
+    f.dispatch.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    f.state.draining = true;
+    f.state.suppressed = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.dispatch).not.toHaveBeenCalled();
+    f.state.draining = false;
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(f.dispatch).toHaveBeenCalledExactlyOnceWith({ companyId: "one" });
+  });
   it.each([false, true])("settles empty/feature-suppressed state and stops all owner work (suppressed=%s)", async suppressed => {
     const f = fixture({ suppressed }); await f.worker.ready;
     const calls = [f.promote.mock.calls.length, f.next.mock.calls.length, f.dispatch.mock.calls.length];

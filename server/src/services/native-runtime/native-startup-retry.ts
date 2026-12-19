@@ -38,19 +38,34 @@ export type AgentProviderLimitCooldown = {
 };
 
 /**
- * The latest known provider limit for this agent, from the current failure or
- * from the agent's recent runs. A later successful run clears older evidence.
+ * A continuation can still carry the previous account in its context before
+ * launch. Prefer the server-selected route. Unknown accounts stay agent-local
+ * and cannot either block or clear a known account's allowance.
  */
 export async function agentProviderLimitCooldown(db: Db, input: {
   companyId: string;
   agentId: string;
   /** Excluded from the evidence; the caller supplies its own failure. */
   runId?: string;
+  /** Trusted dispatch binding, when already selected. */
+  connectionId?: string;
   failure?: ProviderFailure | null;
   now: Date;
 }): Promise<AgentProviderLimitCooldown | null> {
   const now = input.now.getTime();
   let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
+  const account = sql<string | null>`coalesce(
+    nullif(${heartbeatRuns.runnerProfileJson} #>> '{adapterDispatch,phaseRoute,connectionId}', ''),
+    nullif(${heartbeatRuns.contextSnapshot} #>> '{aiConnection,connectionId}', '')
+  )`;
+  const [current] = !input.connectionId && input.runId ? await db.select({ connectionId: account })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId))) : [];
+  const connectionId = input.connectionId || current?.connectionId;
+  const scope = connectionId
+    ? eq(account, connectionId)
+    : and(eq(heartbeatRuns.agentId, input.agentId), sql`${account} is null`);
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -63,7 +78,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     .from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.agentId, input.agentId),
+      scope,
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       or(

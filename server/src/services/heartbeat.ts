@@ -4704,13 +4704,20 @@ export function heartbeatService(
         watchdogs: reconcileTaskWatchdogs,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null),
-    registerRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean) =>
+    registerRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean, reconcileMs?: number) =>
       registerRunDispatchWork(coordinator, {
         promoteDueScheduledRetries,
         nextScheduledRetryAt,
         resumeQueuedRunsAfterDrain,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
-      }, () => canRun() && readTaskDrain(new Date()) === null),
+        staleQueuedRuns: async ageMs => db.select({
+          id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.status, "queued"),
+          isNull(heartbeatRuns.startedAt),
+          sql`${heartbeatRuns.createdAt} <= now() - ${ageMs} * interval '1 millisecond'`,
+        )),
+      }, () => canRun() && readTaskDrain(new Date()) === null, reconcileMs),
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
 

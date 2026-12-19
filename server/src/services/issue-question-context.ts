@@ -97,3 +97,28 @@ export async function readTaskQuestionContext(db: Db, input: {
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(51);
   return { questions: rows.slice(0, 50), truncated: rows.length > 50, guidance: TASK_QUESTION_GUIDANCE };
 }
+
+/** Preserve the causal link when a worker blocks solely on its own addressed
+ * question. The existing claim checks still validate the answer, actor,
+ * completed source run, activity version and descriptor at dispatch. */
+export async function pendingBlockInput(db: Db, companyId: string, issueId: string) {
+  const q = issueThreadInteractions;
+  const pending = await db.select({
+    id: q.id, sourceRunId: q.sourceRunId, author: q.createdByAgentId,
+    recipient: q.addresseeAgentId, user: q.addresseeUserId,
+    continuation: q.continuationPolicy, ordinary: ordinaryQuestionCondition(),
+    dismissed: q.dismissedAt,
+    documentTarget: sql<boolean>`coalesce(${q.payload}->'target'->>'type', '') = 'issue_document'`,
+  }).from(q).where(and(eq(q.companyId, companyId), eq(q.issueId, issueId),
+    eq(q.status, "pending"), activeIssueInteractionCondition())).limit(2);
+  const only = pending.length === 1 ? pending[0] : null;
+  return {
+    pending: pending.length > 0,
+    selfWait(agentId?: string | null, runId?: string | null) {
+      if (!agentId || !runId || !only?.ordinary || only.dismissed || only.documentTarget || only.user ||
+          only.author !== agentId || only.sourceRunId !== runId || !only.recipient ||
+          only.recipient === agentId || only.continuation !== "wake_assignee") return undefined;
+      return { owner: { agentId }, action: `Await the answer to ${only.id}` };
+    },
+  };
+}

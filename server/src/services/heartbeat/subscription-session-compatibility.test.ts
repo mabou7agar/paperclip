@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "./session-preparation.js";
+import { resolveHeartbeatAdapterSession, prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "./session-preparation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -79,6 +79,29 @@ suite("subscription attribution persisted session scope", () => {
     return { input, providerSession };
   }
 
+  it.each(["stored", undefined] as const)("uses compact plans only for a compatible binding (%s)", async variant => {
+    const { input } = await setup(variant);
+    Object.assign(input.task.context, {
+      paperclipDeliveredPlanRevision: randomUUID(),
+      paperclipTaskMarkdownCompact: "reference",
+      paperclipTaskMarkdownAssignmentCompact: "reference",
+      paperclipTaskMarkdownAssignment: "full",
+    });
+    const prepared = await prepareHeartbeatSession(db, input);
+    await resolveHeartbeatAdapterSession({
+      agent: input.agent,
+      task: { context: input.task.context, taskKey: input.session.taskSession!.taskKey,
+        issueId: input.task.issueRef!.id, continuationSummary: null, executionContinuation: null },
+      session: { ...input.session, prepared, runtime: { sessionId: null },
+        runtimeSessionParams: prepared.previousSessionParams, managedAiRuntime: input.config.managedAiRuntime },
+      workspace: { latestWorkspaceConfigMetadata: {}, workspaceConfigFreshness: {}, resolvedWorkspaceReusePolicy: {},
+        runtimeWorkspaceWarnings: [], workspaceReuseRequest: {} },
+      evaluateSessionCompaction: async () => ({ rotate: false }),
+    } as unknown as Parameters<typeof resolveHeartbeatAdapterSession>[0]);
+    expect(input.task.context.paperclipTaskMarkdownAssignment).toBe("full");
+    expect(input.task.context.paperclipTaskMarkdownCompact).toBe(variant ? undefined : "reference");
+    expect(input.task.context.paperclipTaskMarkdownAssignmentCompact).toBe(variant ? undefined : "reference");
+  });
   it("resumes the actual saved provider session from a same-scope persisted run", async () => {
     const { input, providerSession } = await setup();
     const result = await prepareHeartbeatSession(db, input);
