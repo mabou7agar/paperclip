@@ -127,7 +127,7 @@ describePostgres("agent self-park and held answers (synthetic events)", () => {
       { payload: {version: 1, toolAction: {}} },
       { payload: {version: 1}, continuationPolicy: "none" },
     ]) {
-      await db.update(issueThreadInteractions).set(patch).where(eq(issueThreadInteractions.id, f.interactionId));
+      await db.update(issueThreadInteractions).set(patch as never).where(eq(issueThreadInteractions.id, f.interactionId));
       const input = await pendingBlockInput(db, f.companyId, f.issueId);
       expect(input.pending).toBe(true);
       expect(input.selfWait(f.agentId, f.runId)).toBeUndefined();

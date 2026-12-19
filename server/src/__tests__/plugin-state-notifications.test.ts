@@ -53,14 +53,14 @@ it("real plugin host state RPC backing notifies after commit without enabling gl
 it("delayed outer commit and lost caller acknowledgement cannot lose a native intent; rollback emits none",async()=>{
  const before=frames.filter(x=>x.kind==="changed").length;
  await db.transaction(async outer=>{
-  await outer.transaction(async nested=>{await pluginStateStore(nested as typeof db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"delayed",value:"retained"});});
+  await outer.transaction(async nested=>{await pluginStateStore(nested as unknown as typeof db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"delayed",value:"retained"});});
   expect(frames.filter(x=>x.kind==="changed")).toHaveLength(before);
  });
  await until(()=>frames.filter(x=>x.kind==="changed").length===before+1);
  await expect((async()=>{await pluginStateStore(db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"lost-ack",value:"durable"});throw Error("response lost after commit");})()).rejects.toThrow("response lost");
  await until(()=>frames.filter(x=>x.kind==="changed").length===before+2);
  expect(await pluginStateStore(db,{notifyCommittedChanges:true}).get(pluginId,"instance","lost-ack",{namespace:"fixture"})).toBe("durable");
- await expect(db.transaction(async outer=>{await pluginStateStore(outer as typeof db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"rolled-back",value:true});throw Error("rollback");})).rejects.toThrow("rollback");
+ await expect(db.transaction(async outer=>{await pluginStateStore(outer as unknown as typeof db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"rolled-back",value:true});throw Error("rollback");})).rejects.toThrow("rollback");
  expect(await pluginStateStore(db,{notifyCommittedChanges:true}).get(pluginId,"instance","rolled-back",{namespace:"fixture"})).toBeNull();
  // A following committed barrier proves preceding NOTIFY deliveries drained.
  await pluginStateStore(db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"barrier",value:true});
@@ -70,7 +70,7 @@ it("a rolled-back nested savepoint cannot notify or retain a phantom request",as
  const before=frames.filter(x=>x.kind==="changed").length;
  await db.transaction(async outer=>{
   await expect(outer.transaction(async nested=>{
-   await pluginStateStore(nested as typeof db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"savepoint-aborted",value:"phantom"});
+   await pluginStateStore(nested as unknown as typeof db,{notifyCommittedChanges:true}).set(pluginId,{scopeKind:"instance",namespace:"fixture",stateKey:"savepoint-aborted",value:"phantom"});
    throw Error("savepoint rollback");
   })).rejects.toThrow("savepoint rollback");
  });

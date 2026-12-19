@@ -1244,7 +1244,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: parent.id, kind: "request_confirmation",
         createdByAgentId: worker.id, addresseeAgentId: agentId, sourceRunId: source.runId, effectiveResolverPolicy: kind === "human_only" ? "human_only" : "not_creator",
         continuationPolicy: kind === "no_continuation" ? "none" : kind === "rejected_on_accept" ? "wake_assignee_on_accept" : "wake_assignee",
-        payload: { version: 1, prompt: "Disposition and route the follow-up only", ...(kind === "governed" ? { toolAction: {} } : {}) } }).returning();
+        payload: { version: 1, prompt: "Disposition and route the follow-up only", ...(kind === "governed" ? { toolAction: {} as never } : {}) } }).returning();
       const decision = await seedQueuedRun({ companyId, agentId, issueId: kind === "wrong_resolver_task" ? child.id : parent.id,
         wakeReason: "interaction_pending", contextExtras: { source: "issue.interaction.created", interactionId: card.id,
           interactionKind: card.kind, dependencyBlockedInteraction: kind !== "ordinary_resolver" } });
