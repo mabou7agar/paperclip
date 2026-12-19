@@ -94,7 +94,7 @@ type Executor = Pick<Db, "execute">;
  *   chat message still being delivered in either direction;
  * - nothing happened for the channel's minutes (conversation, task, message).
  */
-export async function findQuietChatCandidates(db: Executor, input: { now: Date; limit: number; issueId?: string }): Promise<QuietChatCandidate[]> {
+export async function findQuietChatCandidates(db: Executor, input: { now: Date; limit: number; issueId?: string; conversationId?: string }): Promise<QuietChatCandidate[]> {
   const result = await db.execute(sql`
     select c.id as conversation_id, c.company_id, c.endpoint_id, c.issue_id, e.provider,
       c.external_thread_id, c.is_direct_message, c.state as conversation_state, m.minutes
@@ -162,6 +162,7 @@ export async function findQuietChatCandidates(db: Executor, input: { now: Date; 
       and (last_link.direction = 'outbound' or c.state = 'completed')
       and last_link.created_at < ${input.now.toISOString()}::timestamptz - make_interval(mins => m.minutes)
       ${input.issueId ? sql`and i.id = ${input.issueId}` : sql``}
+      ${input.conversationId ? sql`and c.id = ${input.conversationId}` : sql``}
       and not exists (
         select 1 from heartbeat_runs r
         where r.company_id = i.company_id and r.issue_id = i.id
@@ -235,7 +236,9 @@ export function chatQuietCloseService(db: Db, deps: { now?: () => Date; batchSiz
       // task and read every rule again: a run, wakeup, card or new
       // conversation that arrived after the sweep's query keeps it open.
       await tx.execute(sql`select 1 from issues where id = ${candidate.issueId} and company_id = ${candidate.companyId} for update`);
-      const [still] = await findQuietChatCandidates(tx, { now: now(), limit: 1, issueId: candidate.issueId });
+      // Read this conversation itself: another completed conversation of the
+      // same task with the same last activity would otherwise win the limit.
+      const [still] = await findQuietChatCandidates(tx, { now: now(), limit: 1, issueId: candidate.issueId, conversationId: candidate.conversationId });
       if (still?.conversationId !== candidate.conversationId) return false;
     }
     // A system comment is never published to the chat; only explicit agent

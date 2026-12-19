@@ -281,6 +281,29 @@ describeEmbeddedPostgres("quiet chat sweep", () => {
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, chat.issue.id))).toEqual([]);
   });
 
+  it("settles a task closed from the chat whichever of its tied completed conversations the sweep read", async () => {
+    const company = await seedCompany();
+    const chat = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(chat);
+    // The person used /new, then /close on the next session: two completed conversations, same last activity.
+    const next = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(next, "new");
+    const at = chat.conversation.lastActivityAt!;
+    await db.update(chatConversations).set({ issueId: chat.issue.id, sessionGeneration: 2, lastActivityAt: at }).where(eq(chatConversations.id, next.conversation.id));
+    await db.update(chatPublications).set({ issueId: chat.issue.id }).where(eq(chatPublications.conversationId, next.conversation.id));
+    const candidates = await findQuietChatCandidates(db, { now: new Date(), limit: 10, issueId: chat.issue.id });
+    expect(candidates.map((row) => row.conversationId).sort()).toEqual([chat.conversation.id, next.conversation.id].sort());
+    const rollback = new Error("rollback");
+    for (const candidate of candidates) {
+      let closed: boolean | undefined;
+      await db.transaction(async (tx) => {
+        closed = await chatQuietCloseService(db).closeCandidate(tx as never, candidate, []);
+        throw rollback;
+      }).catch((error) => { if (error !== rollback) throw error; });
+      expect(closed).toBe(true);
+    }
+  });
+
   it("leaves surfaces that would not roll over open", async () => {
     const photon = await seedCompany({ provider: "imessage-photon" });
     const photonChat = await seedChat(photon, { threadId: "photon:chat-1" });
