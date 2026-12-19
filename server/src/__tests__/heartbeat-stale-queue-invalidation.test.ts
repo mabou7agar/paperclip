@@ -1417,10 +1417,16 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     await heartbeat.waitForRunExecutionDrain(runId);
     const run = await heartbeat.getRun(runId);
     expect({ status: run?.status, errorCode: run?.errorCode }).toEqual({ status: "cancelled", errorCode: "issue_interaction_changed" });
-    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(saved.resultJson?.preDispatchInteractionChange).toEqual({
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(settled.resultJson?.preDispatchInteractionChange).toEqual({
       version: 1, providerWorkStarted: false, runId, interactionId: interaction.id,
     });
+    // The executor separately proves its gated dispatch never entered the adapter.
+    expect(settled.resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, settled)).toBe(false);
+    // Without that settlement, the gate receipt alone must carry the proof.
+    const { executionRecovery: _executorProof, ...gateEvidence } = settled.resultJson!;
+    const saved = { ...settled, resultJson: gateEvidence };
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, saved)).toBe(false);
     for (const change of [undefined, { runId: randomUUID() }, { interactionId: randomUUID() }, { providerWorkStarted: true }]) {
       const receipt = change && { version: 1, providerWorkStarted: false, runId, interactionId: interaction.id, ...change };
