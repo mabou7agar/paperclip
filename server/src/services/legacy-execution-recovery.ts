@@ -5,7 +5,8 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { hasUnrestoredRemoteWorkspace, preserveLegacyWorkspaceRestoreSources, type LegacyWorkspaceRestoreSource } from "./legacy-workspace-restore-recovery.js";
-import { isPreDispatchReviewWaitVerified, isCancelledQuotaWaitBeforeDispatchVerified } from "./pre-dispatch-review-wait.js";
+import { isPreDispatchReviewWaitVerified, isCancelledQuotaWaitBeforeDispatchVerified, isStaleDispatchGateCancellation } from "./pre-dispatch-review-wait.js";
+import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
@@ -440,10 +441,15 @@ export async function settleCancelledLegacyPreparation(
     const [run] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, input.run.companyId))).for("update");
     const recovery = run?.resultJson?.executionRecovery as Record<string, unknown> | undefined;
-    // Only a requested Stop qualifies, and only while it is still classified as
-    // an unknown outcome: existing wait or bootstrap receipts already decide it.
+    // Only a requested Stop or a stale-dispatch gate cancellation qualifies,
+    // and only while it is still classified as an unknown outcome: existing
+    // wait or bootstrap receipts already decide it. A gate cancellation after
+    // preparation started (for example a question answered meanwhile) has no
+    // other receipt, and its unknown outcome would hold the task's queue with
+    // no incident to resolve.
     if (!task || !run || run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt
-        || readRunCancellation(run.resultJson)?.expected !== true || recovery !== undefined
+        || (readRunCancellation(run.resultJson)?.expected !== true && !isStaleDispatchGateCancellation(run))
+        || recovery !== undefined
         || !legacyExecutionNeedsReconciliation(run)
         || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
         || run.nativeIssueId || run.nativeSessionId
@@ -491,6 +497,9 @@ export async function settleCancelledLegacyPreparation(
         then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"allowed"'::jsonb, false)
         else ${issueRecoveryActions.evidence} end`,
     }).where(inArray(issueRecoveryActions.id, holds.map(hold => hold.id))).returning({ id: issueRecoveryActions.id }) : [];
+    // The release drain may already have read this run as unreconciled and
+    // left the task's saved wakes deferred. Revisit them now that it settled.
+    await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: task.id });
     if (resolved.length) {
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId: task.id });
       await logActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "system",

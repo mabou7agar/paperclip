@@ -30,6 +30,15 @@ const staleDispatchReconciliationExemptions = {
 const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExemptions)
   .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
 
+/** The queued-run gate cancelled this legacy run for a stale dispatch code
+ * that is not itself a reconciliation wait. The code alone does not prove
+ * that no provider work ran; callers still need dispatch evidence. */
+export function isStaleDispatchGateCancellation(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  return run.runtimeMode === "legacy" && run.status === "cancelled" &&
+    staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) &&
+    run.resultJson?.stopReason === run.errorCode && run.resultJson?.timeoutSource === "stale_queued_run_gate";
+}
+
 /** A dispatch cancellation is not an interrupted provider attempt. Historical
  * rows need no new receipt, but every retained execution reference must agree. */
 export function neverStartedDispatchCancellationPredicate() {
