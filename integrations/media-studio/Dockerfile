@@ -1,6 +1,6 @@
 # Marketing media studio: Claude Code + FFmpeg + yt-dlp + Whisper + Remotion + Hyperframes.
 # Paperclip runs the marketing agents here over SSH; files live in /studio and sync to the bucket.
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \

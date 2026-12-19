@@ -91,8 +91,10 @@ export function chatEndpointServesAgentSql(agentId: SQLWrapper | string): SQL<bo
 
 /**
  * A customer conversation: its group is a client group, its task is
- * customer-sourced, or `agentId` is the channel's customer agent. Customers
- * there never see status notices, agent names or admin instructions.
+ * customer-sourced on a channel with a customer agent, or `agentId` is the
+ * channel's customer agent. Customers there never see status notices, agent
+ * names or admin instructions. A low-trust task on any other channel (an
+ * unlinked Slack sender, a GitHub thread) is not a customer conversation.
  */
 export async function isCustomerChatConversation(
   db: { execute: (query: SQL) => Promise<unknown> },
@@ -109,6 +111,7 @@ export async function isCustomerChatConversation(
         select 1 from issues i
         where i.id = c.issue_id and i.company_id = c.company_id
           and i.source_trust ->> 'preset' = 'low_trust_review'
+          and e.provider in ('whatsapp', 'telegram') and coalesce(e.setup ->> 'customerAgentId', '') <> ''
       )
       or (e.provider in ('whatsapp', 'telegram') and e.setup ->> 'customerAgentId' = ${input.agentId ?? ""})
     ) as customer

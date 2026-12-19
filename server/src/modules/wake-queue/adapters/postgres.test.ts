@@ -41,6 +41,7 @@ import type { WakeQueuePostgresAdapterDeps } from "./postgres.js";
 import { createReleaseIssueExecution } from "../application/use-cases.js";
 import { createFreshIssueRunAdmission } from "../application/fresh-issue-run.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
+import { legacyExecutionNeedsReconciliationWithEvidence, settleCancelledLegacyPreparation } from "../../../services/legacy-execution-recovery.js";
 
 // Proves the atomicity and company-scope properties the security review
 // requires: every mutation names `companyId` in its own SQL `WHERE` clause,
@@ -669,6 +670,58 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, promoted.runId!)))[0].contextSnapshot)
       .toMatchObject({ wakeCommentIds: [mention.id] });
     expect((await db.select().from(issueComments).where(eq(issueComments.id, message.id)))[0].body).toBe(message.body);
+  });
+
+  it.each(["settled", "adapter_entered", "process_recorded", "usage_recorded", "exit_code"])("promotes the assignee's held answer after a stale-gate cancelled question run (%s)", async kind => {
+    // OSA-869: a reviewer's question run was cancelled by the stale-dispatch
+    // gate after preparation started, because the question was answered
+    // meanwhile. Without a receipt the run read as unreconciled and the
+    // assignee's answer wake stayed deferred with no incident to resolve.
+    const companyId = await seedCompany();
+    const assigneeId = await seedAgent({ companyId, name: "Backend" });
+    const reviewerId = await seedAgent({ companyId, name: "QA" });
+    const issueId = await seedIssue({ companyId, status: "blocked", assigneeAgentId: assigneeId });
+    const interactionId = randomUUID();
+    const runId = await seedRun({ companyId, agentId: reviewerId, status: "cancelled", errorCode: "issue_interaction_changed",
+      contextSnapshot: { issueId, wakeReason: "interaction_pending", source: "issue.interaction.created",
+        interactionKind: "ask_user_questions", interactionId } });
+    const startedAt = new Date(Date.now() - 60_000);
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt, runtimeModeResolvedAt: startedAt,
+      executionStage: "settled", finishedAt: new Date(), processPid: kind === "process_recorded" ? 4242 : null,
+      exitCode: kind === "exit_code" ? 0 : null,
+      resultJson: { stopReason: "issue_interaction_changed", timeoutSource: "stale_queued_run_gate", timeoutFired: false,
+        timeoutConfigured: false, effectiveTimeoutSec: 0 },
+      usageJson: { accountingProviderWorkStarted: false, ...(kind === "usage_recorded" ? { inputTokens: 1 } : {}) },
+    }).where(eq(heartbeatRuns.id, runId));
+    const wakeId = await seedDeferredWake({ companyId, agentId: assigneeId, issueId, requestedByActorId: "responsible-user",
+      payload: { mutation: "interaction", interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered",
+        sourceRunId: runId, _paperclipWakeContext: { issueId, wakeReason: "issue_commented" } } });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+    });
+    const input = { companyId, runId, now: new Date(), suppressImmediateRecovery: true, resumeStrandedQueue: true };
+    expect((await release(input)).outcome.kind).toBe("released");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+    const [cancelled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const settled = await settleCancelledLegacyPreparation(db, { run: cancelled, providerDispatchStarted: kind === "adapter_entered" });
+    if (kind !== "settled") {
+      expect(settled).toBeNull();
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db,
+        (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])).toBe(true);
+      expect((await release(input)).outcome.kind).toBe("released");
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
+      return;
+    }
+    expect(settled?.resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, settled!)).toBe(false);
+    expect((await release(input)).outcome.kind).toBe("promoted");
+    const [delivered] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(delivered).toMatchObject({ status: "queued", runId: expect.any(String) });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivered.runId!)))[0])
+      .toMatchObject({ agentId: assigneeId, contextSnapshot: { issueId } });
   });
 
   it.each(["missing", "retryable_failure"])("holds native queue recovery with %s finalization evidence", async phase => {

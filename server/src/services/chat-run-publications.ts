@@ -313,7 +313,7 @@ export function customerMilestoneText(milestone: SafeRunMilestone, lastInboundTe
 /**
  * SQL: the candidate's conversation is a customer conversation (its group is a
  * client group, the run's agent is the channel's customer agent, or the task
- * is customer-sourced).
+ * is customer-sourced on a channel with a customer agent).
  */
 export function customerConversationSql() {
   return sql<boolean>`(
@@ -329,6 +329,8 @@ export function customerConversationSql() {
       where customer_issue.id = ${chatConversations.issueId}
         and customer_issue.company_id = ${chatConversations.companyId}
         and customer_issue.source_trust ->> 'preset' = 'low_trust_review'
+        and ${chatEndpoints.provider} in ('whatsapp', 'telegram')
+        and coalesce(${chatEndpoints.setup} ->> 'customerAgentId', '') <> ''
     )
   )`;
 }

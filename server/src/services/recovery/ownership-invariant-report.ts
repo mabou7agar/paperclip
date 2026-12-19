@@ -433,6 +433,50 @@ async function checkDeferredIntentsPromoted(db: Db, now: Date, limit: number): P
   };
 }
 
+/** A saved answer to a question (`mutation: interaction`) still deferred
+ * past the grace period for the task's assignee, while nothing visible holds
+ * the task: no execution lock, no live run, no open blocker, no execution
+ * hold. The release that should deliver it may be held by a source run that
+ * no sweep reconciles (OSA-869), or may have failed silently. The worker
+ * hints the saved wake by id so the release admission revisits it; that
+ * admission, not this report, decides whether it may run. Grace is counted
+ * from the request: release passes touch `updated_at` on every visit. */
+async function checkHeldInteractionAnswers(db: Db, now: Date, limit: number): Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
+  const answerWake = and(eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
+    sql`${agentWakeupRequests.payload}->'executionWait' is null`);
+  const nothingHolds = sql`exists (select 1 from companies c where c.id = ${agentWakeupRequests.companyId} and c.status = 'active')
+    and exists (select 1 from agents a where a.id = ${agentWakeupRequests.agentId} and a.status not in ('paused', 'terminated', 'pending_approval'))
+    and exists (select 1 from issues i where i.id::text = ${agentWakeupRequests.payload}->>'issueId'
+      and i.company_id = ${agentWakeupRequests.companyId} and i.assignee_agent_id = ${agentWakeupRequests.agentId}
+      and i.execution_run_id is null and i.status not in ('done', 'cancelled')
+      -- Only a done blocker resolves its dependent (issue dependency readiness).
+      and not exists (select 1 from ${issueRelations} r join issues blocker on blocker.id = r.issue_id
+        where r.company_id = i.company_id and r.related_issue_id = i.id and r.type = 'blocks'
+          and blocker.status <> 'done')
+      and not exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = i.company_id
+        and ${issueRecoveryActions.sourceIssueId} = i.id and ${issueRecoveryActions.status} in ('active', 'escalated')))
+    and not exists (select 1 from heartbeat_runs live_run where live_run.company_id = ${agentWakeupRequests.companyId}
+      and (live_run.context_snapshot->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'
+        or live_run.native_issue_id::text = ${agentWakeupRequests.payload}->>'issueId')
+      and live_run.status in ('queued', 'running', 'scheduled_retry'))`;
+  const graceStart = new Date(now.getTime() - DEFERRED_PROMOTION_GRACE_MS);
+  const rows = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
+    issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` }).from(agentWakeupRequests)
+    .where(and(answerWake, lt(agentWakeupRequests.requestedAt, graceStart), nothingHolds))
+    .orderBy(asc(agentWakeupRequests.id)).limit(Math.min(limit, MAX_RECORDS_PER_KIND));
+  // Only a wake still inside its grace period sets a deadline; one already
+  // reported waits for a release or a later pass, not a timer loop.
+  const [pending] = await db.select({ at: sql<string | null>`min(${agentWakeupRequests.requestedAt})` }).from(agentWakeupRequests)
+    .where(and(answerWake, sql`${agentWakeupRequests.requestedAt} >= ${graceStart.toISOString()}::timestamptz`, nothingHolds));
+  return {
+    violations: rows.map(row => ({ rule: "I4_exactly_once_intent" as const, kind: "wake_request_deferred", recordId: row.id,
+      companyId: row.companyId, runId: null, issueId: row.issueId, reason: DEFERRED_INTERACTION_ANSWER_HELD })),
+    nextDueAt: pending?.at ? new Date(new Date(pending.at).getTime() + DEFERRED_PROMOTION_GRACE_MS + 1) : null,
+  };
+}
+
+export const DEFERRED_INTERACTION_ANSWER_HELD = "deferred_interaction_answer_held";
 export const DEFERRED_INTENT_NOT_PROMOTED = "deferred_after_hold_cleared";
 export const USER_COMMENT_WITHOUT_WAKE = "user_comment_without_wake";
 /** A user comment younger than this may still be getting its normal wake. */
@@ -840,6 +884,11 @@ export async function runOwnershipReconciliationPass(db: Db, options: {
     },
     async () => {
       const result = await checkDeferredIntentsPromoted(db, now, limit);
+      if (result.nextDueAt && (!nextDueAt || result.nextDueAt < nextDueAt)) nextDueAt = result.nextDueAt;
+      return result.violations;
+    },
+    async () => {
+      const result = await checkHeldInteractionAnswers(db, now, limit);
       if (result.nextDueAt && (!nextDueAt || result.nextDueAt < nextDueAt)) nextDueAt = result.nextDueAt;
       return result.violations;
     },
