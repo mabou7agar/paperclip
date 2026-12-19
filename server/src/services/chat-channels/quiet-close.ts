@@ -85,8 +85,9 @@ type Executor = Pick<Db, "execute">;
  * - an active, ordinary conversation of a chat_channel task in todo,
  *   in_progress or in_review that no person is assigned, or such a
  *   conversation that a published /close or /new already completed (the
- *   person closed it, so who had the last word does not matter) and that no
- *   other open conversation shares;
+ *   person closed it, so who had the last word does not matter), that no
+ *   other open conversation shares and whose task this sweep has not
+ *   already settled once;
  * - its latest chat message is ours (the agent had the last word);
  * - no run is queued or running and no wakeup is pending for the task;
  * - no pending interaction (cards, questions) or approval on the task, and no
@@ -128,6 +129,14 @@ export async function findQuietChatCandidates(db: Executor, input: { now: Date; 
             select 1 from chat_conversations other
             where other.company_id = c.company_id and other.issue_id = c.issue_id
               and other.id <> c.id and other.state <> 'completed'
+          )
+          -- Settle a task only once: if it was reopened after that (a
+          -- person's comment, more work), the close is no longer ours.
+          and not exists (
+            select 1 from activity_log al
+            where al.entity_type = 'issue' and al.entity_id = i.id::text
+              and al.company_id = c.company_id
+              and al.action = ${QUIET_CHAT_CLOSE_ACTION}
           )
         )
       )
@@ -221,6 +230,13 @@ export function chatQuietCloseService(db: Db, deps: { now?: () => Date; batchSiz
         ))
         .returning({ id: chatConversations.id });
       if (!completed) return false;
+    } else {
+      // A completed conversation has no state to compare-and-set, so lock the
+      // task and read every rule again: a run, wakeup, card or new
+      // conversation that arrived after the sweep's query keeps it open.
+      await tx.execute(sql`select 1 from issues where id = ${candidate.issueId} and company_id = ${candidate.companyId} for update`);
+      const [still] = await findQuietChatCandidates(tx, { now: now(), limit: 1, issueId: candidate.issueId });
+      if (still?.conversationId !== candidate.conversationId) return false;
     }
     // A system comment is never published to the chat; only explicit agent
     // replies are. The person in the chat sees nothing.

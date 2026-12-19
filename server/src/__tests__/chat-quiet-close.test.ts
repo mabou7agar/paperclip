@@ -252,6 +252,35 @@ describeEmbeddedPostgres("quiet chat sweep", () => {
     for (const chat of [otherwiseCompleted, notQuiet, unpublished, shared]) expect(await candidateIds(chat.issue.id)).toEqual([]);
   });
 
+  it("settles a task closed from the chat once: reopened later, it stays open", async () => {
+    const company = await seedCompany();
+    const chat = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(chat);
+    await chatQuietCloseService(db).sweep();
+    expect((await db.select().from(issues).where(eq(issues.id, chat.issue.id)))[0]!.status).toBe("done");
+    // A person's comment reopens the finished task and the agent leaves it in progress; it then goes quiet again.
+    await db.update(issues).set({ status: "in_progress", updatedAt: minutesAgo(40) }).where(eq(issues.id, chat.issue.id));
+    expect(await candidateIds(chat.issue.id)).toEqual([]);
+    await chatQuietCloseService(db).sweep();
+    expect((await db.select().from(issues).where(eq(issues.id, chat.issue.id)))[0]!.status).toBe("in_progress");
+    const activity = await db.select().from(activityLog).where(and(eq(activityLog.entityId, chat.issue.id), eq(activityLog.action, QUIET_CHAT_CLOSE_ACTION)));
+    expect(activity).toHaveLength(1);
+  });
+
+  it("reads the rules again before settling a task closed from the chat", async () => {
+    const company = await seedCompany();
+    const chat = await seedChat(company, { status: "in_progress" });
+    await closeFromChat(chat);
+    const [candidate] = await findQuietChatCandidates(db, { now: new Date(), limit: 1, issueId: chat.issue.id });
+    expect(candidate?.conversationState).toBe("completed");
+    // A run was queued after the sweep read its candidates.
+    await db.insert(heartbeatRuns).values({ companyId: company.companyId, agentId: company.agentId, scopeKind: "issue", issueId: chat.issue.id, status: "queued" });
+    const closed = await db.transaction((tx) => chatQuietCloseService(db).closeCandidate(tx as never, candidate!, []));
+    expect(closed).toBe(false);
+    expect((await db.select().from(issues).where(eq(issues.id, chat.issue.id)))[0]!.status).toBe("in_progress");
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, chat.issue.id))).toEqual([]);
+  });
+
   it("leaves surfaces that would not roll over open", async () => {
     const photon = await seedCompany({ provider: "imessage-photon" });
     const photonChat = await seedChat(photon, { threadId: "photon:chat-1" });
