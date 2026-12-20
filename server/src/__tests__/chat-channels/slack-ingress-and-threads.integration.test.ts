@@ -84,9 +84,7 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
   it.each(["slack", "github"] as const)("publishes fast responses to the accepted %s thread without completing its work", async channelProvider => {
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true, enableFastResponses: true });
     const fixture = await seedCompany();
-    // Both providers send as a linked board member: an unlinked guest's task is
-    // customer-sourced, and customers never see run progress.
-    const { callbacks, endpoint, runtime, service, wakeup } = channelProvider === "github" ? await configuredGitHubEndpoint(fixture) : await configuredSlackEndpoint(fixture, { linkedBoardUser: true });
+    const { callbacks, endpoint, runtime, service, wakeup } = channelProvider === "github" ? await configuredGitHubEndpoint(fixture) : await configuredSlackEndpoint(fixture);
     await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, endpoint.id));
     if (channelProvider === "github") {
       const current = await service.get(endpoint.id);
@@ -101,7 +99,7 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     const current = await service.get(endpoint.id);
     const channel = makeThread(channelProvider === "github" ? { channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:903" } : { channelId: "CFAST", id: "slack:CFAST:9000.1", name: "fast response test" });
     await deliverMessage({ callbacks, provider: channelProvider, endpointId: endpoint.id, thread: channel.thread,
-      message: makeMessage({ id: "9000.1", text: `@${current.botUsername ?? "maya"} fix the border styling`, mentioned: true, ...(channelProvider === "github" ? { userId: "42", userName: "octocat" } : { userId: "UBOARD" }) }), trigger: "mention" });
+      message: makeMessage({ id: "9000.1", text: `@${current.botUsername ?? "maya"} fix the border styling`, mentioned: true, ...(channelProvider === "github" ? { userId: "42", userName: "octocat" } : {}) }), trigger: "mention" });
     const [job] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.companyId, fixture.companyId));
     expect(job).toBeDefined(); expect(wakeup).toHaveBeenCalled();
     const [queuedRun] = await db.insert(heartbeatRuns).values({ companyId: fixture.companyId, agentId: fixture.assignedAgentId,
@@ -150,13 +148,11 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
   it("updates Slack native progress across repeated tool phase transitions and delivers the first public note immediately", async () => {
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     const fixture = await seedCompany();
-    // A linked board member asks: an unlinked guest's task is customer-sourced,
-    // and customers never see run progress.
-    const { callbacks, endpoint, runtime, service } = await configuredSlackEndpoint(fixture, { linkedBoardUser: true });
+    const { callbacks, endpoint, runtime, service } = await configuredSlackEndpoint(fixture);
     await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, endpoint.id));
     const channel = makeThread({ channelId: "CPROG", id: "slack:CPROG:9100.1", name: "progress phases" });
     await deliverMessage({ callbacks, endpointId: endpoint.id, thread: channel.thread,
-      message: makeMessage({ id: "9100.1", text: "@maya inspect and patch", mentioned: true, userId: "UBOARD" }), trigger: "mention" });
+      message: makeMessage({ id: "9100.1", text: "@maya inspect and patch", mentioned: true }), trigger: "mention" });
     const [conversation] = await service.listConversations(endpoint.id);
     const runId = randomUUID();
     const t0 = Date.now();
