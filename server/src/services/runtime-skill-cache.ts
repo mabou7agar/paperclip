@@ -1,16 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import type { CompanySkill } from "@paperclipai/shared";
-import { controllerProcessExited, currentControllerProcessStamp, readControllerProcess } from "./controller-process-identity.js";
+import type { CompanySkill, CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
+import { currentControllerProcessStamp, readControllerProcess } from "./controller-process-identity.js";
+import { skillSnapshotHash } from "./skill-snapshot.js";
+import { proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
+
+/** Bounds one lock-holder proof, which can read the database across process spaces. */
+const LOCK_PROOF_TIMEOUT_MS = 5_000;
 
 const FORMAT = 1;
 const inFlight = new Map<string, Promise<string>>();
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 type FileRecord = { path: string; size: number; digest: string };
-type CacheSpec = { root: string; entry: string; fingerprint: string; paths: string[] };
+type CacheSpec = { root: string; entry: string; fingerprint: string; paths: string[]; executables?: string[] };
 
 function filePath(value: string): string {
   const normalized = value.replace(/\\/g, "/");
@@ -50,6 +54,15 @@ export function runtimeSkillCacheSpec(managedRoot: string, skill: CompanySkill):
   }));
   const root = runtimeSkillCacheRoot(managedRoot, skill.id);
   return { root, entry: path.join(root, fingerprint), fingerprint, paths };
+}
+
+export function runtimeSkillFilesCacheSpec(
+  managedRoot: string, skillId: string, files: CompanySkillVersionFileInventoryEntry[],
+): CacheSpec {
+  const root = runtimeSkillCacheRoot(managedRoot, skillId);
+  const fingerprint = skillSnapshotHash(files);
+  return { root, entry: path.join(root, fingerprint), fingerprint, paths: files.map((file) => filePath(file.path)),
+    executables: files.filter((file) => file.executable).map((file) => filePath(file.path)) };
 }
 
 // Check every ancestor before traversing it, including the configured cache root.
@@ -114,17 +127,50 @@ async function matches(spec: CacheSpec, entry = spec.entry): Promise<boolean> {
 }
 
 /**
- * True only when a lock holder's recorded server process has provably exited
- * in this PID space. Lock age is never proof. A holder on another host or PID
- * namespace, an unreadable space, or a lock written before holders recorded
- * their process identity stays held.
+ * True only when the shared owner prover shows that a lock holder's recorded
+ * server process is gone. Lock age is never proof. In this PID space the PID
+ * decides. A holder in another process space (for example before a redeploy)
+ * is gone only when the platform replaced its deployment on the same exclusive
+ * volume, or when its server boot stopped or was fenced. A lock written before
+ * holders recorded their process identity stays held.
  */
-export async function runtimeSkillCacheLockHolderExited(lockContent: Buffer): Promise<boolean> {
+export async function runtimeSkillCacheLockHolderExited(lockContent: Buffer, options: {
+  /** This wait gives up (the lock stays held) after this long. A stalled read keeps running; later waits on the same holder join it. */
+  timeoutMs?: number;
+  prove?: (stamp: LocalOwnerStamp) => Promise<OwnerProof>;
+} = {}): Promise<boolean> {
   let holder: unknown;
   try { holder = JSON.parse(lockContent.toString("utf8")); } catch { return false; }
   const controller = readControllerProcess((holder as { controller?: unknown } | null)?.controller);
-  return controller !== null && await controllerProcessExited(controller);
+  if (!controller) return false;
+  const stamp: LocalOwnerStamp = {
+    kind: "local", scope: "runtime_skill_cache_lock", generation: null, host: null, processSpace: controller.hostHash,
+    bootId: controller.bootId, pid: controller.pid, processStartedAt: controller.processStartedAt, processGroupId: null,
+    ...(controller.deployment ? { worker: controller.deployment.worker, exclusiveVolume: controller.deployment.exclusiveVolume,
+      volumeId: controller.deployment.volumeId } : {}),
+  };
+  // A proof that outlives its timeout keeps running (its database read cannot
+  // be cancelled), so later waits on the same holder join it instead of adding
+  // another read to the shared pool.
+  const key = JSON.stringify(stamp);
+  let proved = pendingLockProofs.get(key);
+  if (!proved) {
+    proved = (options.prove ?? (value => proveOwnerGone(value)))(stamp)
+      .then(proof => proof.verdict === "gone", () => false)
+      .finally(() => { if (pendingLockProofs.get(key) === proved) pendingLockProofs.delete(key); });
+    pendingLockProofs.set(key, proved);
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), options.timeoutMs ?? LOCK_PROOF_TIMEOUT_MS); });
+  try {
+    return await Promise.race([proved, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
+
+/** Lock-holder proofs still running, by holder stamp; at most one per holder. */
+const pendingLockProofs = new Map<string, Promise<boolean>>();
 
 const OWNER_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -193,10 +239,8 @@ async function publishLocked<T>(root: string, fingerprint: string, action: () =>
   const lock = path.join(root, `${fingerprint}.lock`);
   const token = randomUUID();
   const owner = path.join(root, `.owner-${token}`);
-  // `pid` and `host` stay for older readers; `controller` is the proof input.
   // The stamp does no I/O, so preparation adds no wait before the turn.
-  await fs.writeFile(owner, JSON.stringify({ pid: process.pid, host: os.hostname(), token,
-    controller: currentControllerProcessStamp() }), { flag: "wx" });
+  await fs.writeFile(owner, JSON.stringify({ token, controller: currentControllerProcessStamp() }), { flag: "wx" });
   let acquired = false;
   // A live holder is re-proved at most once a second, not on every 20 ms poll.
   let judged: { inode: number; at: number } | null = null;
@@ -221,7 +265,8 @@ async function publishLocked<T>(root: string, fingerprint: string, action: () =>
         const due = judged === null || judged.inode !== held.inode || Date.now() - judged.at >= 1_000;
         if (holderToken && due) {
           judged = { inode: held.inode, at: Date.now() };
-          if (await runtimeSkillCacheLockHolderExited(held.content)) {
+          if (await runtimeSkillCacheLockHolderExited(held.content,
+            { timeoutMs: Math.max(1, Math.min(LOCK_PROOF_TIMEOUT_MS, deadline - Date.now())) })) {
             await releaseExitedRuntimeSkillCacheLock(root, lock, { inode: held.inode, token: holderToken });
             continue;
           }
@@ -272,7 +317,7 @@ async function removeTree(directory: string): Promise<void> {
 }
 
 export async function resolveRuntimeSkillCache(
-  spec: CacheSpec, read: (relativePath: string) => Promise<string>, materialize = true,
+  spec: CacheSpec, read: (relativePath: string) => Promise<string | Buffer>, materialize = true,
   stillInstalled: () => Promise<boolean> = async () => true,
 ): Promise<string | null> {
   if (await matches(spec)) return path.join(spec.entry, "files");
@@ -292,7 +337,8 @@ export async function resolveRuntimeSkillCache(
         await fs.mkdir(path.join(staging, "files"));
         const files: FileRecord[] = [];
         for (const relative of spec.paths) {
-          const content = Buffer.from(await read(relative), "utf8");
+          const value = await read(relative);
+          const content = typeof value === "string" ? Buffer.from(value, "utf8") : value;
           const target = path.join(staging, "files", relative);
           await fs.mkdir(path.dirname(target), { recursive: true });
           await fs.writeFile(target, content, { flag: "wx" });
@@ -300,6 +346,7 @@ export async function resolveRuntimeSkillCache(
         }
         await fs.writeFile(path.join(staging, "manifest.json"), JSON.stringify({ format: FORMAT, fingerprint: spec.fingerprint, files }));
         await setTreeMode(staging, true);
+        for (const relative of spec.executables ?? []) await fs.chmod(path.join(staging, "files", relative), 0o555);
         if (!await matches(spec, staging)) throw new Error("Runtime skill cache validation failed");
         // Lifecycle mutations can update the DB while this builder owns the filesystem lock.
         if (!await stillInstalled()) throw new Error("Skill was renamed or removed during preparation");

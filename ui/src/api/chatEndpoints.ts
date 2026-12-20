@@ -108,6 +108,7 @@ export interface ChatIdentityLinkPreview {
   provider: ChatProvider;
   providerAccountLabel?: string | null;
   botLabel?: string | null;
+  botUsername?: string | null;
   externalLabel: string;
   externalDetail?: string | null;
   expiresAt: string;
@@ -162,6 +163,7 @@ export interface ChatEndpoint {
     slackAccount?: SlackAccountState;
     slackOAuthCallbackUri?: string | null;
     webhookVerifiedAt?: string | null;
+    telegramTransport?: "webhook" | "long_polling" | null;
     credentialRotationId?: string | null;
     webhookSecretConfigured?: boolean;
     callbackSurfaces?: {

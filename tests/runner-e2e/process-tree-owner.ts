@@ -29,7 +29,13 @@ export function restartProcessStartMatches(observed: string, expected: string, p
 }
 
 export const UNCERTAIN_GROUP_IDENTITY = "Owned process group identity became uncertain";
-export const PROCESS_INSPECTION_UNAVAILABLE = "Could not inspect owned process identities";
+export const INSPECTION_UNAVAILABLE = "Could not inspect owned process identities";
+/** Alias kept for callers of the fork's earlier name. */
+export const PROCESS_INSPECTION_UNAVAILABLE = INSPECTION_UNAVAILABLE;
+// One failed OS snapshot may be transient, so it earns exactly one fresh read
+// (two attempts in total) within the original phase deadline. A second failure
+// keeps the fail-closed path (direct-child fallback, no group signal).
+const INSPECTION_ATTEMPTS = 2;
 
 /**
  * Under load or during a graceful drain a whole group can turn over between
@@ -40,17 +46,19 @@ export const PROCESS_INSPECTION_UNAVAILABLE = "Could not inspect owned process i
  * meanwhile; a straggler that outlives the deadline keeps the original error.
  */
 export async function settleUncertainIdentity<T>(step: () => Promise<T>, until: () => number, pollMs = 100): Promise<T> {
-  let inspectionRetried = false;
+  let inspectionFailures = 0;
   for (;;) {
     try { return await step(); }
     catch (error) {
-      const unavailable = error instanceof Error && error.message === PROCESS_INSPECTION_UNAVAILABLE;
+      // The inspection error may carry the listing failure reason as a suffix.
+      const unavailable = error instanceof Error && error.message.startsWith(INSPECTION_UNAVAILABLE);
       const uncertain = String(error).includes(UNCERTAIN_GROUP_IDENTITY);
-      if (Date.now() >= until() || (!uncertain && (!unavailable || inspectionRetried))) throw error;
-      // One unavailable OS snapshot may be transient. It grants no authority:
-      // obtain a fresh proven table before any group signal, without extending
-      // the original phase deadline. A second failure retains the fail-closed path.
-      if (unavailable) inspectionRetried = true;
+      const transient = uncertain || (unavailable && ++inspectionFailures < INSPECTION_ATTEMPTS);
+      // An unavailable snapshot grants no authority: obtain a fresh proven
+      // table before any group signal, without extending the original phase
+      // deadline. Do not start a new read within one poll of the deadline.
+      const remaining = until() - Date.now();
+      if (!transient || remaining <= 0 || remaining <= pollMs) throw error;
       await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, until() - Date.now()))));
       if (Date.now() >= until()) throw error;
     }
@@ -68,7 +76,8 @@ export function createProcessTreeOwner(root: ChildProcess, options: {
   let restartRunner: ProcessObservation | undefined;
   let observing: Promise<void> | undefined;
   const covered = new Set<number>();
-  const readTable = options.readTable ?? readProcessTable;
+  let inspectionFailure = "";
+  const readTable = options.readTable ?? (() => readProcessTable(undefined, reason => { inspectionFailure = reason; }));
   const signalGroup = options.signalGroup ?? ((pid, signal) => process.kill(-pid, signal));
   const exited = () => root.exitCode !== null || root.signalCode !== null || !root.pid;
   const running = (candidate: ProcessObservation) => !candidate.state?.startsWith("Z");
@@ -77,8 +86,9 @@ export function createProcessTreeOwner(root: ChildProcess, options: {
     if (process.platform === "win32") return Promise.resolve();
     if (observing) return observing;
     observing = (async () => {
+      inspectionFailure = "";
       const next = await readTable();
-      if (!next) throw new Error(PROCESS_INSPECTION_UNAVAILABLE);
+      if (!next) throw new Error(inspectionFailure ? `${INSPECTION_UNAVAILABLE} (${inspectionFailure})` : INSPECTION_UNAVAILABLE);
       const callerGroup = next.find(row => row.pid === process.pid)?.processGroupId;
       if (callerGroup === undefined) throw new Error("Cleanup caller group identity is unavailable");
       const rootRow = next.find(row => row.pid === root.pid);

@@ -20,7 +20,9 @@ describeEmbeddedPostgres("issue list chat filter", () => {
     await db.insert(companies).values({ id: companyId, name: "Chats filter", issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}` });
     await db.insert(issues).values([
       { id: workId, companyId, title: "Real work", status: "todo", priority: "medium", createdByUserId: "owner-user", originKind: "manual" },
-      { id: chatId, companyId, title: "Telegram conversation", status: "todo", priority: "medium", createdByUserId: "owner-user", originKind: "chat_channel", originId: "endpoint:thread:1" },
+      // Rows inserted directly skip issueService.create; give the chat task the
+      // scope create derives for a chat_channel origin ("agent", not the column default "board").
+      { id: chatId, companyId, title: "Telegram conversation", status: "todo", priority: "medium", createdByUserId: "owner-user", originKind: "chat_channel", originId: "endpoint:thread:1", scope: "agent" },
     ]);
   }, 30_000);
 

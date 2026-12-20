@@ -1,4 +1,4 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
@@ -11,11 +11,16 @@ export async function writeWakeupStatusInTx(
   patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
 ) {
   if (!wakeupRequestId) return;
-  const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status })
+  const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status,
+    runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` })
     .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
   if (!current || current.status === "cancelled") return;
   if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
-    await notifyExternalConversationSettlement(tx, { companyId: current.companyId });
+    // Scope the settlement notice like setWakeupStatus (run-lifecycle.ts).
+    const runId = patch?.runId ?? current.runId;
+    const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;
+    await notifyExternalConversationSettlement(tx, issueId || runId
+      ? { companyId: current.companyId, issueId, runId: runId ?? undefined } : { companyId: current.companyId });
   }
   await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
   await tx.update(agentWakeupRequests)

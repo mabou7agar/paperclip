@@ -120,6 +120,35 @@ describe("useLiveRunTranscripts", () => {
     } finally { await act(async () => { root.unmount(); releases.splice(0).forEach(release => release()); }); }
   });
 
+  // Upstream (cde7b5f8c): run log reads are aborted when the consumer unmounts.
+  it("aborts in-flight run log requests when unmounted", async () => {
+    const signalsByRunId = new Map<string, AbortSignal | undefined>();
+    logMock.mockImplementation((runId, _offset, _limit, options) => {
+      signalsByRunId.set(runId, options?.signal);
+      return new Promise<never>(() => {});
+    });
+    const runs = [
+      { id: "run-1", status: "running", adapterType: "codex_local" },
+      { id: "run-2", status: "succeeded", adapterType: "codex_local" },
+    ];
+    function Harness() {
+      useLiveRunTranscripts({ companyId: "company-1", runs, enableRealtimeUpdates: false });
+      return null;
+    }
+    const root = createRoot(document.createElement("div"));
+    await act(async () => root.render(<Harness />));
+    await vi.waitFor(() => {
+      expect(logMock).toHaveBeenCalledTimes(2);
+    });
+    expect(signalsByRunId.get("run-1")).toBeDefined();
+    expect(signalsByRunId.get("run-1")?.aborted).toBe(false);
+    expect(signalsByRunId.get("run-2")).toBeDefined();
+    expect(signalsByRunId.get("run-2")?.aborted).toBe(false);
+    await act(async () => root.unmount());
+    expect(signalsByRunId.get("run-1")?.aborted).toBe(true);
+    expect(signalsByRunId.get("run-2")?.aborted).toBe(true);
+  });
+
   it("pauses hidden-tab reads and resumes at the retained log offset", async () => {
     vi.useFakeTimers();
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");

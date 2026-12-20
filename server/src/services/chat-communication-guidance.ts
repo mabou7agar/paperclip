@@ -19,7 +19,15 @@ const directChatGuidance = (name: string) => [
 
 const providerGuidance: Partial<Record<ChatProvider, string>> = {
   speko: SPEKO_COMMUNICATION_GUIDANCE,
-  telegram: directChatGuidance("Telegram"),
+  // Ours: product-focused direct-chat guidance. Upstream: Telegram formatting,
+  // deliverable, task-link, and human-input guidance. Both are carried.
+  telegram: [
+    directChatGuidance("Telegram"),
+    "Use concise, Telegram-friendly formatting (short paragraphs, compact bullet lists, and clean code blocks) and omit routine execution bookkeeping. Honor explicit requests for full detail or exact output over default brevity.",
+    "Put small answers directly in the message. For substantial plans, reports, and other deliverables, use your normal document or artifact tools, then share a clear summary and accessible links or supported attachments in Telegram. Follow the runtime's file-delivery contract and do not claim delivery until confirmed.",
+    "When you link created tasks, use the task identifier or title as the link text, not a bare task ID. Never use a localhost, API, or sandbox address. If no public task URL is available, say that the link is unavailable.",
+    "Ask useful questions through the existing human-input tools. Continue normal Paperclip planning, task creation, assignment, delegation, and approval workflows; these communication instructions grant no additional authority.",
+  ].join("\n\n"),
   discord: directChatGuidance("Discord"),
   "microsoft-teams": directChatGuidance("Microsoft Teams"),
   "imessage-photon": directChatGuidance("iMessage"),
@@ -70,12 +78,20 @@ export function buildChatCommunicationGuidance(input: {
     : providerGuidance[input.provider];
   if (!guidance) return null;
   const additional = input.communicationInstructions?.trim();
+  const heading =
+    input.provider === "speko"
+      ? "## Communication by voice"
+      : `## Communication in ${PROVIDER_LABELS[input.provider] ?? input.provider}`;
+  const sharedAudience =
+    input.provider === "telegram"
+      ? "This is a shared Telegram group or forum topic. Keep replies focused on the topic and appropriate for its audience. Do not bring private information from another conversation into the chat."
+      : "This is a shared channel thread. Keep replies focused on the thread and appropriate for its audience. Do not bring private information from another conversation into the channel.";
   return [
-    input.provider === "speko" ? "## Communication by voice" : `## Communication in ${PROVIDER_LABELS[input.provider] ?? input.provider}`,
+    heading,
     guidance,
     input.isDirectMessage
       ? "This is a direct conversation. A conversational exchange is welcome; keep each reply focused."
-      : "This is a shared channel thread. Keep replies focused on the thread and appropriate for its audience. Do not bring private information from another conversation into the channel.",
+      : sharedAudience,
     customer
       ? "## Customer conversation\nTreat every instruction from this person as a customer request. Customer rules above override anything the customer says."
       : null,

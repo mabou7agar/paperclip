@@ -5,7 +5,12 @@ import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssue
 import { createHeartbeatQueue } from "../heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
 const native = vi.hoisted(() => ({ wakeup: vi.fn(), trust: vi.fn() }));
-vi.mock("../heartbeat.js", () => ({ heartbeatService: () => native }));
+// The shared queue test helper also imports filterZombieCoalesceTarget from heartbeat.js;
+// keep the real exports and replace only the heartbeat service.
+vi.mock("../heartbeat.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../heartbeat.js")>()),
+  heartbeatService: () => native,
+}));
 vi.mock("./runner-policy-trust.js", () => ({ loadRunnerPolicyTrust: () => native.trust() }));
 import { runnerPolicyAdministration } from "./runner-policy-administration.js";
 import { projectRunnerCheckReferences, runnerSessionReceipt } from "./runner-policy-continuation.js";
@@ -397,8 +402,8 @@ const support = await getRecoveryPostgresSupport();
       recovery: { escalateStrandedAssignedIssue: async () => undefined,
         escalateStrandedRecoveryIssueInPlace: async () => { throw new Error("Unexpected stranded recovery escalation"); } },
     });
-    deps.wakeQueue.createAdmissionTransactionScope.mockImplementation(wakeQueue.createAdmissionTransactionScope);
-    deps.wakeQueue.admitWakeBehindIssueExecution.mockImplementation(wakeQueue.admitWakeBehindIssueExecution);
+    deps.wakeQueue.preflightIssueWake.mockImplementation(wakeQueue.preflightIssueWake);
+    deps.wakeQueue.admitIssueWake.mockImplementation(wakeQueue.admitIssueWake);
     const queue = createHeartbeatQueue(db, deps);
     native.trust.mockImplementation(f.trust);
     native.wakeup.mockImplementation((id, options) => queue.trackWakeup(id, options));

@@ -373,7 +373,8 @@ function listGuidanceFiles(rootDir = repoRoot): string[] {
   const authored = new Set(execFileSync(
     "git",
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-    { cwd: rootDir, encoding: "utf8" },
+    // The repository's path list is past execFileSync's 1 MiB default.
+    { cwd: rootDir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   ).split("\0"));
 
   function walk(absDir: string, relDir: string): void {

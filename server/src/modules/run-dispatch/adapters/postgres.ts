@@ -5,8 +5,9 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
+import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
-import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
@@ -16,6 +17,7 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
 import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -35,6 +37,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
+import { textAsUuid } from "../../../database-id-filter.js";
 import { withOperationAccountingTransaction } from "../../../services/accounting-transaction.js";
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -46,6 +49,8 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { ANSWERABLE_WAITING_TASK_STATUSES, ANSWER_CONTINUATION_HELD, isAnsweredQuestionForBlockedTask, isDependencyBlockedQuestionAnswer, isSelfParkedOnAnsweredQuestion, prepareHeldAnswerEscalation, rearmAnswersCoalescedIntoCancelledRun, representDiedAnswerRun } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
+import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
@@ -56,6 +61,8 @@ import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
+import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
+import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
   issueTreeControlService,
   isVerifiedIssueTreeControlInteractionWake,
@@ -101,6 +108,8 @@ import type {
 } from "../application/types.js";
 import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
+import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
+import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -162,11 +171,25 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
+  input: { companyId: string; runId: string }): Promise<boolean> {
+  const [run] = await dbOrTx.select({ resultJson: heartbeatRuns.resultJson, retryOfRunId: heartbeatRuns.retryOfRunId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  let fallback = readPredecessorRetirementFallback(run?.resultJson);
+  if (!fallback && run?.retryOfRunId) {
+    const [source] = await dbOrTx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, run.retryOfRunId)));
+    fallback = readPredecessorRetirementFallback(source?.resultJson);
+  }
+  return fallback?.issueStatusAtFailure === "blocked";
+}
+
 function classifyRetryReasonKind(retryReason: string | null): RetryReasonKind {
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
-  if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait")) return "ai_connection_wait";
-  if (["native_safe_replacement", "native_provider_overloaded", "interrupted_preparation"].includes(retryReason ?? "")) return "native_safe_replacement";
+  if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
+  if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
+    "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 
@@ -174,14 +197,15 @@ function buildReviewParticipantFacts(input: {
   isInReview: boolean;
   executionState: ReturnType<typeof parseIssueExecutionState>;
 }): ReviewParticipantFacts {
-  const currentParticipant = input.executionState?.currentParticipant ?? null;
+  const isPending = input.executionState?.status === "pending";
+  const currentParticipant = isPending ? (input.executionState?.currentParticipant ?? null) : null;
   return {
     isInReview: input.isInReview,
     hasParticipant: currentParticipant !== null,
     participantIsAgent: currentParticipant?.type === "agent",
     participantAgentId:
       currentParticipant?.type === "agent" ? (currentParticipant.agentId ?? null) : null,
-    currentStageType: input.executionState?.currentStageType ?? null,
+    currentStageType: isPending ? (input.executionState?.currentStageType ?? null) : null,
     currentParticipant: currentParticipant as Record<string, unknown> | null,
   };
 }
@@ -230,6 +254,7 @@ export function createPostgresRunDispatchAdapter(
     onMissing: () => T,
     operation: (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => Promise<T>,
     mode: "accounting" | "ownership",
+    isolation: "snapshot" | "read committed" = "snapshot",
   ): Promise<T> {
     // Queue editing and claiming already use issue -> wake -> run. Read the
     // immutable issue reference without a lock first, then acquire issue ->
@@ -285,7 +310,8 @@ export function createPostgresRunDispatchAdapter(
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };
       const result: { kind: "missing" | "retry" } | { kind: "value"; value: T } = mode === "accounting"
-        ? await withOperationAccountingTransaction(db, input.companyId, locked)
+        ? await withOperationAccountingTransaction(db, input.companyId, locked,
+          isolation === "read committed" ? { isolationLevel: "read committed" } : {})
         : await db.transaction(tx => locked(tx as unknown as Db, []));
 
       if (result.kind === "missing") return onMissing();
@@ -297,12 +323,21 @@ export function createPostgresRunDispatchAdapter(
     );
   }
 
+  /** Accounting phase under issue -> run locks. Gate decisions that combine
+   * many facts (retry promotion, stale-run cancellation) keep one repeatable-
+   * read snapshot. The final dispatch gate passes READ COMMITTED: run-log
+   * appends and output progress update a running row while it waits, and a
+   * snapshot taken before the run lock went stale on each one until every
+   * retry was spent. Its mutable reads all follow the admission fences and the
+   * issue/run locks, budget exposure is one statement, and its ownership phase
+   * re-reads the staleness facts at READ COMMITTED under the same locks. */
   function withIssueThenRunLocks<T>(
     input: { runId: string; companyId: string; recoveryLeaseOwner?: string; enforceContinuationOwnership?: boolean },
     onMissing: () => T,
     operation: (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => Promise<T>,
+    isolation: "snapshot" | "read committed" = "snapshot",
   ) {
-    return withRunOwnershipLocks(input, onMissing, operation, "accounting");
+    return withRunOwnershipLocks(input, onMissing, operation, "accounting", isolation);
   }
 
   async function loadGateFacts(
@@ -400,6 +435,7 @@ export function createPostgresRunDispatchAdapter(
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
         executionPolicy: issues.executionPolicy,
@@ -420,6 +456,8 @@ export function createPostgresRunDispatchAdapter(
     if (!facts.issueFound) return { agentFound: true, facts };
 
     facts.issueStatus = issue.status;
+    facts.continuesNoWorkRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
+      && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
     facts.addressedInteractionWake = await addressedInteractionWakeState(dbOrTx as Db, {
       companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: input.contextSnapshot,
@@ -497,8 +535,27 @@ export function createPostgresRunDispatchAdapter(
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
               eq(agentWakeupRequests.id, input.wakeupRequestId))).then(rows => rows[0]?.actor ?? null) : null })
       : false;
+    const responseAdmitted = readiness && !readiness.isDependencyReady
+      && input.contextSnapshot.dependencyBlockedInteraction === true
+      && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId,
+        issueId, agentId: input.agentId, context: input.contextSnapshot });
+    const preparationWait = input.contextSnapshot.preparationWait;
+    const preparationWaitAdmitted = Boolean(readiness && !readiness.isDependencyReady
+      && input.contextSnapshot.dependencyBlockedInteraction === true
+      && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
+      && typeof (preparationWait as Record<string, unknown>).kind === "string");
+    const monitorAdmitted = readiness && !readiness.isDependencyReady
+      ? await verifyIssueMonitorWake(dbOrTx, {
+          companyId: input.companyId,
+          issueId,
+          agentId: input.agentId,
+          contextSnapshot: input.contextSnapshot,
+          wakeupRequestId: input.wakeupRequestId,
+        })
+      : false;
     facts.dependenciesBlocked =
-      readiness && !readiness.isDependencyReady && !stallAdmitted
+      readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
+        && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
@@ -548,7 +605,8 @@ export function createPostgresRunDispatchAdapter(
 
   async function nextScheduledRetryAt(input: { cutoff: Date | null }): Promise<number | null> {
     const [row] = await db.select({ at: heartbeatRuns.scheduledRetryAt }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.status, "scheduled_retry"),
+      .where(and(
+        sql`${heartbeatRuns.status} = 'scheduled_retry'`,
         sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
         input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined))
       .orderBy(asc(heartbeatRuns.scheduledRetryAt)).limit(1);
@@ -557,11 +615,14 @@ export function createPostgresRunDispatchAdapter(
 
   async function listDueRetries(input: ListDueRetriesInput): Promise<DueRetryRun[]> {
     const rows = await db
-      .select()
+      .select({
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+      })
       .from(heartbeatRuns)
       .where(
         and(
-          eq(heartbeatRuns.status, "scheduled_retry"),
+          sql`${heartbeatRuns.status} = 'scheduled_retry'`,
           sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
           lte(heartbeatRuns.scheduledRetryAt, input.now),
           input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,
@@ -595,6 +656,7 @@ export function createPostgresRunDispatchAdapter(
         companyId: issues.companyId,
         projectId: issues.projectId,
         assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
@@ -690,16 +752,33 @@ export function createPostgresRunDispatchAdapter(
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
-    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && context.blockerStall
-      && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
-        contextSnapshot: context, requestedByActorType: null })
+    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
+      (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
+        contextSnapshot: context, requestedByActorType: null })) ||
+      await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
+    )
       ? null : replacementReadiness;
+    const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
+      && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
+    const [completedOnboardingHandoffWake, nativeReviewParticipant] = await Promise.all([
+      isCompletedOnboardingHandoffWake(dbOrTx, {
+        companyId: input.companyId, issueId, agentId: input.agentId,
+        reason: wakeReason, contextSnapshot: context,
+      }),
+      issue
+        ? readNativeReviewParticipantFacts(dbOrTx, {
+            companyId: input.companyId, issueId, agentId: input.agentId,
+            contextSnapshot: context,
+          })
+        : Promise.resolve(null),
+    ]);
     return {
       runId: input.runId,
       runAgentId: input.agentId,
       issueId,
       retryReasonKind,
-      dependenciesBlocked: readiness && !readiness.isDependencyReady ? {
+      continuesNoWorkRunOnBlockedTask: continuesNoWorkRun,
+      dependenciesBlocked: readiness && !readiness.isDependencyReady && !continuesNoWorkRun ? {
         unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
       } : null,
@@ -715,6 +794,13 @@ export function createPostgresRunDispatchAdapter(
       addressedInteractionWake,
       completionReceiptWake: issue ? await taskCompletionReceiptState(dbOrTx as Db, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context, runId: input.runId }) : null,
       isResolvedInteractionContinuation,
+      isDependencyBlockedInteractionResponse: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
+        && context.dependencyBlockedInteraction === true
+        && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId, issueId,
+          agentId: input.agentId, context })),
+      isAgentBlockingQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
+        && await agentBlockingQuestionState(dbOrTx, { companyId: input.companyId, issueId,
+          agentId: input.agentId, context })),
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isBlockedTaskQuestionAnswer,
@@ -729,20 +815,14 @@ export function createPostgresRunDispatchAdapter(
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
-      isCompletedOnboardingHandoffWake: await isCompletedOnboardingHandoffWake(dbOrTx, {
-        companyId: input.companyId, issueId, agentId: input.agentId,
-        reason: wakeReason, contextSnapshot: context,
-      }),
+      isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,
       continuationSummaryBody,
       wakeReason,
       retryReason,
       reviewParticipant: issue
-        ? await readNativeReviewParticipantFacts(dbOrTx, {
-            companyId: input.companyId, issueId, agentId: input.agentId,
-            contextSnapshot: context,
-          }) ?? buildReviewParticipantFacts({
+        ? nativeReviewParticipant ?? buildReviewParticipantFacts({
             isInReview: issue.status === "in_review",
             executionState: issue.status === "in_review" ? parseIssueExecutionState(issue.executionState) : null,
           })
@@ -994,6 +1074,9 @@ export function createPostgresRunDispatchAdapter(
       if (await parkWorkspaceBusyRetryInTx(tx, run, now)) {
         return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
+      if (await parkEnvironmentProviderWaitInTx(tx, run, now)) {
+        return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+      }
 
       const promoted = await promoteDueRetryInTx(tx as unknown as Db, {
         runId: input.runId,
@@ -1048,7 +1131,8 @@ export function createPostgresRunDispatchAdapter(
       const recovery = parseObject(parent.resultJson?.executionRecovery);
       const unstarted = parent.errorCode === WORKSPACE_BUSY_RETRY_REASON
         ? recovery.kind === "workspace_wait" && recovery.providerWorkStarted === false
-        : parent.errorCode === "execution_reconciliation_required" && await isPreDispatchExecutionWaitVerified(tx, parent);
+        : isAgentDirectoryPreparationWait(parent)
+        || (parent.errorCode === "execution_reconciliation_required" && await isPreDispatchExecutionWaitVerified(tx, parent));
       if (!unstarted) return null;
       const [wake] = await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
@@ -1066,14 +1150,16 @@ export function createPostgresRunDispatchAdapter(
   async function deferUnstartedUserComment(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
     if (!run.wakeupRequestId || !await isPreDispatchExecutionWaitVerified(tx, run)) return null;
     const wait = parseObject(run.resultJson?.executionWait);
+    const recoveryActionId = typeof wait.recoveryActionId === "string" ? wait.recoveryActionId : null;
     const [preservation] = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-      sql`${issueRecoveryActions.id}::text = ${wait.recoveryActionId}`,
+      eq(issueRecoveryActions.id, textAsUuid(sql`${recoveryActionId}::text`)),
     )).for("update");
+    const sourceRunId = typeof preservation?.evidence.runId === "string" ? preservation.evidence.runId : null;
     const [source] = preservation ? await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["cancelled", "failed"]),
-      sql`${heartbeatRuns.id}::text = ${preservation.evidence.runId}`,
+      eq(heartbeatRuns.id, textAsUuid(sql`${sourceRunId}::text`)),
     )) : [];
     // A user-stopped run can settle as failed when its unreachable runner's
     // transport fails closed. Only that recorded Stop makes a failed source eligible.
@@ -1222,6 +1308,8 @@ export function createPostgresRunDispatchAdapter(
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
+      if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
+        await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
@@ -1295,6 +1383,9 @@ export function createPostgresRunDispatchAdapter(
             eq(issues.executionRunId, row.id),
           ),
         );
+      if (decision.errorCode === "issue_assignee_changed") {
+        await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
+      }
 
       await appendHeartbeatRunEvent(tx as unknown as Db, {
         companyId: row.companyId,
@@ -1336,25 +1427,32 @@ export function createPostgresRunDispatchAdapter(
         } };
       }
     }
-    const recovery = await getExecutionBlocker(tx, run.companyId, issueId, { conversationResetCommentId: deriveCommentId(contextSnapshot) });
+    // A native run's own scheduled resume is not a hold against that run: the
+    // same-run attempt is how its saved state (e.g. a governed wait) settles.
+    const [recovery, facts] = await Promise.all([
+      getExecutionBlocker(tx, run.companyId, issueId, {
+        conversationResetCommentId: deriveCommentId(contextSnapshot),
+        resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
+      }),
+      loadStalenessFacts(
+        {
+          runId: run.id,
+          companyId: run.companyId,
+          agentId: run.agentId,
+          responsibleUserId: run.responsibleUserId,
+          conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+          issueId,
+          contextSnapshot,
+          scheduledRetryReason: run.scheduledRetryReason,
+        },
+        now,
+        tx,
+      ),
+    ]);
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
       details: { issueId, recoveryActionId: recovery.recoveryActionId },
     } };
-    const facts = await loadStalenessFacts(
-      {
-        runId: run.id,
-        companyId: run.companyId,
-        agentId: run.agentId,
-        responsibleUserId: run.responsibleUserId,
-        conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-        issueId,
-        contextSnapshot,
-        scheduledRetryReason: run.scheduledRetryReason,
-      },
-      now,
-      tx,
-    );
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
@@ -1420,6 +1518,19 @@ export function createPostgresRunDispatchAdapter(
     return { outcome: "deferred" as const, postCommitEffects: [statusEffect(waiting, run.status)] };
   }
 
+  async function settleOlderRunHold(tx: Db, run: HeartbeatRun, issueId: string,
+    blocker: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, now: Date) {
+    if (!blocker.recoveryActionId || !blocker.runId || blocker.runId === run.id) return;
+    const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+    if (!issue || issue.conversationAgentId) return;
+    const fresh = await continueFreshInTransaction(tx, { companyId: run.companyId, runId: blocker.runId,
+      trigger: "continuation_wake", delivery: "record", now });
+    if (fresh.kind === "exact_recovery_pending")
+      await recordFreshContinuationCheck(tx, { companyId: run.companyId, actionId: blocker.recoveryActionId }, fresh, now);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+  }
+
   async function cancelStaleQueuedRun(
     input: CancelStaleQueuedRunInput,
   ): Promise<CancelStaleQueuedRunOutcome> {
@@ -1431,13 +1542,21 @@ export function createPostgresRunDispatchAdapter(
           // Preserve the authority accepted under the issue/run locks. Later
           // preflight reads can observe a reassignment; they must not turn an
           // assignee comment into a non-assignee subscription-wait exception.
-          await tx.update(heartbeatRuns).set({
-            runnerProfileJson: {
-              ...parseObject(run.runnerProfileJson),
-              aiConnectionNonAssigneeCommentWake: facts.isInteractionWake && facts.issueAssigneeAgentId !== run.agentId,
-              aiConnectionNonAssigneeInteractionWake: (facts.addressedInteractionWake === "pending" || facts.completionReceiptWake === "pending") && facts.issueAssigneeAgentId !== run.agentId,
-            },
-          }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+          // Only write when the recorded authority actually changes.
+          const existingProfile = parseObject(run.runnerProfileJson);
+          const nextNonAssigneeCommentWake = facts.isInteractionWake && facts.issueAssigneeAgentId !== run.agentId;
+          const nextNonAssigneeInteractionWake = (facts.addressedInteractionWake === "pending" || facts.completionReceiptWake === "pending") && facts.issueAssigneeAgentId !== run.agentId;
+          if (existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake ||
+              // Readers treat an absent interaction flag as false (=== true).
+              (existingProfile.aiConnectionNonAssigneeInteractionWake === true) !== nextNonAssigneeInteractionWake) {
+            await tx.update(heartbeatRuns).set({
+              runnerProfileJson: {
+                ...existingProfile,
+                aiConnectionNonAssigneeCommentWake: nextNonAssigneeCommentWake,
+                aiConnectionNonAssigneeInteractionWake: nextNonAssigneeInteractionWake,
+              },
+            }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+          }
         }
         return { outcome: "not_stale" as const };
       }
@@ -1445,7 +1564,9 @@ export function createPostgresRunDispatchAdapter(
         const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, executionBlocker);
         if (deferred) return deferred;
       }
-      return cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
+      const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
+      if (cancelled.outcome === "cancelled" && executionBlocker) await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
+      return cancelled;
     };
 
     return withIssueThenRunLocks(
@@ -1548,6 +1669,7 @@ export function createPostgresRunDispatchAdapter(
         );
       },
       dispatchLockedRun,
+      "read committed",
     );
     if (!admission.dispatched) return admission;
     // Accounting has committed. Close the separate issue/run ownership race
@@ -1564,6 +1686,7 @@ export function createPostgresRunDispatchAdapter(
 
       const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
         lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
+        reservationAmountCents: budgetReservations.amountCents,
         projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
         .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
         .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
@@ -1603,6 +1726,7 @@ export function createPostgresRunDispatchAdapter(
       }
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,
         runId: run.id, projectId: scope.projectId, reservationId: input.reservationId,
+        reservationAmountCents: scope.reservationAmountCents ?? undefined,
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {

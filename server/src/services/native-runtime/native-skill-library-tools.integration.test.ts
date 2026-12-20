@@ -23,6 +23,9 @@ afterAll(() => {
 });
 
 
+// load_skill page size (upstream raised it from 6000 to 24_000 in 0fc15b29e/e721d7115).
+const LOAD_SKILL_PAGE_CHARS = 24_000;
+
 describe("native company skill discovery", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
@@ -148,12 +151,12 @@ describe("native company skill discovery", () => {
       expect(reads).toBeGreaterThan(0);
       expect(first.byteSize).toBe(content.length);
       expect(await f.call("load_skill", { skill: s.id, versionId: s.versionId, path, offset: first.nextOffset }))
-        .toMatchObject({ text: content.slice(6000, 12000), sha256: null });
+        .toMatchObject({ text: content.slice(LOAD_SKILL_PAGE_CHARS, 2 * LOAD_SKILL_PAGE_CHARS), sha256: null });
       expect(bodyReads()).toBe(reads);
       const sourceId = randomUUID();
       await db.insert(companySkillSources).values({ id: sourceId, companyId: f.companyId, repositoryUrl: "https://github.com/example/private", fullName: "example/private", trackingRef: "HEAD", accessScope: "projects" });
       await db.update(companySkills).set({ accessSourceId: sourceId }).where(eq(companySkills.id, s.id));
-      expect(await f.call("load_skill", { skill: s.id, versionId: s.versionId, path, offset: 12000 }))
+      expect(await f.call("load_skill", { skill: s.id, versionId: s.versionId, path, offset: 2 * LOAD_SKILL_PAGE_CHARS }))
         .toMatchObject({ outcome: "failed", code: "runner_skill_not_found" });
     } finally { open.mockRestore(); read.mockRestore(); f.authority.close(); }
   });
@@ -253,9 +256,9 @@ describe("native company skill discovery", () => {
   });
 
   it("keeps pages and reference reads on the selected immutable version", async () => {
-    const f = await fixture(), s = await skill(f.companyId, "long-review", "a".repeat(5999) + "🚀" + "b".repeat(2000));
+    const f = await fixture(), s = await skill(f.companyId, "long-review", "a".repeat(LOAD_SKILL_PAGE_CHARS - 1) + "🚀" + "b".repeat(2000));
     const first = await f.call("load_skill", { skill: s.id }) as any;
-    expect(first.text.length).toBeLessThanOrEqual(6000);
+    expect(first.text.length).toBeLessThanOrEqual(LOAD_SKILL_PAGE_CHARS);
     expect(first.sha256).toBe(createHash("sha256").update(s.text).digest("hex"));
     const changed = randomUUID();
     await db.insert(companySkillVersions).values({ id: changed, companyId: f.companyId, companySkillId: s.id, revisionNumber: 2, fileInventory: [{ path: "SKILL.md", kind: "skill", content: "New version" }] });

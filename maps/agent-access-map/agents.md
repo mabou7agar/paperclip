@@ -63,6 +63,12 @@ bypass hiring authorization. Source: [runner resolver](../../server/src/services
 Policy: Agent creation/configuration uses action grants, resource policies and change
 consent; some controls require a board actor.
 
+`GET /api/agents/{id}/interaction-permissions` follows configuration-read access.
+`PATCH /api/agents/{id}/interaction-permissions` is restricted to board-authenticated
+human permission managers (`users:manage_permissions`); agents cannot change it.
+Optional [interaction restrictions](../../doc/agent-interaction-permissions.md)
+can independently deny peer configuration despite a configure/suggest grant.
+
 `agents:read` permits redacted configuration, configured skills, instruction content,
 and configuration/instruction history reads. It does not permit changes, restore,
 or environment probes. `agents:configure` still includes read/write authority;
@@ -115,8 +121,8 @@ home feeds a zero-turn native admission Test; uncertain cleanup returns a bounde
 diagnostic and retains the credential home until physical retirement and refresh
 handoff, then performs normal writeback. This exception leaves global release
 qualification pending. UI discoverability grants no additional agent or probe
-authority. Source: [picker](../../ui/src/components/new-agent/AgentBasicsDialog.tsx)
-and [setup](../../ui/src/components/new-agent/NewAgentSetup.tsx). This scoped note
+authority. Source: [picker & modal setup](../../ui/src/components/new-agent/AgentBasicsDialog.tsx)
+and [provider auth](../../ui/src/components/provider-auth/ProviderAuthStep.tsx). This scoped note
 is source-only and does not claim a permitted-agent journey or live Antigravity
 task acceptance.
 

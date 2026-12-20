@@ -58,6 +58,16 @@ vi.mock("../components/ai-connections/CompanyPhaseRoutingSettings", () => ({
   CompanyPhaseRoutingSettings: () => <div data-testid="phase-routing-settings" />,
 }));
 
+// Upstream's billing-policy and emergency-stop cards own their own queries and
+// are not part of what this test covers.
+vi.mock("../components/CompanyAiBillingPolicyCard", () => ({
+  CompanyAiBillingPolicyCard: () => null,
+}));
+
+vi.mock("../components/CompanyEmergencyStopCard", () => ({
+  CompanyEmergencyStopCard: () => null,
+}));
+
 // Both panels below the name field own their own queries and are not part of
 // what this test covers.
 vi.mock("../components/InteractionGovernancePanel", () => ({

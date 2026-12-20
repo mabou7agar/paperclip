@@ -30,14 +30,16 @@ test('structured consumption uses real task/workspace/access authorization with 
     const commit = content => { git('add', '.'); git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', 'commit', '-qm', content); return git('rev-parse', 'HEAD'); };
     const old = 'old line\nsecond line\n'; await writeFile(path.join(repo, 'example.ts'), old); const historicalSha = commit('historical');
     const currentContent = 'current line\nsecond line\n'; await writeFile(path.join(repo, 'example.ts'), currentContent); const fullSha = commit('current');
-    const companyId = 'synthetic-company', projectId = 'project', issueId = 'task', workspaceId = 'workspace', runId = 'run', agentId = 'agent';
+    // Workspace and source ids are UUIDs: task workspace access ignores non-UUID ids.
+    const companyId = 'synthetic-company', projectId = 'project', issueId = 'task', workspaceId = '00000000-0000-4000-8000-0000000000a1', runId = 'run', agentId = 'agent';
+    const sourceId = '00000000-0000-4000-8000-0000000000b2';
     const rows = {
       agents: [{ id: agentId, companyId, permissions: null }],
       heartbeatRuns: [{ id: runId, companyId, agentId, issueId, responsibleUserId: null, contextSnapshot: { sourceSnapshot: { workspaceId, revision: fullSha } }, status: 'running' }],
-      issues: [{ id: issueId, companyId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: 'source', workspaceSelection: null, workspacePendingSelection: null, workspaceBindingRevision: 0, executionPolicy: null }],
+      issues: [{ id: issueId, companyId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: sourceId, workspaceSelection: null, workspacePendingSelection: null, workspaceBindingRevision: 0, executionPolicy: null }],
       projects: [{ id: projectId, companyId, executionWorkspacePolicy: null }],
-      executionWorkspaces: [{ id: workspaceId, companyId, projectId, projectWorkspaceId: 'source', baseRef: "main", repoUrl: 'https://github.com/example/permitted' }],
-      projectWorkspaces: [{ id: 'source', companyId, projectId, repoUrl: 'https://github.com/example/permitted' }],
+      executionWorkspaces: [{ id: workspaceId, companyId, projectId, projectWorkspaceId: sourceId, baseRef: "main", repoUrl: 'https://github.com/example/permitted' }],
+      projectWorkspaces: [{ id: sourceId, companyId, projectId, repoUrl: 'https://github.com/example/permitted' }],
     };
     const { db, reads } = syntheticAuthorizationStore(rows);
     const actor = { type: 'agent', source: 'agent_jwt', agentId, runId, companyId, onBehalfOfUserId: null };

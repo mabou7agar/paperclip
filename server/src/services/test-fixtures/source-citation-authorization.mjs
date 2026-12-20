@@ -15,7 +15,7 @@ import * as source from '../source-memory.ts';
 import * as consumer from '../source-citation-consumer.ts';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const real = ['source-citation-authorization.ts', 'task-workspace-access.ts', 'authorization.ts', 'access.ts',
-  'native-runtime/completion-validation.ts','native-runtime/canonical.ts','native-runtime/paperclip-control-plane-port.ts', 'trust-preset-resolver.ts', 'task-repository-acquisition.ts', 'execution-identity.ts', '../errors.ts', '../lib/agent-permissions.ts'];
+  'native-runtime/completion-validation.ts','native-runtime/canonical.ts','native-runtime/paperclip-control-plane-port.ts','native-runtime/native-accepted-outcome.ts', 'responsibility-privacy.ts', 'cloud-support-session.ts', 'trust-preset-resolver.ts', 'task-repository-acquisition.ts', 'execution-identity.ts', '../errors.ts', '../lib/agent-permissions.ts'];
 const files = new Map();
 const names = new Map();
 const resolve = (s, parent) => s.startsWith('.') ? path.resolve(path.dirname(parent), s.replace(/\.js$/, '.ts')) : s;
@@ -37,8 +37,21 @@ function table(name) {
   return tables.get(name);
 }
 const unexpected = name => () => { throw Error('Unexpected fixture dependency: ' + name); };
-const sql = (strings, ...values) => ({ raw: strings.join(''), values });
+const sql = (strings, ...values) => ({ raw: strings.join(''), values, inlineParams() { return this; }, mapWith() { return this; } });
 sql.raw = raw => ({ raw });
+sql.join = (parts, separator) => ({ raw: '', join: parts, separator });
+// Upstream authorization computes per-actor privacy as a selected SQL value
+// (`readable`, or `ARRAY[...]` of one predicate per actor). The fixture has no
+// SQL engine: a non-private row is readable, and a private row is unexpected
+// (throws) so the fixture can never grant access to private work.
+const privacyReadable = row => {
+  if (row.visibility === 'private') throw Error('Unexpected fixture dependency: private issue/project privacy predicate');
+  return true;
+};
+const selectedSqlValue = (value, row) => {
+  const join = value.values?.find(part => part && Array.isArray(part.join));
+  return join ? join.join.map(() => privacyReadable(row)) : privacyReadable(row);
+};
 const ops = {
   eq: (a, b) => row => row[a.column] === b,
   ne: (a, b) => row => row[a.column] !== b,
@@ -75,6 +88,15 @@ function load(id) {
       else if (name === 'nativeSha256') exports[name] = () => 'synthetic-fingerprint';
       else if (['notifyNativeResultCommit', 'notifyNativeWorkspaceFinalization', 'crashPoint'].includes(name)) exports[name] = () => {}; // fixture-only side effects, not delivery/notification proof
       else if (name === 'logger') exports[name] = { warn() {}, info() {} };
+      // Module-level statement factories; the synthetic db has no prepared-statement
+      // support, so authorization takes its plain-query path and never calls them.
+      // The fixture never runs inside a plugin interaction's async context.
+      else if (name === 'currentPluginInteractionOrigin') exports[name] = () => undefined;
+      // Same rule as native-session-resume.ts: a retired case_handoff continuation is refused.
+      else if (name === 'assertNoRetiredCaseHandoffResult') exports[name] = result => {
+        if (result?.continuation?.kind === 'case_handoff') throw Error('retired case_handoff continuation');
+      };
+      else if (name === 'preparedStatement' || name === 'preparedStatements') exports[name] = () => unexpected(name + ' (execute)');
       else exports[name] = unexpected(name);
     }
     module = synthetic(id, exports);
@@ -92,7 +114,8 @@ export function syntheticAuthorizationStore(rows) {
     const selected = (rows[t.table] ?? []).filter(row => condition(row));
     return Promise.resolve(selected.map(row => {
       if (!fields) return { ...row };
-      return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value?.column ? row[value.column] : row[key]]));
+      return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value?.column ? row[value.column]
+        : value && typeof value.raw === 'string' && !(key in row) ? selectedSqlValue(value, row) : row[key]]));
     }));
   } }; } }; } };
   return { db, reads };

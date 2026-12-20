@@ -312,12 +312,31 @@ const CLOSED_ISSUE_CHECK_DELAY_MS = 5_000;
 
 /** Run the closed-task check shortly after the transition commits, detached and best effort. */
 export function scheduleClosedIssueFollowUpCheck(db: Db, companyId: string, issueId: string) {
-  const timer = setTimeout(() => {
+  const run = () => {
+    pendingClosedIssueChecks.delete(timer);
     const checks = followUpMonitoring(db);
-    checks.checkClosedIssue(companyId, issueId).catch(error =>
-      logger.warn({ err: error, companyId, issueId }, "closed task follow-up check failed"));
-    checks.checkOwnerDecision(companyId, issueId).catch(error =>
-      logger.warn({ err: error, companyId, issueId }, "closed task owner decision check failed"));
-  }, CLOSED_ISSUE_CHECK_DELAY_MS);
+    return Promise.all([
+      checks.checkClosedIssue(companyId, issueId).catch(error =>
+        logger.warn({ err: error, companyId, issueId }, "closed task follow-up check failed")),
+      checks.checkOwnerDecision(companyId, issueId).catch(error =>
+        logger.warn({ err: error, companyId, issueId }, "closed task owner decision check failed")),
+    ]).then(() => undefined);
+  };
+  const timer = setTimeout(() => { void run(); }, CLOSED_ISSUE_CHECK_DELAY_MS);
   timer.unref?.();
+  pendingClosedIssueChecks.set(timer, run);
+}
+
+const pendingClosedIssueChecks = new Map<ReturnType<typeof setTimeout>, () => Promise<void>>();
+
+/**
+ * Run every closed-task check that is still waiting for its delay, now, and
+ * wait for them. Tests that assert a quiet database call this while settling.
+ */
+export async function drainClosedIssueFollowUpChecks() {
+  while (pendingClosedIssueChecks.size > 0) {
+    const due = [...pendingClosedIssueChecks];
+    for (const [timer] of due) clearTimeout(timer);
+    await Promise.all(due.map(([, run]) => run()));
+  }
 }

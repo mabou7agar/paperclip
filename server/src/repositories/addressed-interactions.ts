@@ -147,7 +147,8 @@ export const pendingAddressedInteractionReceiptSql = sql<boolean>`exists (
   join issues attention_issue on attention_issue.id = attention.issue_id
     and attention_issue.company_id = attention.company_id
   where attention.company_id = ${agentWakeupRequests}.company_id
-    and attention.issue_id::text = ${agentWakeupRequests}.payload->>'issueId'
+    and attention.issue_id = case when (${agentWakeupRequests}.payload->>'issueId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      then (${agentWakeupRequests}.payload->>'issueId')::uuid end
     and attention.id::text = ${agentWakeupRequests}.payload#>>'{_paperclipWakeContext,interactionId}'
     and attention.addressee_agent_id = ${agentWakeupRequests}.agent_id
     and attention.addressee_user_id is null and attention.status = 'pending'

@@ -104,7 +104,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
       }).returning();
       const binding = { companyId: f.companyId, agentId: f.agentId, runId: run.id };
       const now = new Date();
-      const wait = await agentProviderLimitCooldown(db, { ...binding, now });
+      const wait = await agentProviderLimitCooldown(db, { ...binding, credential: { kind: "host" }, now });
       const retry = await planNativeStartupRetry({ db, binding, attempt: 1, retryable: true, failure: null, now });
       expect(Boolean(wait)).toBe(connectionId === subscription);
       expect(retry.providerCooldownAt).toEqual(wait?.resetAt ?? null);
@@ -122,7 +122,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     const f = await seed([{ ...rateLimited(10), contextSnapshot }]);
     const other = await seed([]);
     const now = new Date();
-    expect(await agentProviderLimitCooldown(db, { ...other, connectionId, now })).toBeNull();
+    expect(await agentProviderLimitCooldown(db, { ...other, connectionId, credential: { kind: "host" }, now })).toBeNull();
     const [agent] = await db.insert(agents).values({
       companyId: f.companyId, name: "Other worker", adapterType, runtimeConfig: contextSnapshot,
     }).returning();
@@ -136,6 +136,10 @@ describePostgres("heartbeat provider usage limit wait", () => {
       scheduleBoundedRetryForRun: schedule,
       appendRunEvent: async () => undefined, setWakeupStatus: async () => undefined,
       releaseIssueExecutionAndPromote: vi.fn(), finalizeAgentStatus: async () => undefined,
+      // Merged with upstream's credential-scoped limits: this fixture's evidence
+      // records no grant, so the run signs in as the same (host) credential and
+      // the shared connection alone scopes the hold.
+      sshAuthentication: async () => "host" as const,
     });
     const options = { resumingAdmittedRun: false, conversation: false };
     expect(await deferRunForProviderLimit(run, agent, options)).toBe(true);
@@ -166,7 +170,8 @@ describePostgres("heartbeat provider usage limit wait", () => {
     const successors = await db.select().from(heartbeatRuns)
       .where(eq(heartbeatRuns.agentId, f.agentId));
     const retry = successors.find(run => run.status === "scheduled_retry");
-    expect(retry).toMatchObject({ scheduledRetryReason: "ai_connection_pool_wait" });
+    // Upstream gave provider-limit holds their own retry reason (was ai_connection_pool_wait).
+    expect(retry).toMatchObject({ scheduledRetryReason: "provider_limit_wait" });
     expect(retry!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
     expect(retry!.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime() + 5 * 60_000);
     const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, finished.id));
@@ -175,7 +180,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(issue.status).not.toBe("blocked");
     // The persisted projection names the wait and its reset.
     expect((await executionProjectionsForRuns(db, f.companyId, [retry!.id])).get(retry!.id)).toMatchObject({
-      label: "Waiting for usage limit reset", phase: "retry_scheduled",
+      label: "Waiting for provider usage", phase: "retry_scheduled", // upstream wording
       nextAction: expect.stringContaining(retry!.scheduledRetryAt!.toISOString()),
     });
 
