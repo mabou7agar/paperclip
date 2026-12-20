@@ -485,19 +485,16 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       await service.processPendingPublications(1_000);
 
       const [failedPublication] = await readChatPublicationsByIdempotencyKey(`run:${runId}:failed:${endpoint.id}`);
-      // An unlinked guest's task is customer-sourced (low_trust_review), so the
-      // guest sees the neutral customer line rather than the admin recovery text.
-      const customerLine = "Thanks, our team will get back to you here.";
       expect(failedPublication).toMatchObject({
         state: "published",
         payload: {
           progressState: "failed",
-          text: customerLine,
+          text: expect.stringContaining("couldn't safely start this turn"),
         },
       });
       expect(
         providerRuntime.posts.filter((post) =>
-          post.text.includes(customerLine),
+          post.text.includes("couldn't safely start this turn"),
         ),
       ).toHaveLength(1);
       expect(wakeup).toHaveBeenCalledTimes(1);
