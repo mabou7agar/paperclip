@@ -508,7 +508,22 @@ describe("codex_local ACP lane", () => {
     [{ dangerouslyBypassApprovalsAndSandbox: true, permissionMode: "deny-all" }, "read-only"],
     [{ dangerouslyBypassApprovalsAndSandbox: true, permissionMode: "approve-reads" }, "read-only"],
     [{ dangerouslyBypassApprovalsAndSandbox: true, env: { PAPERCLIP_CODEX_ACP_NETWORK_ACCESS: "false" } }, "agent"],
-    [{ dangerouslyBypassApprovalsAndSandbox: true, env: { PAPERCLIP_RUNNER_NETWORK_ACCESS: "disabled" } }, "agent"],
+    // Controller network denial no longer selects Codex's native sandbox
+    // (OSA-1031): like Claude, isolation is the container's job.
+    [{ dangerouslyBypassApprovalsAndSandbox: true, env: { PAPERCLIP_RUNNER_NETWORK_ACCESS: "disabled" } }, "agent-full-access"],
+    [{ env: { PAPERCLIP_RUNNER_NETWORK_ACCESS: "disabled" } }, "agent-full-access"],
+    // Phase-routed claude_local config (phaseRouteAdapterConfig copies mode,
+    // permissionMode and dangerously* keys) runs without the native sandbox.
+    [{ mode: "persistent", permissionMode: "approve-all", dangerouslySkipPermissions: true }, "agent-full-access"],
+    [{ mode: "persistent", permissionMode: "approve-all", dangerouslySkipPermissions: true, model: "gpt-6.1-sol" }, "agent-full-access"],
+    [{ mode: "persistent", permissionMode: "deny-all", dangerouslySkipPermissions: true }, "read-only"],
+    [{ extraArgs: ["-c", "approval_policy=\"on-request\""] }, "agent"],
+    [{ extraArgs: ["--sandbox", "workspace-write"] }, "agent"],
+    [{ extraArgs: ["--yolo"] }, "agent-full-access"],
+    [{ extraArgs: ["--sandbox", "danger-full-access"] }, "agent-full-access"],
+    [{ extraArgs: ["--sandbox=danger-full-access"] }, "agent-full-access"],
+    [{ extraArgs: ["-c", "sandbox_mode=\"danger-full-access\""] }, "agent-full-access"],
+    [{ dangerouslyBypassApprovalsAndSandbox: false, extraArgs: ["--sandbox", "danger-full-access"] }, "agent-full-access"],
     [{ extraArgs: ["--sandbox", "read-only"] }, "read-only"],
     [{ extraArgs: ["--sandbox=read-only"] }, "read-only"],
     [{ extraArgs: ["--config=sandbox_mode=\"read-only\""] }, "read-only"],

@@ -2397,6 +2397,40 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(second.sessionInputs[0]?.resumeSessionId).toBe(first.result.sessionParams?.acpSessionId);
   });
 
+  // OSA-1031: codex-acp resets the session mode to INITIAL_AGENT_MODE (default
+  // "agent" = workspace-write native sandbox) on every session load/resume, and
+  // a resumed run's set_config_option only reaches a throwaway control process.
+  // The requested mode must therefore be in every codex-acp launch env.
+  it.each(["agent-full-access", "read-only"])(
+    "seeds the requested Codex mode %s into the codex-acp launch env for fresh and resumed sessions",
+    async (codexSessionMode) => {
+      const root = await makeTempRoot();
+      const config = {
+        agent: "codex", stateDir: path.join(root, "state"), codexSessionMode,
+        // A user-supplied value must not override the computed mode.
+        env: { INITIAL_AGENT_MODE: "agent" },
+      };
+      const first = await runExecutor(config, { context: { taskId: "mode-env-issue" } });
+      const second = await runExecutor(config, {
+        context: { taskId: "mode-env-issue" }, runtime: { sessionParams: first.result.sessionParams },
+      });
+      expect(second.sessionInputs[0]?.resumeSessionId).toBe(first.result.sessionParams?.acpSessionId);
+      expect(second.result.sessionParams?.configFingerprint).toBe(first.result.sessionParams?.configFingerprint);
+      for (const run of [first, second]) {
+        expect(run.result.exitCode).toBe(0);
+        const env = (run.sessionInputs[0]?.sessionOptions as { env: Record<string, string> }).env;
+        expect(env.INITIAL_AGENT_MODE).toBe(codexSessionMode);
+      }
+    },
+  );
+
+  it("does not set INITIAL_AGENT_MODE for non-Codex agents", async () => {
+    const root = await makeTempRoot();
+    const run = await runExecutor({ agent: "claude", stateDir: path.join(root, "state"), codexSessionMode: "agent-full-access" });
+    const env = (run.sessionInputs[0]?.sessionOptions as { env: Record<string, string> }).env;
+    expect(env.INITIAL_AGENT_MODE).toBeUndefined();
+  });
+
   it("resumes managed Codex with new credentials and retained native state after disposable-home cleanup", async () => {
     const root = await makeTempRoot();
     const base = { agent: "codex", agentCommand: "node ./fake-acp.js", cwd: root, stateDir: path.join(root, "state") };
