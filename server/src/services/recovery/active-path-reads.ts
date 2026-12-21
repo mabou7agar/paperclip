@@ -55,6 +55,13 @@ export type LatestIssueRun =
       resultJson?: unknown;
       rowVersion?: string;
       finishedAt?: Date | null;
+      retryOfRunId?: string | null;
+      scheduledRetryReason?: string | null;
+      runnerProfileJson?: unknown;
+      runtimeMode?: string | null;
+      controllerBootId?: string | null;
+    })
+  | null;
 
 type DurableWaitIssue = Pick<
   typeof issues.$inferSelect,

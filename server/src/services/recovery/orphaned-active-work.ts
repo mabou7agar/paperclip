@@ -18,7 +18,8 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
-import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
+import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { ANSWER_CONTINUATION_HELD } from "../blocked-task-question-answer.js";
@@ -504,7 +505,9 @@ export async function readOrphanedActiveWorkFacts(
   }
   facts.caseHandoff = await read("case_handoff", false, () => hasPendingCaseHandoff(db, issue.companyId, issue.id));
   facts.authSuppressed = Boolean(latestRun && (!participantAgentId || latestRun.agentId === participantAgentId) &&
-    isAiAuthenticationBlocked(latestRun));
+    // Same test as recovery's continuation classifier: the user must reconnect
+    // or grant access, or the provider quota needs action.
+    (isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)));
   if (!facts.participantExecutionPath) {
     facts.otherExecutionPath = await read("execution_path", false,
       () => hasActiveExecutionPath(db, issue.companyId, issue.id, null));
