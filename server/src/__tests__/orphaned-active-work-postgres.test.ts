@@ -532,7 +532,9 @@ describePostgres("orphaned active work (OSA-817 R-2, synthetic events)", () => {
     it("the wake-enqueue and monitor-consumption transactions carry their hooks", async () => {
       const { readFileSync } = await import("node:fs");
       const queue = readFileSync(new URL("../services/heartbeat/queue.ts", import.meta.url), "utf8");
-      const enqueueLock = queue.indexOf("sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`");
+      // Upstream moved the issue lock into wakeQueue.admitIssueWake, which locks the
+      // issue before running this callback; the hook is the callback's first statement.
+      const enqueueLock = queue.indexOf("// The admission holds the issue lock (admitIssueWake locks it first).");
       expect(enqueueLock).toBeGreaterThan(0);
       expect(queue.slice(enqueueLock, enqueueLock + 400))
         .toContain("await notifyOrphanedActiveWork(tx, { companyId: agent.companyId, issueId, clearOnly: true });");
