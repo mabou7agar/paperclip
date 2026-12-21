@@ -1,4 +1,5 @@
 import { providerQuotaProbeService } from "./services/provider-quota-probes.js";
+import { installOrphanedActiveWorkDetector } from "./services/recovery/orphaned-active-work.js";
 import { providerQuotaHealthSchedule } from "./services/provider-quota-health-schedule.js";
 import { registerProviderQuotaHealthWork } from "./services/provider-quota-health-work.js";
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -1020,6 +1021,9 @@ async function startServerWithDatabaseTeardown(
   // A native run whose controller the ownership reconciler proves gone is re-checked here,
   // so a crashed old server's runs end or resume without another server boot.
   if (heartbeat) registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds));
+  // OSA-817 R-2: evaluates orphaned active work after the commits of this
+  // process's own state changes. A subscription only: no timer and no scan.
+  installOrphanedActiveWorkDetector(db as any);
   const decisionServiceOptions = {
     wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat?.wakeup ?? null),
   };

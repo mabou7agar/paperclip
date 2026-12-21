@@ -1,3 +1,4 @@
+import { notifyOrphanedActiveWorkForAgent } from "../../../services/recovery/orphaned-active-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, budgetPolicies, type Db } from "@paperclipai/db";
@@ -171,6 +172,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     && await effects.setupRequiresPreparation(tx, agent.companyId, agent.defaultEnvironmentId, agent)) next = "preparing";
   if (next === agent.lifecycleState) {
     if (JSON.stringify(holds) !== JSON.stringify(agent.lifecycleHolds) || agent.pauseReason !== (holds[0] ?? null)) {
+      // OSA-817 R-2 hook (f): holds or pause reason changed.
+      await notifyOrphanedActiveWorkForAgent(tx, { companyId: agent.companyId, agentId: agent.id });
       const [updated] = await tx.update(agents).set({ lifecycleHolds: holds, pauseReason: holds[0] ?? null }).where(eq(agents.id, agent.id)).returning();
       return updated;
     }
@@ -193,6 +196,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   if(!canConfigureAgentConnection(agent)&&canConfigureAgentConnection({lifecycleState:next,status}))await effects.beforeConnectionEligibilityRestore?.(tx,agent.companyId,agent.id);
   if (status !== agent.status) await effects.beforeStatusChange(tx, agent.companyId, agent.id, agent.status, status);
   if (isLifecycleWorkPending(next)) await effects.notifyWork(tx);
+  // OSA-817 R-2 hook (f): lifecycle state, status or holds changed.
+  await notifyOrphanedActiveWorkForAgent(tx, { companyId: agent.companyId, agentId: agent.id });
   const [updated] = await tx.update(agents).set({
     lifecycleHolds: holds, lifecycleState: next, lifecycleVersion: agent.lifecycleVersion + 1, lifecycleError: null,
     lifecycleOperation: operation, status,

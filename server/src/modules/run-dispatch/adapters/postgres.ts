@@ -47,6 +47,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
+import { notifyOrphanedActiveWork } from "../../../services/recovery/orphaned-active-work-notifications.js";
 import { ANSWERABLE_WAITING_TASK_STATUSES, ANSWER_CONTINUATION_HELD, isAnsweredQuestionForBlockedTask, isDependencyBlockedQuestionAnswer, isSelfParkedOnAnsweredQuestion, prepareHeldAnswerEscalation, rearmAnswersCoalescedIntoCancelledRun, representDiedAnswerRun } from "../../../services/blocked-task-question-answer.js";
 import { readRunWakeIdempotencyKey, verifyUnblockOwnerWake } from "../../../services/unblock-owner-wake.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
@@ -1258,6 +1259,8 @@ export function createPostgresRunDispatchAdapter(
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
       await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+      // OSA-817 R-2 hooks (c)/(g): dispatch refusal, including a W-S1 held answer.
+      await notifyOrphanedActiveWork(tx, { companyId: run.companyId, issueId });
       if (decision.errorCode === "issue_assignee_changed" || decision.errorCode === "issue_interaction_changed") {
         // Obsolete ownership or review identity can release a saved successor.
         // Keep the company recovery hint and also target existing issue receipts;
