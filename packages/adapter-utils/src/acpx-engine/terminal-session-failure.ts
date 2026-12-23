@@ -35,10 +35,18 @@ const FIELD_LIMITS = { title: 4096, details: 24576 } as const;
 const PUBLIC_BOOLEAN_ENV_KEYS = new Set([
   "OPENCODE_ALLOW_ALL_MODELS", "CLAUDE_CODE_USE_BEDROCK", "GOOGLE_GENAI_USE_GCA",
   "CI", "NO_COLOR", "FORCE_COLOR",
+  // Claude run-safety default (claude-local CLAUDE_RUN_ENV_DEFAULTS).
+  "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
 ]);
+// Bounded numeric settings, never credentials. Claude's run-safety default sets
+// BASH_MAX_TIMEOUT_MS on every launch, so masking it would erase that number
+// from every diagnostic.
+const PUBLIC_NUMBER_ENV_KEYS = new Set(["BASH_MAX_TIMEOUT_MS"]);
 
 function isPublicBooleanSetting(key: string, value: string): boolean {
-  return PUBLIC_BOOLEAN_ENV_KEYS.has(key.toUpperCase()) && /^(?:0|1|true|false)$/i.test(value);
+  const name = key.toUpperCase();
+  return (PUBLIC_BOOLEAN_ENV_KEYS.has(name) && /^(?:0|1|true|false)$/i.test(value)) ||
+    (PUBLIC_NUMBER_ENV_KEYS.has(name) && /^\d{1,9}$/.test(value));
 }
 
 /** Keep provider diagnostics in the run, after redaction and before truncation. */
