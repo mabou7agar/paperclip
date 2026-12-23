@@ -155,3 +155,64 @@ export async function selectCodexSessionHome(input: CodexSessionHomeInput): Prom
   if (candidates.length !== 1) throw new CodexSessionHomeError(candidates.length ? "codex_session_home_ambiguous" : "codex_session_home_unavailable");
   return candidates[0]!;
 }
+
+const TOKEN_TAIL_BYTES = 4 * 1024 * 1024;
+
+export interface CodexSessionTokenTotal {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}
+
+const tokenCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * The session's running token total from the last `token_count` event in its
+ * own rollout file: the starting point of a resumed run. The rollout is located
+ * through the same checked native index lookup as session-home selection and
+ * only its bounded tail is read. Returns null when the total cannot be proven;
+ * callers must then report usage as incomplete, never as the session total.
+ */
+export async function readCodexSessionTokenTotal(home: string, threadId: string): Promise<CodexSessionTokenTotal | null> {
+  if (!UUID.test(threadId)) return null;
+  try {
+    const realHome = await fs.realpath(home);
+    const sqlite = path.join(realHome, CODEX_NATIVE_INDEX_FILE);
+    const stat = await fs.lstat(sqlite);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    let row: Record<string, unknown> | undefined;
+    const db = new DatabaseSync(sqlite, { readOnly: true, allowExtension: false });
+    try {
+      db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA busy_timeout=250");
+      row = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(threadId);
+    } finally { db.close(); }
+    if (!row || typeof row.rollout_path !== "string") return null;
+    const target = await fs.realpath(row.rollout_path);
+    if (!["sessions", "archived_sessions"].some(part => target.startsWith(path.join(realHome, part) + path.sep)) ||
+        !target.endsWith(`-${threadId}.jsonl`)) return null;
+    const file = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const { size, isFile } = await file.stat().then(s => ({ size: s.size, isFile: s.isFile() }));
+      if (!isFile) return null;
+      const start = Math.max(0, size - TOKEN_TAIL_BYTES);
+      const buffer = Buffer.alloc(size - start);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+      for (let index = lines.length - 1; index >= (start > 0 ? 1 : 0); index -= 1) {
+        const line = lines[index]!;
+        if (!line.includes('"token_count"')) continue;
+        let event: any;
+        try { event = JSON.parse(line); } catch { continue; }
+        const total = event?.payload?.type === "token_count" ? event.payload.info?.total_token_usage : null;
+        if (!total) continue;
+        const { input_tokens: input, cached_input_tokens: cached = 0, output_tokens: output } = total;
+        if (!tokenCount(input) || !tokenCount(output) || !tokenCount(cached) || cached > input) return null;
+        return { inputTokens: input, cachedInputTokens: cached, outputTokens: output };
+      }
+      // A whole file with no token_count event is a session that has not run a
+      // model request yet; a truncated window proves nothing.
+      return start === 0 ? { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 } : null;
+    } finally { await file.close(); }
+  } catch { return null; }
+}

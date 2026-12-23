@@ -148,3 +148,35 @@ it.each([false, true])("reads a cleanly closed WAL index with no sidecars (bound
   expect(await selectCodexSessionHome(input)).toBe(f.home);
   expect(await fs.readFile(f.index)).toEqual(before);
 });
+
+import { readCodexSessionTokenTotal } from "./session-home.js";
+
+const tokenEvent = (input: number, cached: number, output: number) => JSON.stringify({ type: "event_msg", payload: { type: "token_count",
+  info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output, total_tokens: input + output }, last_token_usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } } } });
+
+it("reads the last running total from the session's own rollout", async () => {
+  const f = await setup();
+  await fs.appendFile(f.rollout, [tokenEvent(10, 2, 3), JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: null } }), tokenEvent(50, 20, 7), "{partial"].join("\n") + "\n");
+  expect(await readCodexSessionTokenTotal(f.home, thread)).toEqual({ inputTokens: 50, cachedInputTokens: 20, outputTokens: 7 });
+});
+
+it("a session that has made no model request starts at zero", async () => {
+  const f = await setup();
+  expect(await readCodexSessionTokenTotal(f.home, thread)).toEqual({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+});
+
+it("returns null when the total cannot be proven", async () => {
+  const f = await setup();
+  await fs.appendFile(f.rollout, tokenEvent(5, 9, 1) + "\n"); // cached above input
+  expect(await readCodexSessionTokenTotal(f.home, thread)).toBeNull();
+  expect(await readCodexSessionTokenTotal(f.home, "01935000-0000-7000-8000-000000000002")).toBeNull();
+  expect(await readCodexSessionTokenTotal(path.join(f.root, "nowhere"), thread)).toBeNull();
+  expect(await readCodexSessionTokenTotal(f.home, "not-a-uuid")).toBeNull();
+});
+
+it("returns null when the rollout is a symlink outside the home", async () => {
+  const f = await setup(); const outside = path.join(f.root, `rollout-x-${thread}.jsonl`);
+  await fs.copyFile(f.rollout, outside); await fs.appendFile(outside, tokenEvent(5, 0, 1) + "\n");
+  await fs.rm(f.rollout); await fs.symlink(outside, f.rollout);
+  expect(await readCodexSessionTokenTotal(f.home, thread)).toBeNull();
+});

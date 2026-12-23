@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const PROFILE_DIGEST: &str =
-    "sha256:443491f4e814501a5dc47347e4510e84faeec9c9382e2d4e53bfe69386d5aabc";
+    "sha256:1ce9b7776252c15c006a3807c7700e868c1629fdf4b31218ad44f4338dcdbdbe";
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {

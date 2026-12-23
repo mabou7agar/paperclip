@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { inferOpenAiCompatibleBiller, resolveManagedOpenAiBilling, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { buildCodexAuthInboundProvision } from "./codex-auth-merge-scripts.js";
 import { copyBackCodexAuth } from "./codex-auth-copyback.js";
-import { CodexSessionHomeError, selectCodexSessionHome } from "./session-home.js";
+import { CodexSessionHomeError, readCodexSessionTokenTotal, selectCodexSessionHome } from "./session-home.js";
 import { prepareCodexSshSessionState } from "./ssh-session-state.js";
 import { readCodexSshHostHome, readCodexSshHostProfile, buildCodexSshHostRuntimeInstall } from "./ssh-host-runtime.js";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
@@ -76,7 +76,7 @@ import {
   type LocalProcessSandboxOptions,
 } from "@paperclipai/adapter-utils/local-process-sandbox";
 import {
-  parseCodexJsonl, createCodexJsonlParser,
+  parseCodexJsonl, createCodexJsonlParser, CODEX_FRESH_SESSION_BASELINE, type CodexUsageBaseline,
   classifyCodexAuthRefreshFailure,
   extractCodexRetryNotBefore,
   isCodexHarnessCrash,
@@ -1597,7 +1597,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           }
         };
 
-        const consumeAccounting = createCodexJsonlParser();
+        // Codex reports the session's running total; this run's usage is that
+        // total minus the total at its start. A fresh session starts at zero,
+        // a resumed local one at the last total in its own rollout file, and a
+        // resumed remote one is unknown (usage is then incomplete, never the
+        // whole session total).
+        const usageBaseline: CodexUsageBaseline = !resumeSessionId
+          ? CODEX_FRESH_SESSION_BASELINE
+          : executionTargetIsRemote || typeof env.CODEX_HOME !== "string"
+            ? null
+            : await readCodexSessionTokenTotal(env.CODEX_HOME, resumeSessionId);
+        const consumeAccounting = createCodexJsonlParser(usageBaseline);
         const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
           const parsed = consumeAccounting(stdout);
           return { usage: parsed.usageReported ? parsed.usage : undefined, costStatus: parsed.usageComplete ? undefined : "unpriced", usageBasis: "per_run", provider: "openai", biller, billingType, model, pricingContext, costUsd: null, complete: parsed.usageComplete };
@@ -1636,7 +1646,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               stderr: cleanedStderr,
             },
             rawStderr: proc.stderr,
-            parsed: parseCodexJsonl(proc.stdout),
+            parsed: parseCodexJsonl(proc.stdout, usageBaseline),
             resumeThreadMismatch,
             pricingContext,
             monitor: monitorFired
