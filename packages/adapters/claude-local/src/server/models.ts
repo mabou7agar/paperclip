@@ -1,4 +1,10 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 import { models as DIRECT_MODELS } from "../index.js";
 import { sortClaudeModels } from "./model-order.js";
@@ -34,6 +40,11 @@ const BEDROCK_MODELS: AdapterModel[] = [
 ];
 
 let cached: { keyFingerprint: string; baseUrl: string; expiresAt: number; models: AdapterModel[] } | null = null;
+let subscriptionCached: { expiresAt: number; models: AdapterModel[] } | null = null;
+// Listing through the subscription starts a short-lived Claude process, so keep
+// the answer longer than the API listing.
+const SUBSCRIPTION_MODELS_CACHE_TTL_MS = 30 * 60_000;
+const SUBSCRIPTION_MODELS_TIMEOUT_MS = 20_000;
 
 function isBedrockEnv(): boolean {
   return (
@@ -75,7 +86,9 @@ function resolveAnthropicApiKey(): string | null {
 }
 
 export function canDiscoverClaudeModels(): boolean {
-  return !isBedrockEnv() && resolveAnthropicApiKey() !== null;
+  // An API key lists models from Anthropic; without one the signed-in
+  // subscription lists them through the bundled Claude.
+  return !isBedrockEnv() && (resolveAnthropicApiKey() !== null || subscriptionDiscoveryEnabled());
 }
 
 function resolveAnthropicBaseUrl(): string {
@@ -123,12 +136,104 @@ async function fetchAnthropicModels(apiKey: string, baseUrl: string): Promise<Ad
   }
 }
 
+const FAMILY_LABELS: Record<string, string> = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku", fable: "Fable", mythos: "Mythos" };
+
+/** "claude-opus-5-6" -> "Claude Opus 5.6"; known IDs keep their curated label. */
+export function claudeModelLabel(id: string): string {
+  const known = DIRECT_MODELS.find((model) => model.id === id);
+  if (known) return known.label;
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id);
+  if (!match) return id;
+  const family = FAMILY_LABELS[match[1]] ?? match[1].charAt(0).toUpperCase() + match[1].slice(1);
+  return `Claude ${family} ${match[3] ? `${match[2]}.${match[3]}` : match[2]}`;
+}
+
+type SubscriptionModelInfo = { value?: unknown; resolvedModel?: unknown };
+
+/** Map the bundled Claude's supportedModels() answer to concrete model IDs. */
+export function subscriptionModelsFromSupported(rows: readonly SubscriptionModelInfo[]): AdapterModel[] {
+  const models: AdapterModel[] = [];
+  for (const row of rows) {
+    for (const candidate of [row.resolvedModel, row.value]) {
+      if (typeof candidate !== "string") continue;
+      const id = candidate.trim().replace(/\[1m\]$/, "");
+      if (/^claude-[a-z0-9-]+$/.test(id)) models.push({ id, label: claudeModelLabel(id) });
+    }
+  }
+  return dedupeModels(models);
+}
+
+/**
+ * The bundled Claude Agent SDK lists the models the signed-in subscription can
+ * use (the same list as `/model`), without an API key. The SDK ships with the
+ * ACP bridge this adapter depends on; resolve it from there.
+ */
+async function fetchSubscriptionModels(): Promise<AdapterModel[]> {
+  let close: (() => void) | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await assertHostProcessAllowed();
+    const requireFromHere = createRequire(import.meta.url);
+    const bridgeDir = path.dirname(realpathSync(requireFromHere.resolve("@agentclientprotocol/claude-agent-acp/package.json")));
+    const sdkEntry = path.join(bridgeDir, "..", "..", "@anthropic-ai", "claude-agent-sdk", "sdk.mjs");
+    const sdk = (await import(pathToFileURL(sdkEntry).href)) as {
+      query: (input: { prompt: AsyncIterable<unknown>; options?: Record<string, unknown> }) => {
+        supportedModels(): Promise<SubscriptionModelInfo[]>;
+        close?: () => void;
+      };
+    };
+    async function* idle(): AsyncGenerator<never> { await new Promise<never>(() => {}); }
+    const session = sdk.query({ prompt: idle(), options: { cwd: os.tmpdir(), settingSources: [] } });
+    close = () => { try { session.close?.(); } catch { /* already gone */ } };
+    const rows = await Promise.race([
+      session.supportedModels(),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), SUBSCRIPTION_MODELS_TIMEOUT_MS); }),
+    ]);
+    return subscriptionModelsFromSupported(Array.isArray(rows) ? rows : []);
+  } catch (error) {
+    console.warn("[paperclip] Claude subscription model discovery failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+    close?.();
+  }
+}
+
+// Tests never start a real Claude process unless they inject a loader.
+let subscriptionModelLoader: (() => Promise<AdapterModel[]>) | null = null;
+
+export function setClaudeSubscriptionModelLoaderForTests(loader: (() => Promise<AdapterModel[]>) | null) {
+  subscriptionModelLoader = loader;
+  subscriptionCached = null;
+}
+
+function subscriptionDiscoveryEnabled(): boolean {
+  if (subscriptionModelLoader) return true;
+  if (process.env.PAPERCLIP_CLAUDE_SUBSCRIPTION_MODELS === "0") return false;
+  return !process.env.VITEST;
+}
+
+async function loadSubscriptionModels(fallback: AdapterModel[], forceRefresh: boolean): Promise<AdapterModel[]> {
+  if (!subscriptionDiscoveryEnabled()) return fallback;
+  const now = Date.now();
+  if (!forceRefresh && subscriptionCached && subscriptionCached.expiresAt > now) return subscriptionCached.models;
+  const discovered = await (subscriptionModelLoader ?? fetchSubscriptionModels)();
+  if (discovered.length > 0) {
+    const merged = mergedWithFallback(discovered);
+    subscriptionCached = { expiresAt: now + SUBSCRIPTION_MODELS_CACHE_TTL_MS, models: merged };
+    return merged;
+  }
+  return subscriptionCached?.models ?? fallback;
+}
+
 async function loadClaudeModels(options?: { forceRefresh?: boolean }): Promise<AdapterModel[]> {
   if (isBedrockEnv()) return sortClaudeModels(dedupeModels(BEDROCK_MODELS));
 
   const fallback = sortClaudeModels(dedupeModels(DIRECT_MODELS));
   const apiKey = resolveAnthropicApiKey();
-  if (!apiKey) return fallback;
+  if (!apiKey) return loadSubscriptionModels(fallback, options?.forceRefresh === true);
 
   const now = Date.now();
   const baseUrl = resolveAnthropicBaseUrl();
@@ -177,6 +282,7 @@ export async function refreshClaudeModels(): Promise<AdapterModel[]> {
 
 export function resetClaudeModelsCacheForTests() {
   cached = null;
+  subscriptionCached = null;
 }
 
 /** Check whether a model ID is a Bedrock-native identifier (not an Anthropic API short name). */

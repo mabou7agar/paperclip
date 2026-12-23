@@ -2,7 +2,7 @@ export { claudeSessionCwdMatchesExecutionTarget, execute, runClaudeLogin } from 
 export * from "./acp.js";
 export { getConfigSchema } from "./config-schema.js";
 export { listClaudeSkills, syncClaudeSkills } from "./skills.js";
-export { canDiscoverClaudeModels, listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests } from "./models.js";
+export { canDiscoverClaudeModels, claudeModelLabel, listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests, setClaudeSubscriptionModelLoaderForTests, subscriptionModelsFromSupported } from "./models.js";
 export { testEnvironment } from "./test.js";
 export {
   claudeCliVersionAtLeast,
