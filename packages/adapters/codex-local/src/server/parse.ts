@@ -137,7 +137,10 @@ export function createCodexJsonlParser(baseline: CodexUsageBaseline = CODEX_FRES
       summary: finalMessage?.trim() ?? "",
       // Codex includes cache hits in input_tokens; Paperclip stores them separately.
       usage: { ...usage, inputTokens: Math.max(0, usage.inputTokens - usage.cachedInputTokens) },
-      usageBasis: "per_run" as const,
+      // `turn.completed` reports the Codex thread's running totals, which keep
+      // growing across resumed runs. Paperclip subtracts the previous run of the
+      // same session (resolveNormalizedUsageForSession), so declare them as such.
+      usageBasis: "session_cumulative" as const,
       errorMessage,
       sawProtocolEvent,
       sawProtocolTerminalEvent,
