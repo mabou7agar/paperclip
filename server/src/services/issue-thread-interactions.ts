@@ -2967,13 +2967,27 @@ export function issueThreadInteractionService(
     args: {
       issueId: string;
       companyId: string;
-      interaction: Pick<IssueThreadInteractionRow, "id" | "continuationPolicy">;
+      interaction: Pick<IssueThreadInteractionRow, "id" | "continuationPolicy"> &
+        Partial<Pick<IssueThreadInteractionRow, "createdAt">>;
       actor: InteractionActor;
       publications: ActivityPublication[];
       boardEventsOut: BoardEventView[];
+      /**
+       * An answered question or decision whose card wakes the assignee also
+       * unblocks the task it was raised on; otherwise the woken run finds the
+       * task still blocked and nothing ever moves it (OSA-1070). The same
+       * guards apply: no other pending card and every dependency ready. It only
+       * lifts a block raised with the card: no unblock descriptor and a block
+       * no older than the card, so unrelated holds stay in place.
+       */
+      unblockOnAnswer?: boolean;
     },
   ): Promise<void> {
-    if (args.interaction.continuationPolicy !== "requeue_on_resolve") return;
+    const policy = args.interaction.continuationPolicy;
+    const unblocks =
+      policy === "requeue_on_resolve" ||
+      (args.unblockOnAnswer === true && policy === "wake_assignee");
+    if (!unblocks) return;
     const [freshIssue] = await tx
       .select({
         id: issues.id,
@@ -2982,11 +2996,18 @@ export function issueThreadInteractionService(
         channelId: issues.channelId,
         identifier: issues.identifier,
         kvLabels: issues.kvLabels,
+        unblockDescriptor: issues.unblockDescriptor,
+        blockedTransitionAt: issues.blockedTransitionAt,
       })
       .from(issues)
       .where(and(eq(issues.id, args.issueId), eq(issues.companyId, args.companyId)))
       .limit(1);
     if (!freshIssue || freshIssue.status !== "blocked") return;
+    if (policy !== "requeue_on_resolve") {
+      const cardCreatedAt = args.interaction.createdAt;
+      if (freshIssue.unblockDescriptor != null || !cardCreatedAt || !freshIssue.blockedTransitionAt ||
+          freshIssue.blockedTransitionAt.getTime() < new Date(cardCreatedAt).getTime()) return;
+    }
 
     const [otherPending] = await tx
       .select({ id: issueThreadInteractions.id })
@@ -6739,6 +6760,7 @@ export function issueThreadInteractionService(
           actor,
           publications: postCommitActivityPublications,
           boardEventsOut: postCommitBoardEvents,
+          unblockOnAnswer: true,
         });
         shouldTouchIssueAfterCommit = postCommitBoardEvents.length === eventsBeforeRequeue;
 
@@ -7685,6 +7707,7 @@ export function issueThreadInteractionService(
             actor,
             publications: postCommitActivityPublications,
             boardEventsOut: postCommitBoardEvents,
+            unblockOnAnswer: true,
           });
           shouldTouchIssueAfterCommit =
             postCommitBoardEvents.length === eventsBeforeRequeue;

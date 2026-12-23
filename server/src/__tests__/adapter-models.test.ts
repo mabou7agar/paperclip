@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { models as claudeFallbackModels } from "@paperclipai/adapter-claude-local";
-import { resetClaudeModelsCacheForTests } from "@paperclipai/adapter-claude-local/server";
+import { resetClaudeModelsCacheForTests, setClaudeSubscriptionModelLoaderForTests, subscriptionModelsFromSupported } from "@paperclipai/adapter-claude-local/server";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
 import { models as cursorFallbackModels } from "@paperclipai/adapter-cursor-local";
 import { models as opencodeFallbackModels } from "@paperclipai/adapter-opencode-local";
@@ -82,6 +82,30 @@ describe("adapter model listing", () => {
     expect(haikuIndex).toBeGreaterThan(models.findIndex((model) => model.id === "claude-sonnet-5-5"));
     expect(olderHaikuIndex).toBeGreaterThan(haikuIndex);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("lists claude models from the signed-in subscription when no Anthropic key is available", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const supported = [
+      { value: "default", resolvedModel: "claude-opus-5-6" },
+      { value: "opus", resolvedModel: "claude-opus-5-6" },
+      { value: "sonnet", resolvedModel: "claude-sonnet-5-5" },
+      { value: "opus[1m]", resolvedModel: "claude-opus-5-6[1m]" },
+    ];
+    const loader = vi.fn(async () => subscriptionModelsFromSupported(supported));
+    setClaudeSubscriptionModelLoaderForTests(loader);
+    try {
+      const first = await listAdapterModels("claude_local");
+      const second = await listAdapterModels("claude_local");
+      expect(loader).toHaveBeenCalledTimes(1);
+      expect(first).toEqual(second);
+      expect(first.find((model) => model.id === "claude-opus-5-6")?.label).toBe("Claude Opus 5.6");
+      expect(first.some((model) => model.id === "claude-opus-4-8")).toBe(true);
+      expect(first.some((model) => model.id === "opus" || model.id === "default")).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      setClaudeSubscriptionModelLoaderForTests(null);
+    }
   });
 
   it("loads claude models dynamically and merges fallback options", async () => {

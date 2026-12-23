@@ -91,7 +91,7 @@ describe("host ACPX qualification admission", () => {
       .toMatchObject({ acpxAgent, model: "explicit-new-model" });
   });
   it("admits Fable 5.2 because the bundled Agent SDK ships Claude Code 2.1.328", () => {
-    expect(QUALIFIED_ACPX_PROFILES.claude.agentRuntimeVersion).toBe("0.3.328");
+    expect(QUALIFIED_ACPX_PROFILES.claude.agentRuntimeVersion).toBe("0.3.357");
     for (const model of ["claude-fable-5-2", "claude-fable-5-2[1m]", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent: "claude", model }))
         .toMatchObject({ acpxAgent: "claude", model });

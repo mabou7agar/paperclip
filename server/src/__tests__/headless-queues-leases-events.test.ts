@@ -1126,6 +1126,46 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     );
     const [requeuedMulti] = await db.select().from(issues).where(eq(issues.id, uiTask.id));
     expect(requeuedMulti?.status).toBe("todo");
+
+    // 6. An answered wake_assignee question unblocks the block raised with it (OSA-1070),
+    // but leaves an older, unrelated block in place.
+    const insertWakeQuestion = async () => (await db
+      .insert(issueThreadInteractions)
+      .values({
+        companyId: company.id,
+        issueId: uiTask.id,
+        kind: "ask_user_questions",
+        status: "pending",
+        requestedResolverPolicy: "anyone",
+        effectiveResolverPolicy: "anyone",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          questions: [
+            { id: "q1", prompt: "Go?", selectionMode: "single", options: [{ id: "yes", label: "yes" }, { id: "no", label: "no" }] },
+          ],
+        } as never,
+      })
+      .returning())[0]!;
+    const answerYes = (id: string) => interactionSvc.answerQuestions(
+      uiTask, id, { answers: [{ questionId: "q1", optionIds: ["yes"] }] }, { userId: "board-user" },
+    );
+
+    const raisedCard = await insertWakeQuestion();
+    await db.update(issues)
+      .set({ status: "blocked", blockedTransitionAt: new Date(raisedCard.createdAt.getTime() + 1000), unblockDescriptor: null })
+      .where(eq(issues.id, uiTask.id));
+    await answerYes(raisedCard.id);
+    const [unblockedByAnswer] = await db.select().from(issues).where(eq(issues.id, uiTask.id));
+    expect(unblockedByAnswer?.status).toBe("todo");
+
+    const laterCard = await insertWakeQuestion();
+    await db.update(issues)
+      .set({ status: "blocked", blockedTransitionAt: new Date(laterCard.createdAt.getTime() - 60_000), unblockDescriptor: null })
+      .where(eq(issues.id, uiTask.id));
+    await answerYes(laterCard.id);
+    const [stillBlocked] = await db.select().from(issues).where(eq(issues.id, uiTask.id));
+    expect(stillBlocked?.status).toBe("blocked");
   });
 
   it("9. blocks paused project claims, redacts private-project events on /events/wait & /events/stream, and wakes assigned agents on issue schedules", async () => {

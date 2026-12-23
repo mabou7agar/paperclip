@@ -1,4 +1,5 @@
 import { resolveManagedClaudeBilling } from "@paperclipai/adapter-utils";
+import { CLAUDE_RUN_ENV_DEFAULTS } from "./run-env-defaults.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -140,7 +141,8 @@ export function buildClaudeAcpConfig(
   config: Record<string, unknown>,
   inheritedEnv: Record<string, unknown> = {},
 ): Record<string, unknown> {
-  const env = parseObject(config.env);
+  // Run-safety defaults first; an agent's own config env still overrides them.
+  const env = { ...CLAUDE_RUN_ENV_DEFAULTS, ...parseObject(config.env) };
   const model = resolveClaudeModel(config.model, { ...inheritedEnv, ...env });
   const agentCommand = firstNonEmptyString(config.agentCommand, config.acpAgentCommand);
   const stateDir = firstNonEmptyString(config.stateDir, config.acpStateDir);
@@ -160,7 +162,7 @@ export function buildClaudeAcpConfig(
     ...config,
     model,
     // ACP reads ANTHROPIC_MODEL at startup; keep it aligned with CLI precedence.
-    ...(model ? { env: { ...env, ANTHROPIC_MODEL: model } } : {}),
+    env: model ? { ...env, ANTHROPIC_MODEL: model } : env,
     agent: "claude",
     mode,
     permissionMode,

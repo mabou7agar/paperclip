@@ -25,6 +25,7 @@ import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
   agents,
+  issueThreadInteractions,
   budgetReservations,
   companies,
   connectionIntentDeliveries,
@@ -1148,6 +1149,41 @@ export function createPostgresRunDispatchAdapter(
     return null;
   }
 
+  async function redeferPendingCardWake(
+    tx: Db,
+    run: HeartbeatRun,
+    issueId: string,
+    decision: Extract<ReturnType<typeof decideQueuedRunStaleness>, { stale: true }>,
+    now: Date,
+  ): Promise<boolean> {
+    if (!run.wakeupRequestId) return false;
+    const lockHolder = readNonEmptyString(parseObject(decision.details).currentExecutionRunId);
+    if (!lockHolder || lockHolder === run.id) return false;
+    const interactionId = readNonEmptyString(parseObject(run.contextSnapshot).interactionId);
+    if (!interactionId || !isUuidLike(interactionId)) return false;
+    const [card] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.status, "pending"),
+    ));
+    if (!card) return false;
+    const [wake] = await tx.update(agentWakeupRequests)
+      .set({ status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null,
+        claimedAt: null, finishedAt: null, error: null, updatedAt: now,
+        // Promotion rebuilds the run context from this key; a directly queued
+        // wake kept it only on the run, so carry the card's context across.
+        payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || jsonb_build_object('_paperclipWakeContext', ${JSON.stringify(parseObject(run.contextSnapshot))}::jsonb)` })
+      .where(and(
+        eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+        eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+        inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+      ))
+      .returning({ id: agentWakeupRequests.id });
+    if (!wake) return false;
+    await notifyDeferredExecutionWork(tx, { companyId: run.companyId });
+    return true;
+  }
+
   async function deferUnstartedUserComment(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
     if (!run.wakeupRequestId || !await isPreDispatchExecutionWaitVerified(tx, run)) return null;
     const wait = parseObject(run.resultJson?.executionWait);
@@ -1313,9 +1349,19 @@ export function createPostgresRunDispatchAdapter(
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
+      // A card addressed to this agent lost the dispatch race to another run
+      // holding the task (OSA-1084: the CTO's answer run was cancelled while
+      // the Delivery Lead ran, and no later wake re-sent the card). While the
+      // card is still pending, return its wake to the issue's deferred queue
+      // instead of dropping it; finishing the lock holder's run promotes it.
+      // The dispatch gate passes "running" (claimed, not yet handed to the
+      // provider); providerDispatchNotStarted is what proves nothing started.
+      const redeferredCardWake = !deferredWakeRequestId && row.wakeupRequestId && providerDispatchNotStarted &&
+        decision.errorCode === "issue_execution_lock_changed"
+        ? await redeferPendingCardWake(tx, row, issueId, decision, now) : false;
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
-      if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
+      if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId && !redeferredCardWake) {
         await tx
           .update(agentWakeupRequests)
           // A held answer is recorded as cancelled with its marker so the release
