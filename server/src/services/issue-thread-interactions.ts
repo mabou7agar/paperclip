@@ -2967,7 +2967,8 @@ export function issueThreadInteractionService(
     args: {
       issueId: string;
       companyId: string;
-      interaction: Pick<IssueThreadInteractionRow, "id" | "continuationPolicy">;
+      interaction: Pick<IssueThreadInteractionRow, "id" | "continuationPolicy"> &
+        Partial<Pick<IssueThreadInteractionRow, "createdAt">>;
       actor: InteractionActor;
       publications: ActivityPublication[];
       boardEventsOut: BoardEventView[];
@@ -2975,7 +2976,9 @@ export function issueThreadInteractionService(
        * An answered question or decision whose card wakes the assignee also
        * unblocks the task it was raised on; otherwise the woken run finds the
        * task still blocked and nothing ever moves it (OSA-1070). The same
-       * guards apply: no other pending card and every dependency ready.
+       * guards apply: no other pending card and every dependency ready. It only
+       * lifts a block raised with the card: no unblock descriptor and a block
+       * no older than the card, so unrelated holds stay in place.
        */
       unblockOnAnswer?: boolean;
     },
@@ -2993,11 +2996,18 @@ export function issueThreadInteractionService(
         channelId: issues.channelId,
         identifier: issues.identifier,
         kvLabels: issues.kvLabels,
+        unblockDescriptor: issues.unblockDescriptor,
+        blockedTransitionAt: issues.blockedTransitionAt,
       })
       .from(issues)
       .where(and(eq(issues.id, args.issueId), eq(issues.companyId, args.companyId)))
       .limit(1);
     if (!freshIssue || freshIssue.status !== "blocked") return;
+    if (policy !== "requeue_on_resolve") {
+      const cardCreatedAt = args.interaction.createdAt;
+      if (freshIssue.unblockDescriptor != null || !cardCreatedAt || !freshIssue.blockedTransitionAt ||
+          freshIssue.blockedTransitionAt.getTime() < new Date(cardCreatedAt).getTime()) return;
+    }
 
     const [otherPending] = await tx
       .select({ id: issueThreadInteractions.id })

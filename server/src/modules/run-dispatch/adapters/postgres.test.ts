@@ -6,6 +6,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   approvals,
   budgetIncidents,
@@ -233,6 +234,10 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   it.each([false, true])("checks the final question handoff without taking ownership (another executor: %s)", async anotherExecutor => {
     const f = await seedAddressedQuestion();
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId));
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_execution_promoted", status: "claimed",
+      runId: f.runId, payload: { issueId: f.issueId, interactionId: f.interactionId } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id }).where(eq(heartbeatRuns.id, f.runId));
     if (anotherExecutor) {
       const otherRunId = await seedRun({ companyId: f.companyId, agentId: f.workerId, status: "running", contextSnapshot: { issueId: f.issueId } });
       await db.update(issues).set({ executionRunId: otherRunId }).where(eq(issues.id, f.issueId));
@@ -245,6 +250,12 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     if (anotherExecutor) {
       expect(result).toMatchObject({ dispatched: false, cancellation: { outcome: "cancelled", errorCode: "issue_execution_lock_changed" } });
       expect(dispatched).toBe(0);
+      // The still-pending card's wake waits for the lock holder instead of being
+      // dropped, and keeps the card context its promoted run needs (OSA-1084).
+      const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+      expect(waiting).toMatchObject({ status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null });
+      expect(waiting.payload).toMatchObject({ issueId: f.issueId,
+        _paperclipWakeContext: { interactionId: f.interactionId, wakeReason: "interaction_pending" } });
     } else {
       expect(result.dispatched).toBe(true);
       expect(dispatched).toBe(1);

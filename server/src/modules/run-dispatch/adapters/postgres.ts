@@ -1168,7 +1168,10 @@ export function createPostgresRunDispatchAdapter(
     if (!card) return false;
     const [wake] = await tx.update(agentWakeupRequests)
       .set({ status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null,
-        claimedAt: null, finishedAt: null, error: null, updatedAt: now })
+        claimedAt: null, finishedAt: null, error: null, updatedAt: now,
+        // Promotion rebuilds the run context from this key; a directly queued
+        // wake kept it only on the run, so carry the card's context across.
+        payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || jsonb_build_object('_paperclipWakeContext', ${JSON.stringify(parseObject(run.contextSnapshot))}::jsonb)` })
       .where(and(
         eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
         eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
@@ -1351,8 +1354,10 @@ export function createPostgresRunDispatchAdapter(
       // the Delivery Lead ran, and no later wake re-sent the card). While the
       // card is still pending, return its wake to the issue's deferred queue
       // instead of dropping it; finishing the lock holder's run promotes it.
+      // The dispatch gate passes "running" (claimed, not yet handed to the
+      // provider); providerDispatchNotStarted is what proves nothing started.
       const redeferredCardWake = !deferredWakeRequestId && row.wakeupRequestId && providerDispatchNotStarted &&
-        expectedStatus === "queued" && decision.errorCode === "issue_execution_lock_changed"
+        decision.errorCode === "issue_execution_lock_changed"
         ? await redeferPendingCardWake(tx, row, issueId, decision, now) : false;
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
