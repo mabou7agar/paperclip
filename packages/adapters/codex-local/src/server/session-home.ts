@@ -198,14 +198,21 @@ export async function readCodexSessionTokenTotal(home: string, threadId: string)
       const start = Math.max(0, size - TOKEN_TAIL_BYTES);
       const buffer = Buffer.alloc(size - start);
       const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+      // A short read cannot prove what the end of the file holds.
+      if (bytesRead !== buffer.length) return null;
+      const lines = buffer.toString("utf8").split("\n");
       for (let index = lines.length - 1; index >= (start > 0 ? 1 : 0); index -= 1) {
         const line = lines[index]!;
         if (!line.includes('"token_count"')) continue;
         let event: any;
-        try { event = JSON.parse(line); } catch { continue; }
-        const total = event?.payload?.type === "token_count" ? event.payload.info?.total_token_usage : null;
-        if (!total) continue;
+        // The latest token event is unreadable: its total is unknown, not absent.
+        try { event = JSON.parse(line); } catch { return null; }
+        if (event?.payload?.type !== "token_count") continue;
+        // An event without usage info (for example rate limits only) carries no total.
+        if (event.payload.info == null) continue;
+        const total = event.payload.info.total_token_usage;
+        // Usage info without a usable total (e.g. only last_token_usage) is unknown too.
+        if (!total || typeof total !== "object") return null;
         const { input_tokens: input, cached_input_tokens: cached = 0, output_tokens: output } = total;
         if (!tokenCount(input) || !tokenCount(output) || !tokenCount(cached) || cached > input) return null;
         return { inputTokens: input, cachedInputTokens: cached, outputTokens: output };

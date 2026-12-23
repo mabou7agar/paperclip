@@ -92,7 +92,7 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerVersion": "1.6.2",
     "agentRuntimePackage": "@openai/codex",
     "agentRuntimeVersion": "0.177.4",
-    "commandDigest": "sha256:fb3b463cd3d1ec860bfe5354398c687a66cf032a04c0a2ea1fd295bef1cb7043",
+    "commandDigest": "sha256:d64904ae77da8e36b11d7ac28d22aacc1d246cf8979dd80f881fc711301b6385",
     "permissionPolicy": "interactive"
   },
   "kimi": {

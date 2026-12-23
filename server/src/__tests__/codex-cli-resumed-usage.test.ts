@@ -29,7 +29,7 @@ let id, rollout, total = { input_tokens: 0, cached_input_tokens: 0, output_token
 if (resume) {
   id = args[args.length - 2];
   rollout = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(id).rollout_path;
-  const lines = fs.readFileSync(rollout, 'utf8').split('\\n').filter(l => l.includes('"token_count"'));
+  const lines = fs.readFileSync(rollout, 'utf8').split('\\n').filter(l => l.includes('"total_token_usage"'));
   if (lines.length) total = JSON.parse(lines[lines.length - 1]).payload.info.total_token_usage;
 } else {
   id = crypto.randomUUID();
@@ -152,4 +152,18 @@ it("metered pricing from the resumed run's receipt equals the price of its own t
   expect(own.costUsdExact).toBe(price({ inputTokens: 200, cachedInputTokens: 100, outputTokens: 20 }).costUsdExact);
   // ...and not from the whole session total (800 new + 500 cached input, 70 output).
   expect(Number(own.costUsdExact)).toBeLessThan(Number(price({ inputTokens: 800, cachedInputTokens: 500, outputTokens: 70 }).costUsdExact));
+});
+
+it("a resumed run whose starting total cannot be established reports usage as incomplete, never the session total", async () => {
+  const { run, rolloutOf } = await setup();
+  await run("1000,400,50", false);
+  // The session's latest usage event carries only the last request, no running total.
+  await fs.appendFile(await rolloutOf(), JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 20, cached_input_tokens: 0, output_tokens: 1 } } } }) + "\n");
+  const second = await run("300,100,20", true);
+  expect(second.result.exitCode, second.result.errorMessage ?? "").toBe(0);
+  expect(second.result.usageComplete).toBe(false);
+  expect(usageOf(second.result)).not.toEqual({ in: 800, cached: 500, out: 70 }); // the session total
+  expect(usageOf(second.result)).not.toEqual({ in: 200, cached: 100, out: 20 }); // nor a guessed delta
+  const last = second.checkpoints.at(-1);
+  expect(last?.complete).not.toBe(true);
 });

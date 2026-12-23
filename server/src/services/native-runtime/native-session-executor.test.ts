@@ -4564,7 +4564,7 @@ describe("remote provider pack manifest", () => {
         claude:
           "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a",
         codex:
-          "sha256:fb3b463cd3d1ec860bfe5354398c687a66cf032a04c0a2ea1fd295bef1cb7043",
+          "sha256:d64904ae77da8e36b11d7ac28d22aacc1d246cf8979dd80f881fc711301b6385",
       },
       artifacts: {
         grokLauncher: { path: "dist/providers/grok/launcher.cjs", sha256: digest(grokLauncher) },

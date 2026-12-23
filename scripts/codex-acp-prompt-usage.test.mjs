@@ -28,7 +28,8 @@ const raw = (input, cached, output, reasoning = 0) => ({
   totalTokens: input + output, inputTokens: input, cachedInputTokens: cached, outputTokens: output, reasoningOutputTokens: reasoning,
 });
 function liveSession(total = null) {
-  const sessionState = { lastTokenUsage: null, totalTokenUsage: total, currentTurnId: null };
+  // A known starting total is an earlier accepted update of this session.
+  const sessionState = { lastTokenUsage: null, totalTokenUsage: total, paperclipAcceptedTotal: total, currentTurnId: null };
   const handler = new handlerClass(); handler.sessionState = sessionState;
   return {
     sessionState,
@@ -45,7 +46,7 @@ const count = (input, cached, output, reasoning = 0) => ({
   totalTokens: input + output, inputTokens: input - cached, cachedInputTokens: cached, outputTokens: output, reasoningOutputTokens: reasoning,
 });
 function session(total = null) {
-  const state = { lastTokenUsage: null, totalTokenUsage: total };
+  const state = { lastTokenUsage: null, totalTokenUsage: total, paperclipAcceptedTotal: total };
   return {
     state,
     begin() { state.lastTokenUsage = null; helpers.paperclipBeginPromptUsage(state); },
@@ -137,4 +138,21 @@ test("real handler: genuine updates of the current turn are all counted once a s
   s.update("t1", raw(100, 50, 10), raw(1100, 450, 60));
   s.update("t1", raw(150, 100, 20), raw(1250, 550, 80));
   assert.deepEqual(s.usage(), { totalTokens: 280, inputTokens: 100, cachedInputTokens: 150, outputTokens: 30, reasoningOutputTokens: 0 });
+});
+
+test("real handler: a previous turn's update replayed during a prompt does not move the next prompt's start", () => {
+  // Input only. Start 100; turn t1 reaches 120; t0's last update (total 100) is replayed before t1 completes.
+  const s = liveSession(count(100, 0, 0));
+  s.beginPrompt();
+  s.turnStarted("t1");
+  s.update("t1", raw(20, 0, 0), raw(120, 0, 0));
+  assert.equal(s.usage().inputTokens, 20);
+  s.update("t0", raw(100, 0, 0), raw(100, 0, 0));
+  assert.equal(s.usage().inputTokens, 20, "the replay is not counted");
+  // Next prompt must start from 120, not from the replayed 100.
+  s.beginPrompt();
+  assert.equal(s.usage(), null);
+  s.turnStarted("t2");
+  s.update("t2", raw(10, 0, 0), raw(130, 0, 0));
+  assert.equal(s.usage().inputTokens, 10, "t1's 20 tokens are not charged again to t2");
 });

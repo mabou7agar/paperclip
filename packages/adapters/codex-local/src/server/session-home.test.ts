@@ -180,3 +180,16 @@ it("returns null when the rollout is a symlink outside the home", async () => {
   await fs.rm(f.rollout); await fs.symlink(outside, f.rollout);
   expect(await readCodexSessionTokenTotal(f.home, thread)).toBeNull();
 });
+
+it("returns null, not an older total or zero, when the latest usage info has no usable total", async () => {
+  const f = await setup();
+  const noTotal = JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 20, cached_input_tokens: 0, output_tokens: 1 } } } });
+  await fs.appendFile(f.rollout, [tokenEvent(100, 0, 5), noTotal].join("\n") + "\n");
+  expect(await readCodexSessionTokenTotal(f.home, thread)).toBeNull();
+});
+
+it("returns null when the latest token event is unreadable", async () => {
+  const f = await setup();
+  await fs.appendFile(f.rollout, [tokenEvent(100, 0, 5), '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":'].join("\n") + "\n");
+  expect(await readCodexSessionTokenTotal(f.home, thread)).toBeNull();
+});
