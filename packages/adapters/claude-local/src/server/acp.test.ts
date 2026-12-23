@@ -321,6 +321,15 @@ describe("claude_local ACP lane", () => {
     expect(buildClaudeAcpConfig({ env: { CLAUDE_CODE_USE_VERTEX: "1" } }).model).toBe("");
   });
 
+  it("starts every ACP run with the run-safety env defaults, which agent config can override", () => {
+    expect(buildClaudeAcpConfig({}).env).toMatchObject({
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+      BASH_MAX_TIMEOUT_MS: "3600000",
+    });
+    expect(buildClaudeAcpConfig({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0", BASH_MAX_TIMEOUT_MS: "600000" } }).env)
+      .toMatchObject({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0", BASH_MAX_TIMEOUT_MS: "600000" });
+  });
+
   it("maps Claude config to the ACPX Claude target", () => {
     expect(buildClaudeAcpConfig({
       engine: "acp",

@@ -2971,9 +2971,20 @@ export function issueThreadInteractionService(
       actor: InteractionActor;
       publications: ActivityPublication[];
       boardEventsOut: BoardEventView[];
+      /**
+       * An answered question or decision whose card wakes the assignee also
+       * unblocks the task it was raised on; otherwise the woken run finds the
+       * task still blocked and nothing ever moves it (OSA-1070). The same
+       * guards apply: no other pending card and every dependency ready.
+       */
+      unblockOnAnswer?: boolean;
     },
   ): Promise<void> {
-    if (args.interaction.continuationPolicy !== "requeue_on_resolve") return;
+    const policy = args.interaction.continuationPolicy;
+    const unblocks =
+      policy === "requeue_on_resolve" ||
+      (args.unblockOnAnswer === true && policy === "wake_assignee");
+    if (!unblocks) return;
     const [freshIssue] = await tx
       .select({
         id: issues.id,
@@ -6739,6 +6750,7 @@ export function issueThreadInteractionService(
           actor,
           publications: postCommitActivityPublications,
           boardEventsOut: postCommitBoardEvents,
+          unblockOnAnswer: true,
         });
         shouldTouchIssueAfterCommit = postCommitBoardEvents.length === eventsBeforeRequeue;
 
@@ -7685,6 +7697,7 @@ export function issueThreadInteractionService(
             actor,
             publications: postCommitActivityPublications,
             boardEventsOut: postCommitBoardEvents,
+            unblockOnAnswer: true,
           });
           shouldTouchIssueAfterCommit =
             postCommitBoardEvents.length === eventsBeforeRequeue;

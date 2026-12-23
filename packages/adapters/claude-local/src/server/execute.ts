@@ -1,4 +1,5 @@
 import { resolveManagedClaudeBilling } from "@paperclipai/adapter-utils";
+import { CLAUDE_RUN_ENV_DEFAULTS } from "./run-env-defaults.js";
 import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
@@ -310,6 +311,8 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     executionCwd: shapedWorkspaceEnv.workspaceCwd,
     executionTargetIsRemote,
   });
+  // Run-safety defaults; an agent's own config env still overrides them.
+  Object.assign(env, CLAUDE_RUN_ENV_DEFAULTS);
   for (const [key, value] of Object.entries(shapedEnvConfig)) {
     if (typeof value !== "string") continue;
     // Runtime PAPERCLIP_* always wins over config, and PAPERCLIP_API_KEY is
