@@ -1610,7 +1610,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const consumeAccounting = createCodexJsonlParser(usageBaseline);
         const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
           const parsed = consumeAccounting(stdout);
-          return { usage: parsed.usageReported ? parsed.usage : undefined, costStatus: parsed.usageComplete ? undefined : "unpriced", usageBasis: "session_cumulative", provider: "openai", biller, billingType, model, pricingContext, costUsd: null, complete: parsed.usageComplete };
+          return { usage: parsed.usageReported ? parsed.usage : undefined, costStatus: parsed.usageComplete ? undefined : "unpriced", usageBasis: "per_run", provider: "openai", biller, billingType, model, pricingContext, costUsd: null, complete: parsed.usageComplete };
         });
         try {
           if (managedLocalSessionHome) ctx.signal?.throwIfAborted();

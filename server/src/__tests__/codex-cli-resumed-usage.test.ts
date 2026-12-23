@@ -165,5 +165,7 @@ it("a resumed run whose starting total cannot be established reports usage as in
   expect(usageOf(second.result)).not.toEqual({ in: 800, cached: 500, out: 70 }); // the session total
   expect(usageOf(second.result)).not.toEqual({ in: 200, cached: 100, out: 20 }); // nor a guessed delta
   const last = second.checkpoints.at(-1);
-  expect(last?.complete).not.toBe(true);
+  expect(last, "a live checkpoint must have been reported").toBeDefined();
+  expect(last!.complete).toBe(false);
+  expect(usageOf(last!)).not.toEqual({ in: 800, cached: 500, out: 70 });
 });
