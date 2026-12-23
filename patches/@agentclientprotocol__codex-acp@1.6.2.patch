@@ -6,7 +6,7 @@ index eb58d3e3f2dbe774e1ed5f158cc3c9a4b46f4c5d..ca4008f5723cb2cc318d81d28d57829c
      this.sessionState.lastTokenUsage = toTokenCount(params.tokenUsage.last);
      this.sessionState.totalTokenUsage = toTokenCount(params.tokenUsage.total);
      this.sessionState.modelContextWindow = params.tokenUsage.modelContextWindow;
-+    paperclipRecordPromptUsage(this.sessionState);
++    paperclipRecordPromptUsage(this.sessionState, params.turnId);
    }
    createUsageUpdate(params) {
      this.handleTokenUsageUpdated(params);
@@ -65,8 +65,8 @@ index eb58d3e3f2dbe774e1ed5f158cc3c9a4b46f4c5d..ca4008f5723cb2cc318d81d28d57829c
 +  sessionState.paperclipPromptUsage = null;
 +  sessionState.paperclipPromptUsageActive = true;
 +}
-+function paperclipRecordPromptUsage(sessionState) {
-+  if (!sessionState.paperclipPromptUsageActive || !sessionState.totalTokenUsage) return;
++function paperclipRecordPromptUsage(sessionState, turnId) {
++  if (!sessionState.paperclipPromptUsageActive || !sessionState.totalTokenUsage || (typeof turnId === "string" && turnId !== sessionState.currentTurnId)) return;
 +  if (sessionState.paperclipPromptBaseline == null) {
 +    const first = paperclipUsageDelta(sessionState.totalTokenUsage, sessionState.lastTokenUsage);
 +    if (first == null) return;

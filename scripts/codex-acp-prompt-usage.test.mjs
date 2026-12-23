@@ -16,6 +16,30 @@ const helpers = runInNewContext(
   source.slice(start, end) + "\n({ paperclipBeginPromptUsage, paperclipRecordPromptUsage })",
 );
 
+// The real notification handler from the installed bundle, with the real
+// toTokenCount(), so a test goes through the same path as a live update.
+const toTokenCountSource = source.match(/^function toTokenCount\(.*?^}\n/ms)?.[0];
+const handlerSource = source.match(/^  handleTokenUsageUpdated\(params\) \{.*?^  \}\n/ms)?.[0];
+assert.ok(toTokenCountSource && handlerSource, "installed Codex ACP must contain toTokenCount and handleTokenUsageUpdated");
+const handlerClass = runInNewContext(
+  `${source.slice(start, end)}\n${toTokenCountSource}\n(class { ${handlerSource} })`,
+);
+const raw = (input, cached, output, reasoning = 0) => ({
+  totalTokens: input + output, inputTokens: input, cachedInputTokens: cached, outputTokens: output, reasoningOutputTokens: reasoning,
+});
+function liveSession(total = null) {
+  const sessionState = { lastTokenUsage: null, totalTokenUsage: total, currentTurnId: null };
+  const handler = new handlerClass(); handler.sessionState = sessionState;
+  return {
+    sessionState,
+    // What prompt() does before the model runs.
+    beginPrompt() { sessionState.currentTurnId = null; sessionState.lastTokenUsage = null; helpers.paperclipBeginPromptUsage(sessionState); },
+    turnStarted(id) { sessionState.currentTurnId = id; },
+    update(turnId, last, total) { handler.handleTokenUsageUpdated({ turnId, tokenUsage: { last, total, modelContextWindow: 1000 } }); },
+    usage() { return JSON.parse(JSON.stringify(sessionState.paperclipPromptUsage ?? null)); },
+  };
+}
+
 // Mirrors the unpatched toTokenCount(): inputTokens excludes cached input.
 const count = (input, cached, output, reasoning = 0) => ({
   totalTokens: input + output, inputTokens: input - cached, cachedInputTokens: cached, outputTokens: output, reasoningOutputTokens: reasoning,
@@ -90,4 +114,27 @@ test("the prompt responses report the prompt usage and the context gauge is unch
   assert.equal(source.split("this.buildPromptUsage(sessionState.paperclipPromptUsage ?? null)").length - 1, 4);
   assert.equal(source.includes("this.buildPromptUsage(sessionState.lastTokenUsage)"), false);
   assert.match(source, /const used = this\.sessionState\.lastTokenUsage\?\.totalTokens;/);
+});
+
+test("real handler: a previous turn's update replayed after the prompt began is not counted", () => {
+  const s = liveSession(null);
+  s.beginPrompt();
+  // The resumed session replays the previous turn's last update (turn t0) after the prompt started.
+  s.update("t0", raw(100, 50, 10), raw(5100, 2050, 460));
+  assert.equal(s.usage(), null, "replay before turn/started is dropped");
+  s.turnStarted("t1");
+  s.update("t0", raw(100, 50, 10), raw(5100, 2050, 460));
+  assert.equal(s.usage(), null, "replay after turn/started but for another turn is dropped");
+  s.update("t1", raw(20, 0, 2), raw(5120, 2050, 462));
+  // First counted update has no known start: its total minus its own last request.
+  assert.deepEqual(s.usage(), { totalTokens: 22, inputTokens: 20, cachedInputTokens: 0, outputTokens: 2, reasoningOutputTokens: 0 });
+});
+
+test("real handler: genuine updates of the current turn are all counted once a start total is known", () => {
+  const s = liveSession(count(1000, 400, 50));
+  s.beginPrompt();
+  s.turnStarted("t1");
+  s.update("t1", raw(100, 50, 10), raw(1100, 450, 60));
+  s.update("t1", raw(150, 100, 20), raw(1250, 550, 80));
+  assert.deepEqual(s.usage(), { totalTokens: 280, inputTokens: 100, cachedInputTokens: 150, outputTokens: 30, reasoningOutputTokens: 0 });
 });
