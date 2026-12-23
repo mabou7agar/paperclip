@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
+import type { AdapterUsageCheckpoint, UsageSummary } from "@paperclipai/adapter-utils";
 import { execute, sessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveHeartbeatAdapterSession } from "../services/heartbeat/session-preparation.js";
 import { resolveNextSessionState } from "../services/heartbeat/run-state.js";
@@ -97,7 +97,7 @@ async function setup() {
     try { return (db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(savedId!) as { rollout_path: string }).rollout_path; } finally { db.close(); } } };
 }
 
-const usageOf = (r: { usage?: Record<string, number> | undefined }) => r.usage && { in: r.usage.inputTokens, cached: r.usage.cachedInputTokens, out: r.usage.outputTokens };
+const usageOf = (r: { usage?: UsageSummary | undefined }) => r.usage && { in: r.usage.inputTokens, cached: r.usage.cachedInputTokens, out: r.usage.outputTokens };
 
 it("a resumed run reports only its own tokens, in checkpoints and in the final result", async () => {
   const { run } = await setup();
