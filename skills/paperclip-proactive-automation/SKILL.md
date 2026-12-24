@@ -75,4 +75,4 @@ When the person replies **"Yes"** in chat (or asks directly to automate a recurr
 ## API Transport
 
 - **Paperclip Runner:** Prefer advertised semantic tools (`search_tasks`, `create_task`, `list_routines`, `update_routine`, `list_responsibilities`, `file_under_responsibility`, `connections_search`, `connection_request`, `create_skill`, `send_chat_message`, `request_human_input`). Use `search_api` + `call_api` for REST operations without a dedicated create/run tool (`POST /api/companies/{companyId}/routines`, `POST /api/routines/{routineId}/run`, `GET /api/companies/{companyId}/activity`, `POST /api/agents/{agentId}/skills/sync`).
-- **HTTP / CLI adapters:** Call `$PAPERCLIP_API_URL/api/...` with `Authorization: Bearer $PAPERCLIP_API_KEY` (plus `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID` on issue mutations) or `npx paperclipai`, following the `paperclip` skill.
+- **HTTP / CLI adapters:** Call `$PAPERCLIP_API_URL/api/...` with the run key as a bearer token (never in a command-line argument; send it on curl's stdin as the `paperclip` skill shows) (plus `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID` on issue mutations) or `npx paperclipai`, following the `paperclip` skill.

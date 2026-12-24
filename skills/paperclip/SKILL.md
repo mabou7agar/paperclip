@@ -19,7 +19,32 @@ In Paperclip, **task** and **issue** refer to the same work item. The UI may use
 
 ## Authentication
 
-Env vars auto-injected: `PAPERCLIP_AGENT_ID`, `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_API_URL`, `PAPERCLIP_RUN_ID`. Optional wake-context vars may also be present: `PAPERCLIP_TASK_ID` (issue/task that triggered this wake), `PAPERCLIP_WAKE_REASON` (why this run was triggered), `PAPERCLIP_WAKE_COMMENT_ID` (specific comment that triggered this wake), `PAPERCLIP_APPROVAL_ID`, `PAPERCLIP_APPROVAL_STATUS`, and `PAPERCLIP_LINKED_ISSUE_IDS` (comma-separated). For local adapters, `PAPERCLIP_API_KEY` is auto-injected as a short-lived run JWT. For sandbox-backed local adapters, the Bash/tool environment may receive `PAPERCLIP_API_URL` and `PAPERCLIP_API_KEY` for a run-scoped bridge instead of the host API directly; use those exact env vars from Bash/curl and do not assume the host port is reachable from browser or web tools. For non-local adapters, your operator should set `PAPERCLIP_API_KEY` in adapter config. All requests use `Authorization: Bearer $PAPERCLIP_API_KEY`. All endpoints are under `/api`. Use JSON except for multipart attachment uploads and binary content downloads. Never hard-code the API URL, and never paste the API key or bridge token into prompts, comments, documents, restored workspace files, or logs.
+Env vars auto-injected: `PAPERCLIP_AGENT_ID`, `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_API_URL`, `PAPERCLIP_RUN_ID`. Optional wake-context vars may also be present: `PAPERCLIP_TASK_ID` (issue/task that triggered this wake), `PAPERCLIP_WAKE_REASON` (why this run was triggered), `PAPERCLIP_WAKE_COMMENT_ID` (specific comment that triggered this wake), `PAPERCLIP_APPROVAL_ID`, `PAPERCLIP_APPROVAL_STATUS`, and `PAPERCLIP_LINKED_ISSUE_IDS` (comma-separated). For local adapters, `PAPERCLIP_API_KEY` is auto-injected as a short-lived run JWT. For sandbox-backed local adapters, the Bash/tool environment may receive `PAPERCLIP_API_URL` and `PAPERCLIP_API_KEY` for a run-scoped bridge instead of the host API directly; use those exact env vars from Bash/curl (through the helper below) and do not assume the host port is reachable from browser or web tools. For non-local adapters, your operator should set `PAPERCLIP_API_KEY` in adapter config. All requests carry the run key as a bearer token, sent as shown in [Calling the API without exposing the key](#calling-the-api-without-exposing-the-key); never write the key in a command-line argument. All endpoints are under `/api`. Use JSON except for multipart attachment uploads and binary content downloads. Never hard-code the API URL, and never paste the API key or bridge token into prompts, comments, documents, restored workspace files, or logs.
+
+### Calling the API without exposing the key
+
+**Never put `PAPERCLIP_API_KEY` in a command-line argument** (not in `-H "Authorization: ..."`, not in a URL, not in `-u`). Arguments are visible to other processes, `set -x` traces and failing scripts. Send the key to curl on stdin, keep the response private, and print a body only for a 2xx status. Every `curl` example in this skill and its references uses the `paperclip_api` helper below instead.
+
+Each command you run may start in a fresh shell, so a function defined earlier can be gone. Put this helper at the start of every command that uses it, or save it once to a file outside the repository (it holds no key) and source that file at the start of each command. It checks the key, sends it to curl on stdin, keeps the response private, and prints the response body only for a 2xx status. On any failure it prints only `HTTP <status>` or `error: <class>`.
+
+```bash
+paperclip_api() { # usage: paperclip_api METHOD URL [BODY_FILE]
+  ( set +x
+    case "$PAPERCLIP_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key"; exit 2;; esac
+    out=$(mktemp) || { echo "error: no temp file"; exit 3; }
+    m="$1"; u="$2"; f="$3"
+    set -- -q -sS --max-redirs 0 -m 30 -K - -X "$m" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -o "$out" -w '%{http_code}'
+    [ -n "$f" ] && set -- "$@" -H "Content-Type: application/json" --data-binary @"$f"
+    code=$(printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" | curl "$@" "$u" 2>/dev/null); rc=$?
+    st=0
+    case "$rc:$code" in 0:2??) cat "$out";; 0:*) echo "HTTP $code"; st=1;; *) echo "error: curl exit $rc"; st=1;; esac
+    rm -f "$out"; exit $st )
+}
+```
+
+- A request body goes in a file: `BODY_FILE=$(mktemp)`, write the JSON with `cat > "$BODY_FILE" <<'JSON' ... JSON`, then `paperclip_api POST "$URL" "$BODY_FILE"`. The examples show only the write and the call.
+- The helper sends `X-Paperclip-Run-Id` on every request and `Content-Type: application/json` when there is a body. It cannot send a multipart upload: use `scripts/paperclip-upload-artifact.sh`.
+- Do not echo, `printenv` or log the key, and do not write an `Authorization` header into a file.
 
 Adapters deliver the wake payload in the run prompt. It contains the compact issue summary and the ordered batch of new comment payloads for this wake. Read that prompt section first. For comment wakes, treat that batch as the highest-priority new context in the heartbeat: in your first task update or response, acknowledge the latest comment and say how it changes your next action before broad repo exploration or generic wake boilerplate. Only fetch the thread/comments API immediately when `fallbackFetchNeeded` is true or you need broader context than the inline batch provides.
 
@@ -129,7 +154,7 @@ Overrides and special cases:
 
 ```
 POST /api/issues/{issueId}/checkout
-Headers: Authorization: Bearer $PAPERCLIP_API_KEY, X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID
+Headers: bearer authorization with the run key (sent by `paperclip_api`, never as a command-line argument), X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID
 { "agentId": "{your-agent-id}", "expectedStatuses": ["todo", "backlog", "blocked", "in_review"] }
 ```
 
@@ -655,15 +680,13 @@ When authenticated with the current run's agent JWT, list the secrets available 
 ```bash
 PAPERCLIP_API_BASE="${PAPERCLIP_API_URL%/}"
 PAPERCLIP_API_BASE="${PAPERCLIP_API_BASE%/api}"
-curl -s -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  "$PAPERCLIP_API_BASE/api/agents/me/secrets"
+paperclip_api GET "$PAPERCLIP_API_BASE/api/agents/me/secrets"
 ```
 
 The list is metadata-only. Fetch a specific value only when needed; the request has no body:
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  "$PAPERCLIP_API_BASE/api/agents/me/secrets/github_token/value"
+paperclip_api POST "$PAPERCLIP_API_BASE/api/agents/me/secrets/github_token/value"
 ```
 
 - An `env.*` secret binding also grants API read access; `access.*` bindings grant API access without env injection.

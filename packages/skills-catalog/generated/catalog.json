@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/skills-catalog",
   "packageVersion": "0.3.1",
-  "generatedAt": "2026-12-19T02:16:27.168Z",
+  "generatedAt": "2026-12-24T17:17:54.184Z",
   "skills": [
     {
       "id": "paperclipai:bundled:docs:doc-maintenance",
@@ -102,11 +102,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 12014,
-          "sha256": "db8c2cef617d54cc7c73e598429b085709b415471efe175f6ae1aaf808f1757f"
+          "sizeBytes": 12177,
+          "sha256": "9ac95ef67c7d35a255fea990c3f34513002ae043ff98ab73bc51574280152c14"
         }
       ],
-      "contentHash": "sha256:817b2c6bf679c9e3ddf361fae07b16270cb0f5bb72f947380163e0b60e800372"
+      "contentHash": "sha256:75908ff44ae71d9f7e5f348fd82d5a084ab4884081a69eb01dfdb506b303ea7e"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:request-intake",
@@ -213,11 +213,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 6377,
-          "sha256": "c4ab7619252d36ef8a4f1892a721fd52223ca567680eeed4820ffa69e2891395"
+          "sizeBytes": 6531,
+          "sha256": "04a0b0083871dd9b46a84b965626bfa253d15194fc1c71e2ff44d227e8792925"
         }
       ],
-      "contentHash": "sha256:a4395c0f5f80d9103fe92d5cbb7b59d62e60d8be5308275287eac88c3096e2b4"
+      "contentHash": "sha256:7eb9db1fa0967b6e5d7d1b379069ce5d633efdfadfd52833933159557236dc5c"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:summarize-status",
@@ -248,11 +248,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 8871,
-          "sha256": "e75e27635bc05145b313dac166cb3be04fd73135a2e8f5dfa6807e58eda87d8b"
+          "sizeBytes": 9103,
+          "sha256": "0c6439e919efc4adccdb7d9c521bee76c708ec5d85b979bf81199bf76b8f3da6"
         }
       ],
-      "contentHash": "sha256:f2d44ba753b21b7ae312edcf95faf0d5ea6dfc49a9118ca8946b886e4f6c2cf1"
+      "contentHash": "sha256:6ae6912c872fefd8056ae1ed6fbfa25dbbcb1e35cab905d793de8ed58350efb5"
     },
     {
       "id": "paperclipai:bundled:paperclip-operations:task-planning",

@@ -125,15 +125,39 @@ function renderPaperclipEnvNote(env: Record<string, string>): string {
   ].join("\n");
 }
 
+/**
+ * Shell helper shown to agents so the run key never appears in a command-line argument.
+ * Same form as the ACPX engine prompt (packages/adapter-utils/src/acpx-engine/execute.ts):
+ * the key goes to curl's stdin config and a failure prints only a status or error class.
+ */
+const PAPERCLIP_API_HELPER_LINES: string[] = [
+  String.raw`  paperclip_api() { # usage: paperclip_api METHOD URL [BODY_FILE]`,
+  String.raw`    ( set +x`,
+  String.raw`      case "$PAPERCLIP_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key"; exit 2;; esac`,
+  String.raw`      out=$(mktemp) || { echo "error: no temp file"; exit 3; }`,
+  String.raw`      m="$1"; u="$2"; f="$3"`,
+  String.raw`      set -- -q -sS --max-redirs 0 -m 30 -K - -X "$m" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -o "$out" -w '%{http_code}'`,
+  String.raw`      [ -n "$f" ] && set -- "$@" -H "Content-Type: application/json" --data-binary @"$f"`,
+  String.raw`      code=$(printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" | curl "$@" "$u" 2>/dev/null); rc=$?`,
+  String.raw`      st=0`,
+  String.raw`      case "$rc:$code" in 0:2??) cat "$out";; 0:*) echo "HTTP $code"; st=1;; *) echo "error: curl exit $rc"; st=1;; esac`,
+  String.raw`      rm -f "$out"; exit $st )`,
+  String.raw`  }`,
+];
+
 function renderApiAccessNote(env: Record<string, string>): string {
   if (!hasNonEmptyEnvValue(env, "PAPERCLIP_API_URL") || !hasNonEmptyEnvValue(env, "PAPERCLIP_API_KEY")) return "";
   return [
     "Paperclip API access note:",
     "Use run_shell_command with curl to make Paperclip API requests.",
+    "Never put the key value (PAPERCLIP_API_KEY) in a command line, a -H argument, a log or any output.",
+    "Each command you run may start in a fresh shell, so a function defined earlier can be gone. Put this helper at the start of every command that uses it, or save it once to a file outside the repository (it holds no key) and source that file at the start of each command. It checks the key, sends it to curl on stdin, keeps the response private, and prints the response body only for a 2xx status. On any failure it prints only \`HTTP <status>\` or \`error: <class>\`:",
+    ...PAPERCLIP_API_HELPER_LINES,
     "GET example:",
-    `  run_shell_command({ command: "curl -s -H \\"Authorization: Bearer $PAPERCLIP_API_KEY\\" \\"$PAPERCLIP_API_URL/api/agents/me\\"" })`,
+    `  run_shell_command({ command: "paperclip_api GET \\"$PAPERCLIP_API_URL/api/agents/me\\"" })`,
     "POST/PATCH example:",
-    `  run_shell_command({ command: "curl -s -X POST -H \\"Authorization: Bearer $PAPERCLIP_API_KEY\\" -H 'Content-Type: application/json' -H \\"X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID\\" -d '{...}' \\"$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/checkout\\"" })`,
+    `  run_shell_command({ command: "paperclip_api POST \\"$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/checkout\\" \\"$BODY_FILE\\"" })`,
+    "  (write the JSON body to $BODY_FILE first, for example with a heredoc; X-Paperclip-Run-Id is sent for you)",
     "When PAPERCLIP_TASK_ID is not set, substitute a real issue id from the current context; never send a placeholder like {id} in the URL.",
     "",
     "",

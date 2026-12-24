@@ -15,7 +15,7 @@ If several are available, pass the chosen resource ID as `endpointId`.
 
 For CLI/sandbox runtimes, POST the same strict arguments to
 `$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/slack/tasks/$PAPERCLIP_TASK_ID/tools`
-with `Authorization: Bearer $PAPERCLIP_API_KEY`, `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID`
+with the run key as a bearer token (never in a command-line argument; use the `paperclip_api` helper from the `paperclip` skill), `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID`
 and JSON `{ "endpointId": "<assigned resource id>", "tool": "slack_history", "arguments": { "channel": "C..." } }`.
 Read the adjacent `TOOLS.json` file for every operation’s exact argument schema.
 Never print credentials. Native and HTTP calls share validation and authorization.
