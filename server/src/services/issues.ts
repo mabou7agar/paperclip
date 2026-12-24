@@ -1,7 +1,8 @@
 import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
-import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
-import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
+import { prepareSourceReviewHandoff, type ReviewSubmitRebind } from "./source-review-handoff.js";
+import { assertExecutionFence, executionFence, type ExecutionFence } from "./review-candidate.js";
+import { sourceReviewCaptureHold, type NativeSourceReviewOwner } from "./workspace-source-inspection.js";
 import { assertCanCreateProgressReview, assertReviewProgressOwner, assertCanChangeProgressReview, assertReviewProgressStateWrite, assertReviewProgressStateShape, reconcileReviewProgressSnapshot, type ReviewProgressSnapshot } from "./issue-review-progress.js";
 import { recordTaskCompletionReceipt, completionReceiptForRun } from "./task-completion-receipts.js";
 import { completionAcknowledgement, acknowledgeCompletionReceipt } from "../repositories/task-completion-receipts.js";
@@ -12742,6 +12743,16 @@ export function issueService(db: Db) {
          * check) is rejected instead of released; a lock released meanwhile is fine.
          */
         expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null };
+        /** R-1 fence: the review state the transition was computed from, rechecked under the row lock. */
+        expectedExecutionFence?: ExecutionFence;
+        /** R-1 X06: re-route a submit with the candidate captured under the row lock. */
+        rebindReviewSubmit?: ReviewSubmitRebind;
+        /**
+         * R12-1: the submit was routed without a candidate because the locked
+         * write captures one. If no capture happens under the lock, the write is
+         * refused instead of persisting a pending stage with no (or a stale) candidate.
+         */
+        candidateCaptureRequired?: boolean;
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
         /**
@@ -12847,6 +12858,9 @@ export function issueService(db: Db) {
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         expectedReviewSnapshot,
+        expectedExecutionFence,
+        rebindReviewSubmit,
+        candidateCaptureRequired,
         allowProgressReviewConfiguration,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
@@ -13134,11 +13148,22 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (expectedExecutionFence && (issueData.executionState !== undefined || issueData.executionPolicy !== undefined)) {
+          // A stale review transition (a racing decision, submit, candidate or
+          // policy change) is refused before anything is written.
+          assertExecutionFence(expectedExecutionFence, executionFence({ status: receiptExisting.status,
+            state: parseIssueExecutionState(receiptExisting.executionState),
+            policy: normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null) }));
+        }
         const sourceHandoff = await prepareSourceReviewHandoff(tx as Db, {
           task: receiptExisting, patch, agentId: sourceReviewHandoffOwner?.agentId ?? actorAgentId,
           runId: sourceReviewHandoffOwner?.runId ?? actorRunId,
           nativeOwner: sourceReviewHandoffOwner, requestedCandidate: sourceReviewRequestedCandidate,
+          rebindSubmit: rebindReviewSubmit,
         });
+        // R12-1: capture was turned off (or became unverifiable) between the
+        // route's pre-check and this lock. Nothing is written.
+        if (candidateCaptureRequired && !sourceHandoff?.captured) sourceReviewCaptureHold("capture_unavailable_at_lock");
         if (sourceHandoff) {
           Object.assign(patch, sourceHandoff.patch);
           Object.assign(issueData, sourceHandoff.patch);

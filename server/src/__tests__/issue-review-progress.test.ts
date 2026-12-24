@@ -10,10 +10,17 @@ const policy: IssueExecutionPolicy = {
   mode: "normal", commentRequired: true, reviewGuard: { mode: "progress", maxStalledRounds: 3 },
   stages: [{ id: stage, type: "review", approvalsNeeded: 1, participants: [{ id: participant, type: "agent", agentId: reviewer }] }],
 };
+// R-1: the review is of a bound candidate; resubmits name it and approvals echo it.
+const SHA = "1".repeat(40);
+const candidateSubmission = { kind: "git_commit" as const, sha: SHA, repositoryId: "github.com/acme/app", verification: "declared" as const };
+const reviewedCandidate = { sha: SHA };
 function initial(): IssueExecutionState {
   return { status: "pending", currentStageId: stage, currentStageIndex: 0, currentStageType: "review",
     currentParticipant: { type: "agent", agentId: reviewer }, returnAssignee: { type: "agent", agentId: worker },
-    reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null };
+    reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+    candidate: { generation: 1, ...candidateSubmission, documentRevisionId: null, captureRef: null, setByAgentId: worker,
+      setByUserId: null, setByRunId: null, setAt: "2026-12-01T00:00:00.000Z" },
+    stageCoverage: {} };
 }
 function assessment(state: IssueExecutionState, changes: Partial<IssueReviewAssessment> = {}): IssueReviewAssessment {
   return { baselineDecisionId: state.lastDecisionId, candidateRef: "candidate-A", evidenceRefs: ["sha256:evidence-A"],
@@ -26,7 +33,7 @@ function decide(state: IssueExecutionState, reviewAssessment?: IssueReviewAssess
     responsibleUserId: "owner", executionState: state, executionPolicy: policy },
     previousPolicy: policy, policy: options.selectedPolicy ?? policy, requestedStatus: options.status ?? "in_progress",
     requestedAssigneePatch: {}, actor: options.actor ?? { agentId: reviewer },
-    commentBody: "Reviewed the exact candidate and cited evidence", reviewAssessment });
+    commentBody: "Reviewed the exact candidate and cited evidence", reviewAssessment, reviewedCandidate });
 }
 function next(state: IssueExecutionState, a?: IssueReviewAssessment) {
   const result = decide(state, a);
@@ -35,7 +42,7 @@ function next(state: IssueExecutionState, a?: IssueReviewAssessment) {
   if (result.patch.status !== "in_progress") return { result, state: decidedState };
   const resubmitted = applyIssueExecutionPolicyTransition({
     issue: { status: "in_progress", assigneeAgentId: worker, responsibleUserId: "owner", executionPolicy: policy, executionState: decidedState },
-    policy, previousPolicy: policy, requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: worker },
+    policy, previousPolicy: policy, requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: worker }, candidateSubmission,
   });
   expect(resubmitted.patch.assigneeAgentId).toBe(reviewer);
   return { result, state: parseIssueExecutionState(resubmitted.patch.executionState)! };
@@ -49,7 +56,7 @@ describe("verified-progress review governance", () => {
     expect(edit.expectedReviewSnapshot).toBeUndefined();
     // Source-repair producers use a locked full repository row, not null-filled projections.
     const repaired = applyIssueExecutionPolicyTransition({ issue, policy, previousPolicy: policy,
-      requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: reviewer }, commentBody: "Source repaired" });
+      requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: reviewer }, commentBody: "Source repaired", reviewedCandidate });
     expect(repaired.expectedReviewSnapshot).toEqual(issue);
     const partial = decide(initial());
     expect(partial.expectedReviewSnapshot).not.toHaveProperty("createdByUserId");
@@ -164,7 +171,7 @@ describe("verified-progress review governance", () => {
       participants: [{ id: randomUUID(), type: "user", userId: "second-reviewer" }] }] };
     const held = { ...initial(), reviewEscalated: true, currentParticipant: { type: "user" as const, userId: "owner" }, changesRequestedCount: 3 };
     const approved = applyIssueExecutionPolicyTransition({ issue: { status: "in_review", responsibleUserId: "owner", assigneeUserId: "owner", executionPolicy: chain, executionState: held },
-      policy: chain, previousPolicy: chain, requestedStatus: "done", requestedAssigneePatch: {}, actor: { userId: "owner" }, commentBody: "Owner approves this stage" });
+      policy: chain, previousPolicy: chain, requestedStatus: "done", requestedAssigneePatch: {}, actor: { userId: "owner" }, commentBody: "Owner approves this stage", reviewedCandidate });
     expect(approved.patch.assigneeUserId).toBe("second-reviewer");
     expect(approved.patch.executionState).not.toHaveProperty("reviewEscalated");
     const replacement = { ...chain, stages: [chain.stages[0], { ...chain.stages[1], participants: [{ id: randomUUID(), type: "user" as const, userId: "replacement" }] }] };

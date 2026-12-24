@@ -860,6 +860,61 @@ export interface IssueSourceReviewCapture {
   stageId: string; participantAgentId: string; candidateSha: string; eventKey: string;
 }
 
+export type IssueReviewCandidateKind = "git_commit" | "document_revision";
+export type IssueReviewCandidateVerification = "server_captured" | "server_verified_document" | "declared";
+export type IssueReviewCoverageTrust = "server_captured" | "server_verified_document" | "reviewer_attested";
+
+/**
+ * The one record of what is under review (R-1, shared with OSA-769). Server
+ * owned: set only at the submit boundary, frozen while a stage is pending.
+ */
+export interface IssueReviewCandidate {
+  /** Increments whenever a submit resolves a different identity. */
+  generation: number;
+  kind: IssueReviewCandidateKind;
+  sha: string | null;
+  /** Canonical `host/owner/name`; null means the repository is unknown, which never produces coverage. */
+  repositoryId: string | null;
+  documentRevisionId: string | null;
+  verification: IssueReviewCandidateVerification;
+  captureRef: { bindingRevision: number; writerRunId: string; eventKey: string } | null;
+  setByAgentId: string | null;
+  setByUserId: string | null;
+  setByRunId: string | null;
+  setAt: string;
+  /** OSA-769 P2: providers of the implementers of this generation. Cleared when the generation changes. */
+  authorProviders?: string[];
+}
+
+export type IssueReviewCoverageScope =
+  | { type: "whole" }
+  | { type: "delta"; baseSha: string; headSha: string; priorCoverageDecisionId: string | null };
+
+/** Receipt that one stage accepted one candidate generation. Written only by an approve. */
+export interface IssueStageCoverage {
+  candidateGeneration: number;
+  candidateKind: IssueReviewCandidateKind;
+  sha: string | null;
+  repositoryId: string | null;
+  documentRevisionId: string | null;
+  trust: IssueReviewCoverageTrust;
+  scope: IssueReviewCoverageScope;
+  stagePolicyKey: string;
+  disposition: "accepted";
+  decisionId: string;
+  actorAgentId: string | null;
+  actorUserId: string | null;
+  runId: string | null;
+  at: string;
+}
+
+/** The approver's echo of what it reviewed. Required on agent approvals and on declared candidates. */
+export interface IssueReviewedCandidate {
+  sha?: string;
+  documentRevisionId?: string;
+  scope?: { type: "whole" } | { type: "delta"; baseSha: string };
+}
+
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
@@ -869,8 +924,21 @@ export interface IssueExecutionState {
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
   returnAssignee: IssueExecutionStagePrincipal | null;
+  /**
+   * Earlier authors of this review cycle, replaced as returnAssignee by a
+   * reassignment while changes were requested (H2). Never a reviewer of it.
+   */
+  priorAuthors?: IssueExecutionStagePrincipal[];
   reviewRequest: IssueReviewRequest | null;
   sourceReviewCapture?: IssueSourceReviewCapture | null;
+  candidate?: IssueReviewCandidate | null;
+  /** Current-generation coverage by stage id. */
+  stageCoverage?: Record<string, IssueStageCoverage>;
+  /** The last superseded coverage by stage id, kept only as delta-chain bases. */
+  priorCoverage?: Record<string, IssueStageCoverage>;
+  /** New on every submit; part of the write fence (a resubmit is a new review attempt). */
+  reviewAttemptId?: string | null;
+  /** Derived from stageCoverage on every write; never an input to routing. */
   completedStageIds: string[];
   lastDecisionId: string | null;
   lastDecisionOutcome: IssueExecutionDecisionOutcome | null;

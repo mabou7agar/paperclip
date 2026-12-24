@@ -437,6 +437,9 @@ import { isFamilyTaskAssignee } from "../services/unblock-owner-wake.js";
 import {
   applyIssueExecutionPolicyTransitionWithReviewerFallback, assertReviewEscalationAgent, resolveReviewEscalationAgentId,
 } from "../services/review-escalation-agent.js";
+import { sourceReviewCaptureConfigured, type ReviewSubmitRebind } from "../services/source-review-handoff.js";
+import { resolveReviewCandidateSubmission } from "../services/review-candidate-resolution.js";
+import { CANDIDATE_REFUSAL_CODES, REVIEW_CANDIDATE_CODES } from "../services/review-candidate.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import {
   executionWorkspaceService as executionWorkspaceServiceDirect,
@@ -2221,6 +2224,41 @@ function actorMatchesExecutionParticipant(
 // the issue. We rely on the heading being a single line, so testing the heading text alone is safe.
 const APPROVAL_NEGATION_REGEX =
   /\b(?:NOT|REJECT(?:ED|ING|S)?|DENY|DENIED|DENYING|BLOCK(?:ED|ING|S)?|CHANGES?\s+REQUESTED)\b/i;
+
+/**
+ * R-1: an approval comment is an echo only when it names the bound candidate
+ * exactly (its full SHA or document revision id). Whole scope only; a delta
+ * review needs the PATCH `reviewedCandidate` field.
+ */
+function reviewedCandidateNamedInComment(state: ParsedExecutionState | null, body: string) {
+  const candidate = state?.candidate;
+  if (!candidate) return null;
+  if (candidate.kind === "git_commit" && candidate.sha && new RegExp(`(^|[^a-f0-9])${candidate.sha}([^a-f0-9]|$)`).test(body)) {
+    return { sha: candidate.sha };
+  }
+  if (candidate.kind === "document_revision" && candidate.documentRevisionId && body.includes(candidate.documentRevisionId)) {
+    return { documentRevisionId: candidate.documentRevisionId };
+  }
+  return null;
+}
+
+/**
+ * OP-F2: the recovery resolution carries no candidate and no reviewed-candidate
+ * echo, so a submit or approve through it is refused. Keep the refusal, and say
+ * which request can carry them, so the caller is not left at a dead end.
+ */
+function withReviewCandidateRetryHint<T>(issueId: string, apply: () => T): T {
+  try {
+    return apply();
+  } catch (error) {
+    const details = error instanceof HttpError ? (error.details ?? {}) as Record<string, unknown> : null;
+    if (!details || !CANDIDATE_REFUSAL_CODES.has(details.code)) throw error;
+    throw unprocessable(`${(error as HttpError).message} A recovery resolution cannot name a candidate or reviewedCandidate: submit or decide the review with PATCH /api/issues/${issueId} first, then resolve this recovery with the task's resulting status.`, {
+      ...details,
+      retryWith: `PATCH /api/issues/${issueId}`,
+    });
+  }
+}
 
 function isApprovalReviewComment(body: string) {
   const normalized = body.replace(/\r\n?/g, "\n");
@@ -12179,6 +12217,7 @@ export function issueRoutes(
           }
 
           let sourceReviewSnapshot: ReturnType<typeof applyIssueExecutionPolicyTransition>["expectedReviewSnapshot"];
+          let sourceExecutionFence: ReturnType<typeof applyIssueExecutionPolicyTransition>["executionFence"];
           const updateFields: Record<string, unknown> = {
             status: sourceIssueStatus,
             ...(repairedWorkspaceSettings ? { executionWorkspaceSettings: repairedWorkspaceSettings } : {}),
@@ -12196,14 +12235,15 @@ export function issueRoutes(
             const executionPolicy = normalizeIssueExecutionPolicy(
               lockedIssue.executionPolicy ?? null,
             );
-            const transition = applyIssueExecutionPolicyTransition({
+            const escalationAgentId = lockedIssue.status === "in_review" && executionPolicy?.stages.length
+              ? await resolveReviewEscalationAgentId(db, lockedIssue.companyId, executionPolicy)
+                .catch((err) => { logger.warn({ err, issueId: lockedIssue.id }, "failed to resolve the review escalation agent"); return null; })
+              : null;
+            const transition = withReviewCandidateRetryHint(lockedIssue.id, () => applyIssueExecutionPolicyTransition({
               issue: lockedIssue,
               policy: executionPolicy,
               previousPolicy: executionPolicy,
-              reviewEscalationAgentId: lockedIssue.status === "in_review" && executionPolicy?.stages.length
-                ? await resolveReviewEscalationAgentId(db, lockedIssue.companyId, executionPolicy)
-                  .catch((err) => { logger.warn({ err, issueId: lockedIssue.id }, "failed to resolve the review escalation agent"); return null; })
-                : null,
+              reviewEscalationAgentId: escalationAgentId,
               requestedStatus: sourceIssueStatus,
               requestedAssigneePatch: {},
               actor: {
@@ -12212,14 +12252,15 @@ export function issueRoutes(
               },
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
-            });
+            }));
             Object.assign(updateFields, transition.patch);
             sourceReviewSnapshot = transition.expectedReviewSnapshot;
             if (transition.workflowControlledAssignment) {
               workflowControlledAssignment = true;
             }
+            sourceExecutionFence = transition.executionFence;
             if (transition.decision) {
-              const decisionId = randomUUID();
+              const decisionId = transition.decision.id;
               const nextExecutionState = updateFields.executionState;
               if (
                 !nextExecutionState ||
@@ -12251,6 +12292,7 @@ export function issueRoutes(
           const issueUpdate = {
             ...updateFields,
             expectedReviewSnapshot: sourceReviewSnapshot,
+            expectedExecutionFence: sourceExecutionFence,
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
             ...(workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
@@ -16344,6 +16386,9 @@ export function issueRoutes(
         reviewInteractionId: requestedReviewInteractionId,
         reviewRequest,
         reviewAssessment,
+        candidateRepository,
+        documentRevisionId: candidateDocumentRevisionId,
+        reviewedCandidate,
         reopen: reopenRequested,
         resume: resumeRequested,
         interrupt: interruptRequested,
@@ -16918,9 +16963,19 @@ export function issueRoutes(
         req.body.executionPolicy !== undefined && monitorChanged,
       );
 
-      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
-        ? { patch: {} }
-        : await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, existing, {
+      // R-1: what a submit names as its candidate, resolved against this task's
+      // repositories and documents before routing.
+      const requestedTransitionStatus = typeof updateFields.status === "string" ? updateFields.status : undefined;
+      const candidateSubmission = expectedStatusVersion !== undefined ? undefined
+        : await resolveReviewCandidateSubmission(db, existing, {
+          candidateSha: reviewRequest?.candidateSha ?? null,
+          candidateRepository: candidateRepository ?? null,
+          documentRevisionId: candidateDocumentRevisionId ?? null,
+        });
+      const deferCandidateCapture = expectedStatusVersion === undefined && candidateSubmission === undefined &&
+        (requestedTransitionStatus === "in_review" || requestedTransitionStatus === "done") &&
+        Boolean(nextExecutionPolicy?.stages.length) && await sourceReviewCaptureConfigured(db, existing);
+      const transitionInput: Parameters<typeof applyIssueExecutionPolicyTransition>[0] = {
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
@@ -16938,9 +16993,13 @@ export function issueRoutes(
         actor: {
           agentId: actor.agentId ?? null,
           userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.agentId ? actor.runId ?? null : null,
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
+        ...(candidateSubmission !== undefined ? { candidateSubmission } : {}),
+        reviewedCandidate: reviewedCandidate ?? null,
+        deferCandidateCapture,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         reviewAssessment,
         // Resolved now, not only when saved: a paused or removed agent must not receive a capped review.
@@ -16950,8 +17009,19 @@ export function issueRoutes(
             .catch((err) => { logger.warn({ err, issueId: existing.id }, "failed to resolve the review escalation agent"); return null; })
           : null,
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
-      });
-      const decisionId = transition.decision ? randomUUID() : null;
+      };
+      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
+        ? { patch: {} }
+        : await applyIssueExecutionPolicyTransitionWithReviewerFallback(db, existing, transitionInput);
+      // X06: on a capture-enabled project the locked write captures the writer's
+      // HEAD and routes this submit again with it, whether or not a SHA was named.
+      const rebindReviewSubmit: ReviewSubmitRebind | undefined = expectedStatusVersion === undefined
+        ? (submission, locked) => applyIssueExecutionPolicyTransition({ ...transitionInput, issue: locked,
+          candidateSubmission: submission, deferCandidateCapture: false,
+          fallbackReviewerAgentId: transition.resolvedFallbackReviewerAgentId ?? transitionInput.fallbackReviewerAgentId }).patch
+        : undefined;
+
+      const decisionId = transition.decision?.id ?? null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;
         if (!nextExecutionState || typeof nextExecutionState !== "object") {
@@ -17642,6 +17712,9 @@ export function issueRoutes(
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         expectedReviewSnapshot: transition.expectedReviewSnapshot,
+        expectedExecutionFence: transition.executionFence,
+        rebindReviewSubmit,
+        ...(transition.candidateCaptureDeferred ? { candidateCaptureRequired: true } : {}),
         sourceReviewRequestedCandidate: reviewRequest?.candidateSha ?? null,
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
@@ -22126,7 +22199,7 @@ export function issueRoutes(
       const currentExecutionPolicy = normalizeIssueExecutionPolicy(
         currentIssue.executionPolicy ?? null,
       );
-      const shouldAutoApproveReviewComment =
+      const autoApprovalCandidate =
         currentIssue.status === "in_review" &&
         currentExecutionState?.status === "pending" &&
         actorMatchesExecutionParticipant(
@@ -22134,25 +22207,61 @@ export function issueRoutes(
           currentExecutionState.currentParticipant ?? null,
         ) &&
         isApprovalReviewComment(req.body.body);
+      // R-1: an approval comment is an echo only when it names the bound
+      // candidate. When it does not, or the review has no coverable candidate,
+      // the comment is saved as a comment and the stage stays pending; the
+      // response and the activity log say why (TL-R1-D2/OP-F4), so the
+      // reviewer is never left with a silent no-op.
+      let autoApprovalTransition: ReturnType<typeof applyIssueExecutionPolicyTransition> | null = null;
+      let reviewApprovalRefusal: { applied: false; code: string; reason: string | null; message: string; expected: unknown } | null = null;
+      if (autoApprovalCandidate) {
+        try {
+          const commentEcho = reviewedCandidateNamedInComment(currentExecutionState, req.body.body);
+          // R12-2: whoever the actor is, an approval comment applies only if it
+          // names the bound candidate. (A human PATCH may still omit the echo
+          // for a server-captured or document candidate, OP-F9.)
+          const boundCandidate = currentExecutionState?.candidate;
+          if (boundCandidate && !commentEcho) {
+            throw unprocessable("An approval comment applies only if it names the bound full SHA or document revision ID.", {
+              code: REVIEW_CANDIDATE_CODES.echoRequired,
+              expected: boundCandidate.kind === "git_commit" ? { sha: boundCandidate.sha } : { documentRevisionId: boundCandidate.documentRevisionId },
+            });
+          }
+          autoApprovalTransition = applyIssueExecutionPolicyTransition({
+            issue: currentIssue,
+            policy: currentExecutionPolicy,
+            requestedStatus: "done",
+            requestedAssigneePatch: {},
+            actor: {
+              agentId: actor.agentId ?? null,
+              userId: actor.actorType === "user" ? actor.actorId : null,
+              runId: actor.agentId ? actor.runId ?? null : null,
+            },
+            commentBody: req.body.body,
+            reviewedCandidate: commentEcho,
+          });
+        } catch (error) {
+          const details = error instanceof HttpError ? (error.details ?? {}) as { code?: unknown; reason?: unknown; expected?: unknown } : null;
+          if (!details || !CANDIDATE_REFUSAL_CODES.has(details.code)) throw error;
+          reviewApprovalRefusal = {
+            applied: false,
+            code: details.code as string,
+            reason: typeof details.reason === "string" ? details.reason : null,
+            message: `${(error as HttpError).message} The comment was saved; the review stage is still pending.`,
+            expected: details.expected ?? null,
+          };
+        }
+      }
+      const shouldAutoApproveReviewComment = autoApprovalTransition !== null;
 
       // Persist the comment and the auto-approval state transition atomically when both apply.
       // Without a single transaction, a 422 (or any error) thrown by the status update after the
       // comment is inserted would leave an orphan comment without the corresponding state change.
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
-      if (shouldAutoApproveReviewComment) {
-        const transition = applyIssueExecutionPolicyTransition({
-          issue: currentIssue,
-          policy: currentExecutionPolicy,
-          requestedStatus: "done",
-          requestedAssigneePatch: {},
-          actor: {
-            agentId: actor.agentId ?? null,
-            userId: actor.actorType === "user" ? actor.actorId : null,
-          },
-          commentBody: req.body.body,
-        });
-        const decisionId = transition.decision ? randomUUID() : null;
+      if (autoApprovalTransition) {
+        const transition = autoApprovalTransition;
+        const decisionId = transition.decision?.id ?? null;
         if (decisionId) {
           const nextExecutionState = transition.patch.executionState;
           if (!nextExecutionState || typeof nextExecutionState !== "object") {
@@ -22170,6 +22279,7 @@ export function issueRoutes(
         const updatePatch = {
           ...transition.patch,
           expectedReviewSnapshot: transition.expectedReviewSnapshot,
+          expectedExecutionFence: transition.executionFence,
           status:
             typeof transition.patch.status === "string"
               ? transition.patch.status
@@ -22914,6 +23024,24 @@ export function issueRoutes(
       }
       // The swarm marker comes from the request record committed with the comment.
       const [response] = await swarmMarkersPromise;
+      if (reviewApprovalRefusal) {
+        await logActivity(db, {
+          companyId: currentIssue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.review_approval_not_applied",
+          entityType: "issue",
+          entityId: currentIssue.id,
+          issueId: currentIssue.id,
+          details: { commentId: comment.id, stageId: currentExecutionState?.currentStageId ?? null,
+            code: reviewApprovalRefusal.code, reason: reviewApprovalRefusal.reason, expected: reviewApprovalRefusal.expected },
+        }).catch((err) => logger.warn({ err, issueId: currentIssue.id }, "failed to record a refused comment approval"));
+        res.status(201).json({ ...response, reviewApproval: reviewApprovalRefusal });
+        return;
+      }
       res.status(201).json(response);
     },
   );
