@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+# The run key is handled below; never let `bash -x` (or an inherited xtrace) print it.
+set +x
 
 usage() {
   cat <<'EOF'
@@ -89,6 +91,39 @@ detect_content_type() {
   esac
 }
 
+# The run key never goes in a command-line argument: it is written to curl's
+# stdin as a config line (printf is a shell builtin, so it is not in any argv).
+paperclip_auth_config() {
+  case "${PAPERCLIP_API_KEY:-}" in
+    ""|*[!A-Za-z0-9._~+/=-]*)
+      printf 'Missing or invalid PAPERCLIP_API_KEY.\n' >&2
+      return 1
+      ;;
+  esac
+  # Ignore SIGPIPE so a curl that exits early cannot change the pipeline status.
+  (trap '' PIPE; printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" 2>/dev/null) || true
+}
+
+# Mask the run key and any bearer value in text read from stdin. The scheme and
+# its token may be separated by nothing at all once control characters are gone.
+mask_secrets() {
+  local text
+  text="$(cat)"
+  if [[ -n "${PAPERCLIP_API_KEY:-}" ]]; then
+    text="${text//"$PAPERCLIP_API_KEY"/***}"
+  fi
+  sed -E 's/([Bb]earer)[[:space:]]*[A-Za-z0-9._~+\/=-]+/\1 ***/g' <<<"$text"
+}
+
+# Print the API's error message (not the raw response body) from a response
+# file: the "error" or "message" string, masked, control characters removed,
+# at most 300 characters (control characters removed first, then masked, then cut, so neither a control
+# character inside the key nor the cut can hide it from the mask). Prints nothing when the body is not a JSON error.
+api_error_message() {
+  jq -r '(.error // .message // empty) | if type == "string" then . else tojson end' "$1" 2>/dev/null |
+    tr -d '\000-\037\177' | mask_secrets | head -c 300 || true
+}
+
 sha256_file() {
   local path="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -124,6 +159,14 @@ helper_response_file() {
   (umask 077; mkdir -p "$directory" && mktemp "$directory/response.XXXXXX")
 }
 
+# Print only the API's error message from a response file, masked, never the raw body.
+print_api_error() {
+  local message
+  message="$(api_error_message "$1")"
+  [[ -n "$message" ]] && printf 'API error: %s\n' "$message" >&2
+  return 0
+}
+
 request_json() {
   local method="$1"
   local url="$2"
@@ -134,26 +177,23 @@ request_json() {
   response_file="$(helper_response_file)"
   if [[ -n "$body" ]]; then
     status_code="$(
-      curl -sS -X "$method" -w '%{http_code}' -o "$response_file" \
+      paperclip_auth_config | curl -q -sS -K - -X "$method" -w '%{http_code}' -o "$response_file" \
         "$url" \
-        -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
         -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
         -H 'Content-Type: application/json' \
         --data-binary "$body"
     )"
   else
     status_code="$(
-      curl -sS -X "$method" -w '%{http_code}' -o "$response_file" \
+      paperclip_auth_config | curl -q -sS -K - -X "$method" -w '%{http_code}' -o "$response_file" \
         "$url" \
-        -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
         -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID"
     )"
   fi
 
   if [[ "$status_code" -lt 200 || "$status_code" -ge 300 ]]; then
-    printf 'Request failed (%s): %s\n' "$status_code" "$url" >&2
-    cat "$response_file" >&2
-    printf '\n' >&2
+    printf 'Request failed (HTTP %s): %s\n' "$status_code" "$url" >&2
+    print_api_error "$response_file"
     rm -f "$response_file"
     exit 1
   fi
@@ -176,9 +216,8 @@ upload_file() {
   escaped_path="${escaped_path//\"/\\\"}"
   response_file="$(helper_response_file)"
   status_code="$(
-    curl -sS -X POST -w '%{http_code}' -o "$response_file" \
+    paperclip_auth_config | curl -q -sS -K - -X POST -w '%{http_code}' -o "$response_file" \
       "$url" \
-      -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
       -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
       -F "file=@\"${escaped_path}\";type=${content_type}"
   )" || curl_status=$?
@@ -189,9 +228,8 @@ upload_file() {
   fi
 
   if [[ "$status_code" -lt 200 || "$status_code" -ge 300 ]]; then
-    printf 'Upload failed (%s): %s\n' "$status_code" "$url" >&2
-    cat "$response_file" >&2
-    printf '\n' >&2
+    printf 'Upload failed (HTTP %s): %s\n' "$status_code" "$url" >&2
+    print_api_error "$response_file"
     # The bridge uses a structured 409 outcome after a possibly committed
     # mutation. Keep the marker so the next invocation reconciles by listing.
     if [[ "$status_code" == "409" ]] && jq -e '.outcome == "indeterminate"' "$response_file" >/dev/null 2>&1; then
@@ -413,6 +451,7 @@ if [[ -z "${PAPERCLIP_API_URL:-}" || -z "${PAPERCLIP_API_KEY:-}" || -z "${PAPERC
   printf 'Missing PAPERCLIP_API_URL, PAPERCLIP_API_KEY, or PAPERCLIP_RUN_ID.\n' >&2
   exit 1
 fi
+paperclip_auth_config >/dev/null || exit 1
 
 if [[ -z "$issue_id" || -z "$company_id" ]]; then
   printf 'Missing issue or company id. Pass --issue-id/--company-id or set PAPERCLIP_TASK_ID/PAPERCLIP_COMPANY_ID.\n' >&2
@@ -497,7 +536,6 @@ content_path="$(jq -r '.contentPath // empty' <<<"$attachment")"
 download_path="$(jq -r '.downloadPath // (if .contentPath then (.contentPath + "?download=1") else "" end)' <<<"$attachment")"
 if [[ -z "$attachment_id" || -z "$content_path" || -z "$download_path" ]]; then
   printf 'Upload response did not include attachment path metadata.\n' >&2
-  printf '%s\n' "$attachment" >&2
   exit 1
 fi
 rm -f "$unknown_upload_marker"

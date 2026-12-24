@@ -62,6 +62,9 @@ For `workspaces_overview`, omit `scopeId` from the read query and send it as `nu
 
 Complete project-slot write example:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```sh
 COMPANY_ID="<company-id>"
 PROJECT_ID="<project-id>"
@@ -88,12 +91,8 @@ jq -n \
     baseRevisionId: (if $baseRevisionId == "" then null else $baseRevisionId end),
     generationIssueId: $generationIssueId,
     model: $model
-  }' |
-curl -sS -X PUT \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  "$PAPERCLIP_API_URL/api/companies/$COMPANY_ID/summary-slots/project/header" \
-  --data-binary @-
+  }' > "$BODY_FILE"
+paperclip_api PUT "$PAPERCLIP_API_URL/api/companies/$COMPANY_ID/summary-slots/project/header" "$BODY_FILE"
 ```
 
 ## Procedure

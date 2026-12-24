@@ -51,42 +51,39 @@ workspace root; do not use host-local absolute paths in `resourceRef`.
 
 Create the work product with:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```bash
-curl -sS -X POST \
-  "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/work-products" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -H "Content-Type: application/json" \
-  --data-binary @workspace-file-work-product.json
+paperclip_api POST "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/work-products" "workspace-file-work-product.json"
 ```
 
 If the helper is unavailable, use the Paperclip API directly:
 
 ```bash
-curl -sS -X POST \
-  "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues/$PAPERCLIP_TASK_ID/attachments" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -F 'file=@"path/to/output.webm";type=video/webm'
+( set +x   # tracing off before the key is expanded
+  case "$PAPERCLIP_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key"; exit 2;; esac
+  printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" | curl -q -sS --max-redirs 0 -K - -X POST \
+    "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues/$PAPERCLIP_TASK_ID/attachments" \
+    -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
+    -F 'file=@"path/to/output.webm";type=video/webm' )
 ```
 
 Then create a work product when the file is the deliverable. The server canonicalizes attachment-backed artifact metadata from the `attachmentId`:
 
 ```bash
-curl -sS -X POST \
-  "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/work-products" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -H "Content-Type: application/json" \
-  --data-binary '{
-    "type": "artifact",
-    "provider": "paperclip",
-    "title": "Walkthrough render",
-    "status": "ready_for_review",
-    "reviewState": "needs_board_review",
-    "isPrimary": true,
-    "metadata": { "attachmentId": "<uploaded-attachment-id>" }
-  }'
+cat > "$BODY_FILE" <<'JSON'
+{
+  "type": "artifact",
+  "provider": "paperclip",
+  "title": "Walkthrough render",
+  "status": "ready_for_review",
+  "reviewState": "needs_board_review",
+  "isPrimary": true,
+  "metadata": { "attachmentId": "<uploaded-attachment-id>" }
+}
+JSON
+paperclip_api POST "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/work-products" "$BODY_FILE"
 ```
 
 In your final issue comment, link the uploaded attachment or work product and

@@ -43,7 +43,22 @@ Voices:
 
 Talking to Paperclip from the studio:
 - The Paperclip MCP tools are not available on this box, and that's expected. Use the REST API with curl instead. It is relayed for you:
-  `curl -sS -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "Content-Type: application/json" "$PAPERCLIP_API_URL/api/..."`
+  `paperclip_api METHOD "$PAPERCLIP_API_URL/api/..." [BODY_FILE]` (a JSON body goes in a file, for example from a heredoc). Each command may start in a fresh shell, so put this helper at the start of every command that uses it, or save it once to a file outside the repository (it holds no key) and source that file. It sends the key to curl on stdin and prints a response body only for a 2xx status; on failure it prints only `HTTP <status>` or `error: <class>`. Never put the key in a command-line argument.
+
+  ```bash
+  paperclip_api() { # usage: paperclip_api METHOD URL [BODY_FILE]
+    ( set +x
+      case "$PAPERCLIP_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key"; exit 2;; esac
+      out=$(mktemp) || { echo "error: no temp file"; exit 3; }
+      m="$1"; u="$2"; f="$3"
+      set -- -q -sS --max-redirs 0 -m 30 -K - -X "$m" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -o "$out" -w '%{http_code}'
+      [ -n "$f" ] && set -- "$@" -H "Content-Type: application/json" --data-binary @"$f"
+      code=$(printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" | curl "$@" "$u" 2>/dev/null); rc=$?
+      st=0
+      case "$rc:$code" in 0:2??) cat "$out";; 0:*) echo "HTTP $code"; st=1;; *) echo "error: curl exit $rc"; st=1;; esac
+      rm -f "$out"; exit $st )
+  }
+  ```
 - Use it to read your task (`GET /api/issues/$PAPERCLIP_TASK_ID` and `/comments`), comment (`POST /api/issues/<id>/comments` with `{"body": "..."}`), update status (`PATCH /api/issues/<id>` with `{"status": "..."}`) and create tasks (`POST /api/companies/$PAPERCLIP_COMPANY_ID/issues`).
 - **Creating a sub-task** (the only way that works from the studio; `/api/issues/<id>/children` is refused with 403, so do not use it):
   1. `POST /api/companies/$PAPERCLIP_COMPANY_ID/issues` with `{"parentId": "$PAPERCLIP_TASK_ID", "title": "...", "description": "...", "assigneeAgentId": "<id>", "status": "todo"}`. Keep the returned `id`.

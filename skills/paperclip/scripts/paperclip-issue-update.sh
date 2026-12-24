@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+# The run key is handled below; never let `bash -x` (or an inherited xtrace) print it.
+set +x
 
 usage() {
   cat <<'EOF'
@@ -24,6 +26,39 @@ Examples:
   - Fixed the issue update helper
   MD
 EOF
+}
+
+# The run key never goes in a command-line argument: it is written to curl's
+# stdin as a config line (printf is a shell builtin, so it is not in any argv).
+paperclip_auth_config() {
+  case "${PAPERCLIP_API_KEY:-}" in
+    ""|*[!A-Za-z0-9._~+/=-]*)
+      printf 'Missing or invalid PAPERCLIP_API_KEY.\n' >&2
+      return 1
+      ;;
+  esac
+  # Ignore SIGPIPE so a curl that exits early cannot change the pipeline status.
+  (trap '' PIPE; printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" 2>/dev/null) || true
+}
+
+# Mask the run key and any bearer value in text read from stdin. The scheme and
+# its token may be separated by nothing at all once control characters are gone.
+mask_secrets() {
+  local text
+  text="$(cat)"
+  if [[ -n "${PAPERCLIP_API_KEY:-}" ]]; then
+    text="${text//"$PAPERCLIP_API_KEY"/***}"
+  fi
+  sed -E 's/([Bb]earer)[[:space:]]*[A-Za-z0-9._~+\/=-]+/\1 ***/g' <<<"$text"
+}
+
+# Print the API's error message (not the raw response body) from a response
+# file: the "error" or "message" string, masked, control characters removed,
+# at most 300 characters (control characters removed first, then masked, then cut, so neither a control
+# character inside the key nor the cut can hide it from the mask). Prints nothing when the body is not a JSON error.
+api_error_message() {
+  jq -r '(.error // .message // empty) | if type == "string" then . else tojson end' "$1" 2>/dev/null |
+    tr -d '\000-\037\177' | mask_secrets | head -c 300 || true
 }
 
 require_command() {
@@ -92,6 +127,18 @@ payload="$(
     '
 )"
 
+# Print only the API's error message, masked, never the raw response body.
+print_api_error() {
+  local raw="$1" file message
+  [[ -n "$raw" ]] || return 0
+  file="$(mktemp)"
+  printf '%s' "$raw" >"$file"
+  message="$(api_error_message "$file")"
+  rm -f "$file"
+  [[ -n "$message" ]] && printf 'API error: %s\n' "$message" >&2
+  return 0
+}
+
 if [[ "$dry_run" == "1" ]]; then
   printf '%s\n' "$payload"
   exit 0
@@ -101,6 +148,8 @@ if [[ -z "${PAPERCLIP_API_URL:-}" || -z "${PAPERCLIP_API_KEY:-}" || -z "${PAPERC
   printf 'Missing PAPERCLIP_API_URL, PAPERCLIP_API_KEY, or PAPERCLIP_RUN_ID.\n' >&2
   exit 1
 fi
+
+paperclip_auth_config >/dev/null || exit 1
 
 # A successful PATCH always returns the updated issue JSON. An empty body or a
 # connection-level failure means the write did NOT land, even when a pipeline
@@ -114,9 +163,8 @@ while :; do
   body=""
   set +e
   response="$(
-    curl -sS -m 30 -X PATCH \
+    paperclip_auth_config | curl -q -sS -m 30 -K - -X PATCH \
       "$PAPERCLIP_API_URL/api/issues/$issue_id" \
-      -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
       -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
       -H 'Content-Type: application/json' \
       --data-binary "$payload" \
@@ -139,7 +187,6 @@ while :; do
       returned_status="$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)"
       if [[ "$returned_status" != "$status" ]]; then
         printf 'Issue update FAILED: server echoed status %s instead of requested %s.\n' "${returned_status:-<none>}" "$status" >&2
-        printf '%s\n' "$body" >&2
         exit 1
       fi
     fi
@@ -150,13 +197,13 @@ while :; do
   # 4xx (other than 429) is a definitive rejection; retrying cannot change it.
   if [[ "$curl_exit" -eq 0 && "$http_code" == 4* && "$http_code" != "429" ]]; then
     printf 'Issue update rejected (HTTP %s).\n' "$http_code" >&2
-    [[ -n "$body" ]] && printf '%s\n' "$body" >&2
+    print_api_error "$body"
     exit 1
   fi
 
   if (( attempt >= max_attempts )); then
     printf 'Issue update FAILED after %d attempts (curl exit %s, HTTP %s). The status/comment was NOT saved — report this write as failed, do not assume it landed.\n' "$max_attempts" "$curl_exit" "${http_code:-000}" >&2
-    [[ -n "$body" ]] && printf '%s\n' "$body" >&2
+    print_api_error "$body"
     exit 1
   fi
 
