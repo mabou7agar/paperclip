@@ -48,6 +48,23 @@ export type AcpxProcessIdentitySink = {
 export interface ChildStderrState {
   logPath: string | null;
   pendingLiveLine: string;
+  /**
+   * The current run's output protector. Child stderr is masked through it before it
+   * reaches the log file or the server's stderr. A warm runtime keeps this state
+   * across runs, so each run replaces the protector.
+   */
+  protect?: ChildStderrProtector;
+}
+
+/**
+ * Masks child stderr as one delta stream for the protector's whole life. `release`
+ * writes the text held back now (failing closed), remembers it, and on the next
+ * `push` re-sanitizes it together with the new chunk, so a key split across a
+ * release is still masked and nothing is written twice.
+ */
+export interface ChildStderrProtector {
+  push(chunk: string): string;
+  release(): string;
 }
 
 /**
