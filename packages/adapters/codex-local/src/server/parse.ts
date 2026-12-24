@@ -34,12 +34,30 @@ export type CodexAuthRefreshFailureClass =
   | "refresh_token_expired"
   | "refresh_token_invalidated";
 
-export function parseCodexJsonl(stdout: string) {
-  return createCodexJsonlParser()(stdout);
+export function parseCodexJsonl(stdout: string, baseline?: CodexUsageBaseline) {
+  return createCodexJsonlParser(baseline)(stdout);
 }
 
+/** A Codex session's running token total, with cached input included in input. */
+export interface CodexSessionTotal {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}
+
+/**
+ * Codex reports `turn.completed.usage` as the session's running total. A run's
+ * own usage is that total minus the total when the run started: zero for a
+ * fresh session, the session file's last total for a resumed one, and `null`
+ * when a resumed session's starting total cannot be trusted (usage is then
+ * reported incomplete, never as the full total).
+ */
+export type CodexUsageBaseline = CodexSessionTotal | null;
+
+export const CODEX_FRESH_SESSION_BASELINE: CodexSessionTotal = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+
 /** Consume complete JSONL records once, retaining protocol accounting state. */
-export function createCodexJsonlParser() {
+export function createCodexJsonlParser(baseline: CodexUsageBaseline = CODEX_FRESH_SESSION_BASELINE) {
   let sessionId: string | null = null;
   let finalMessage: string | null = null;
   let errorMessage: string | null = null;
@@ -71,10 +89,19 @@ export function createCodexJsonlParser() {
         usageComplete = validCount(reported.input_tokens) && validCount(reported.output_tokens)
           && validCount(cached) && cached <= reported.input_tokens;
         if (usageComplete) {
-          usage.inputTokens = reported.input_tokens as number;
-          usage.cachedInputTokens = cached as number;
-          usage.outputTokens = reported.output_tokens as number;
-          usageReported = true;
+          const input = (reported.input_tokens as number) - (baseline?.inputTokens ?? 0);
+          const cachedDelta = (cached as number) - (baseline?.cachedInputTokens ?? 0);
+          const output = (reported.output_tokens as number) - (baseline?.outputTokens ?? 0);
+          // No trustworthy starting total, or the session total went down: the
+          // run's own usage is unknown. Never report the whole session total.
+          if (!baseline || input < 0 || cachedDelta < 0 || output < 0 || cachedDelta > input) {
+            usageComplete = false;
+          } else {
+            usage.inputTokens = input;
+            usage.cachedInputTokens = cachedDelta;
+            usage.outputTokens = output;
+            usageReported = true;
+          }
         }
       }
       if (type === "turn.started") usageComplete = false;
@@ -110,10 +137,10 @@ export function createCodexJsonlParser() {
       summary: finalMessage?.trim() ?? "",
       // Codex includes cache hits in input_tokens; Paperclip stores them separately.
       usage: { ...usage, inputTokens: Math.max(0, usage.inputTokens - usage.cachedInputTokens) },
-      // `turn.completed` reports the Codex thread's running totals, which keep
-      // growing across resumed runs. Paperclip subtracts the previous run of the
-      // same session (resolveNormalizedUsageForSession), so declare them as such.
-      usageBasis: "session_cumulative" as const,
+      // `usage` is already this run's own tokens: the session total minus its
+      // starting baseline (codex-usage-cumulative-v1). It must stay per_run, or
+      // resolveNormalizedUsageForSession would subtract the previous run again.
+      usageBasis: "per_run" as const,
       errorMessage,
       sawProtocolEvent,
       sawProtocolTerminalEvent,

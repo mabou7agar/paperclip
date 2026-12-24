@@ -1,19 +1,16 @@
-diff --git a/package.json b/package.json
---- a/package.json
-+++ b/package.json
-@@ -65,7 +65,7 @@
-   },
-   "dependencies": {
-     "@agentclientprotocol/sdk": "^1.3.0",
--    "@openai/codex": "^0.148.0",
-+    "@openai/codex": "0.177.4",
-     "diff": "^9.0.0",
-     "open": "^11.0.0",
-     "vscode-jsonrpc": "^9.0.1",
 diff --git a/dist/index.js b/dist/index.js
+index eb58d3e3f2dbe774e1ed5f158cc3c9a4b46f4c5d..ca4008f5723cb2cc318d81d28d57829c12b74c67 100755
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -25341,7 +25341,7 @@
+@@ -24602,6 +24602,7 @@ ${event.stdin}
+     this.sessionState.lastTokenUsage = toTokenCount(params.tokenUsage.last);
+     this.sessionState.totalTokenUsage = toTokenCount(params.tokenUsage.total);
+     this.sessionState.modelContextWindow = params.tokenUsage.modelContextWindow;
++    paperclipRecordPromptUsage(this.sessionState, params.turnId);
+   }
+   createUsageUpdate(params) {
+     this.handleTokenUsageUpdated(params);
+@@ -25341,7 +25342,7 @@ var CodexElicitationHandler = class {
    async handleElicitation(params) {
      try {
        const context = this.createMcpElicitationContext(params);
@@ -22,7 +19,7 @@ diff --git a/dist/index.js b/dist/index.js
          const response2 = await this.connection.request(
            methods.client.elicitation.create,
            this.buildElicitationRequest(params, context),
-@@ -25563,7 +25563,7 @@
+@@ -25563,9 +25564,9 @@ var CodexElicitationHandler = class {
              toolCall: {
                toolCallId: context.correlatedCallId,
                kind: "execute",
@@ -32,7 +29,11 @@ diff --git a/dist/index.js b/dist/index.js
                // content: [messageContent],   — omitted: already rendered via item/started
 -              // rawInput: { ... }            — omitted: same reason
              },
-@@ -26988,4 +26988,18 @@
+             _meta: { is_mcp_tool_approval: true },
+             options
+@@ -26986,6 +26987,49 @@ var DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+ var SUPPORTED_GATEWAY_PROTOCOLS = {
+   openai: "responses"
  };
 +function paperclipBaseInstructions(request) {
 +  if (process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT !== "1" && process.env.PAPERCLIP_RUNNER_HOME_MODE !== "preconfigured") return void 0;
@@ -48,10 +49,39 @@ diff --git a/dist/index.js b/dist/index.js
 +  if (sandboxPolicy.type !== "workspaceWrite" || !["true", "false"].includes(networkAccess)) return sandboxPolicy;
 +  return { ...sandboxPolicy, networkAccess: networkAccess === "true" && process.env.PAPERCLIP_RUNNER_NETWORK_ACCESS !== "disabled" };
 +}
++// paperclip:prompt-usage-begin
++function paperclipUsageDelta(total, base) {
++  const delta = {
++    totalTokens: total.totalTokens - base.totalTokens,
++    inputTokens: total.inputTokens - base.inputTokens,
++    cachedInputTokens: total.cachedInputTokens - base.cachedInputTokens,
++    outputTokens: total.outputTokens - base.outputTokens,
++    reasoningOutputTokens: total.reasoningOutputTokens - base.reasoningOutputTokens
++  };
++  return Object.values(delta).every((value) => Number.isFinite(value) && value >= 0) ? delta : null;
++}
++function paperclipBeginPromptUsage(sessionState) {
++  sessionState.paperclipPromptBaseline = sessionState.paperclipAcceptedTotal ?? null;
++  sessionState.paperclipPromptUsage = null;
++  sessionState.paperclipPromptUsageActive = true;
++}
++function paperclipRecordPromptUsage(sessionState, turnId) {
++  const total = sessionState.totalTokenUsage;
++  if (!total || (typeof turnId === "string" && turnId !== sessionState.currentTurnId)) return;
++  if (sessionState.paperclipPromptUsageActive) {
++    if (sessionState.paperclipPromptBaseline == null) {
++      const first = paperclipUsageDelta(total, sessionState.lastTokenUsage);
++      if (first != null) sessionState.paperclipPromptBaseline = first;
++    }
++    if (sessionState.paperclipPromptBaseline != null) sessionState.paperclipPromptUsage = paperclipUsageDelta(total, sessionState.paperclipPromptBaseline);
++  }
++  sessionState.paperclipAcceptedTotal = total;
++}
++// paperclip:prompt-usage-end
  var CodexAcpClient = class {
    codexClient;
    config;
-@@ -27288,6 +27297,7 @@
+@@ -27288,6 +27332,7 @@ var CodexAcpClient = class {
      const response = await this.codexClient.threadResume({
        config: await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []),
        cwd: request.cwd,
@@ -59,7 +89,7 @@ diff --git a/dist/index.js b/dist/index.js
        modelProvider: await this.getResumeModelProvider(),
        threadId: request.sessionId
      });
-@@ -27310,6 +27320,7 @@
+@@ -27310,6 +27355,7 @@ var CodexAcpClient = class {
      const response = await this.codexClient.threadResume({
        config: await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []),
        cwd: request.cwd,
@@ -67,14 +97,16 @@ diff --git a/dist/index.js b/dist/index.js
        modelProvider: await this.getResumeModelProvider(),
        threadId: request.sessionId
      });
-@@ -27337,5 +27348,6 @@
+@@ -27337,6 +27383,7 @@ var CodexAcpClient = class {
      const response = await this.codexClient.threadStart({
        config: await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers),
        modelProvider: this.getModelProvider(),
 +      baseInstructions: paperclipBaseInstructions(request),
        cwd: request.cwd
      });
-@@ -27437,5 +27449,12 @@
+     const codexModels = await this.fetchAvailableModels();
+@@ -27436,6 +27483,13 @@ var CodexAcpClient = class {
+     });
      const mergedConfig = {
        ...mergeGatewayConfig(this.config, this.gatewayConfig),
 +      ...(process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT === "1" ? {
@@ -87,7 +119,7 @@ diff --git a/dist/index.js b/dist/index.js
        projects: Object.fromEntries(sessionRoots.map((root) => [root, {
          trust_level: "trusted"
        }]))
-@@ -27449,7 +27468,7 @@
+@@ -27449,7 +27503,7 @@ var CodexAcpClient = class {
        server: mcp
      }));
      let serversToConfigure = requestedServers;
@@ -96,8 +128,7 @@ diff --git a/dist/index.js b/dist/index.js
        const existingNames = await this.getConfigMcpServerNames(projectPath);
        serversToConfigure = requestedServers.filter((mcp) => !existingNames.has(mcp.name));
      }
-@@ -27483,14 +27502,15 @@
-   async refreshSkills(cwd, additionalRoots) {
+@@ -27484,13 +27538,14 @@ var CodexAcpClient = class {
      if (!cwd) {
        return;
      }
@@ -114,7 +145,7 @@ diff --git a/dist/index.js b/dist/index.js
        forceReload: true
      });
    }
-@@ -27600,7 +27624,7 @@
+@@ -27599,7 +27654,7 @@ var CodexAcpClient = class {
        threadId: request.sessionId,
        input,
        approvalPolicy: agentMode.approvalPolicy,
@@ -123,7 +154,7 @@ diff --git a/dist/index.js b/dist/index.js
        summary: disableSummary ? "none" : "auto",
        effort,
        model: modelId.model,
-@@ -30595,6 +30614,9 @@
+@@ -30613,6 +30668,9 @@ var CodexAcpServer = class _CodexAcpServer {
                updatedGoal
              );
            }
@@ -133,3 +164,60 @@ diff --git a/dist/index.js b/dist/index.js
          } else if (methodRequest.params.action === "pause") {
            const goal = await this.runWithProcessCheck(() => this.codexAcpClient.setGoalStatus(sessionState.sessionId, "paused"));
            if (this.goalPublishIsCurrent(sessionState, sessionGeneration)) {
+@@ -32148,6 +32206,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+     let recoverableSessionFailure = sessionState.sessionFailure;
+     sessionState.currentTurnId = null;
+     sessionState.lastTokenUsage = null;
++    paperclipBeginPromptUsage(sessionState);
+     const activePrompt = this.trackActivePrompt(params.sessionId);
+     let pendingTurnStart = null;
+     const ensurePendingTurnStart = () => {
+@@ -32281,7 +32340,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+         await clearRecoveredSessionFailure(eventHandler);
+         return {
+           stopReason: "end_turn",
+-          usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++          usage: this.buildPromptUsage(sessionState.paperclipPromptUsage ?? null),
+           _meta: this.buildQuotaMeta(sessionState)
+         };
+       }
+@@ -32455,7 +32514,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+       );
+       return {
+         stopReason: "end_turn",
+-        usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++        usage: this.buildPromptUsage(sessionState.paperclipPromptUsage ?? null),
+         _meta: this.buildQuotaMeta(sessionState)
+       };
+     } catch (err) {
+@@ -32560,7 +32619,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+   cancelledPromptResponse(sessionState) {
+     return {
+       stopReason: "cancelled",
+-      usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++      usage: this.buildPromptUsage(sessionState.paperclipPromptUsage ?? null),
+       _meta: this.buildQuotaMeta(sessionState)
+     };
+   }
+@@ -32571,7 +32630,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+     }
+     return {
+       stopReason: "end_turn",
+-      usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++      usage: this.buildPromptUsage(sessionState.paperclipPromptUsage ?? null),
+       _meta: {
+         ...this.buildQuotaMeta(sessionState),
+         ...failureMeta
+diff --git a/package.json b/package.json
+index f1c17b0671f927430cb0c3faded6ed71149270bb..b78882f3dc99020817fe91081400bbf6b930d089 100644
+--- a/package.json
++++ b/package.json
+@@ -65,7 +65,7 @@
+   },
+   "dependencies": {
+     "@agentclientprotocol/sdk": "^1.3.0",
+-    "@openai/codex": "^0.148.0",
++    "@openai/codex": "0.177.4",
+     "diff": "^9.0.0",
+     "open": "^11.0.0",
+     "vscode-jsonrpc": "^9.0.1",

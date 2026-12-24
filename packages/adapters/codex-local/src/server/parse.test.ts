@@ -7,6 +7,7 @@ import {
   isCodexTransientUpstreamError,
   isCodexUnknownSessionError,
   parseCodexJsonl,
+  createCodexJsonlParser,
 } from "./parse.js";
 
 describe("parseCodexJsonl", () => {
@@ -45,7 +46,7 @@ describe("parseCodexJsonl", () => {
         cachedInputTokens: 2,
         outputTokens: 4,
       },
-      usageBasis: "session_cumulative",
+      usageBasis: "per_run",
       errorMessage: "resume failed",
       sawProtocolEvent: true,
       sawProtocolTerminalEvent: true,
@@ -83,7 +84,7 @@ describe("parseCodexJsonl", () => {
         cachedInputTokens: 2,
         outputTokens: 4,
       },
-      usageBasis: "session_cumulative",
+      usageBasis: "per_run",
       errorMessage: null,
       sawProtocolEvent: true,
       sawProtocolTerminalEvent: true,
@@ -363,5 +364,43 @@ describe("isCodexTransientUpstreamError", () => {
         ].join("\n"),
       }),
     ).toBe(false);
+  });
+});
+
+describe("per-run usage from the session's running total (codex-usage-cumulative-v1)", () => {
+  const done = (input: number, cached: number, output: number) =>
+    JSON.stringify({ type: "turn.completed", usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } });
+
+  it("a fresh session starts at zero", () => {
+    expect(parseCodexJsonl(done(100, 40, 10))).toMatchObject({
+      usageReported: true, usageComplete: true, usage: { inputTokens: 60, cachedInputTokens: 40, outputTokens: 10 },
+    });
+  });
+
+  it("a resumed run reports only its own tokens, twice in a row", () => {
+    const first = parseCodexJsonl(done(1100, 400, 60), { inputTokens: 1000, cachedInputTokens: 380, outputTokens: 50 });
+    expect(first.usage).toEqual({ inputTokens: 80, cachedInputTokens: 20, outputTokens: 10 });
+    const second = parseCodexJsonl(done(1700, 900, 90), { inputTokens: 1100, cachedInputTokens: 400, outputTokens: 60 });
+    expect(second.usage).toEqual({ inputTokens: 100, cachedInputTokens: 500, outputTokens: 30 });
+    expect(second).toMatchObject({ usageReported: true, usageComplete: true, usageBasis: "per_run" });
+  });
+
+  it("a missing starting total reports usage as incomplete, never the whole session total", () => {
+    expect(parseCodexJsonl(done(1100, 400, 60), null)).toMatchObject({ usageReported: false, usageComplete: false });
+  });
+
+  it.each([
+    { inputTokens: 2000, cachedInputTokens: 0, outputTokens: 0 },
+    { inputTokens: 0, cachedInputTokens: 500, outputTokens: 0 },
+    { inputTokens: 0, cachedInputTokens: 0, outputTokens: 100 },
+  ])("a session total that went down reports usage as incomplete: %j", (baseline) => {
+    expect(parseCodexJsonl(done(1100, 400, 60), baseline)).toMatchObject({ usageReported: false, usageComplete: false });
+  });
+
+  it("the checkpoint parser and the final parse agree", () => {
+    const stdout = [JSON.stringify({ type: "turn.started" }), done(1100, 400, 60)].join("\n") + "\n";
+    const baseline = { inputTokens: 1000, cachedInputTokens: 380, outputTokens: 50 };
+    const checkpoint = createCodexJsonlParser(baseline)(stdout);
+    expect(checkpoint.usage).toEqual(parseCodexJsonl(stdout, baseline).usage);
   });
 });
