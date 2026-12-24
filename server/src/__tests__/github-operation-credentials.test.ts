@@ -618,6 +618,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         {},
       );
     });
+    it("uses the owner's standing delegation for an ownerless company_default run", async () => {
+      const input = await seed();
+      const personal = await grant(input, "A");
+      await db
+        .update(runIdentityContexts)
+        .set({ cause: "company_default" })
+        .where(eq(runIdentityContexts.runId, input.runId));
+      await db.insert(connectionGrantDelegations).values({
+        companyId: input.companyId, grantId: personal.id, agentId: input.agentId, createdByUserId: "A",
+      });
+      const resolved = await resolveGitHubOperationCredentials(db, input);
+      expect(resolved).toMatchObject({ status: "available", grantId: personal.id });
+      expect(Object.keys(resolved.env).length).toBeGreaterThan(0);
+    });
     it.each([false, true])(
       "withholds sponsor and dedicated credentials from every low-trust policy source (dedicated=%s)",
       async (dedicated) => {

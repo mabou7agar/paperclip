@@ -676,7 +676,10 @@ async function resolveCapturedGitHubCredentials(
       {
         agentId: run.agentId,
         heartbeatRunId: run.id,
-        allowStandingDelegation: false,
+        // An ownerless (company_default) run has no person to act for. The
+        // owner's standing delegation to this agent is their explicit consent
+        // for exactly that case; any run with a responsible person ignores it.
+        allowStandingDelegation: context?.cause === "company_default",
         responsibleUserId:
           context?.cause === "company_default"
             ? null
