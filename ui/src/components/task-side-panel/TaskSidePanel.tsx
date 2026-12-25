@@ -144,6 +144,7 @@ export interface TaskSidePanelProps {
   onAddSubIssue?: () => void;
   onUpdate: (data: Record<string, unknown>) => void;
   onFocusExecutionDecision?: () => void;
+  onSubmitForReview?: (data: Record<string, unknown>) => Promise<unknown>;
   inline?: boolean;
   mobile?: boolean;
   hasActiveRun?: boolean;
@@ -322,6 +323,7 @@ function TaskSidePanelForScope({
   onAddSubIssue,
   onUpdate,
   onFocusExecutionDecision,
+  onSubmitForReview,
   inline = false,
   mobile = false,
   hasActiveRun = false,
@@ -1003,6 +1005,7 @@ function TaskSidePanelForScope({
         onAddSubIssue={onAddSubIssue}
         onUpdate={onUpdate}
         onFocusExecutionDecision={onFocusExecutionDecision}
+        onSubmitForReview={onSubmitForReview}
         inline={inline}
         hasActiveRun={hasActiveRun}
         externalObjects={externalObjects}

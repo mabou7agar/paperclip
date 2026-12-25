@@ -10,6 +10,7 @@ import { createDb, companies, agents, projects, projectWorkspaces, executionWork
   executionWorkspaceRuntimeLeases, heartbeatRuns, nativeRunFinalizations, issues, activityLog, completionContracts, agentWakeupRequests, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
+import { stagePolicyKey } from "./review-candidate.js";
 import { issueService } from "./issues.js";
 import { prepareSourceReviewHandoff, hasConfiguredSourceReviewGate } from "./source-review-handoff.js";
 import { sourceReviewCandidateSha } from "./heartbeat/source-memory-run-state.js";
@@ -130,7 +131,8 @@ describe('source review handoff transaction (synthetic only)', () => {
     f.git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', 'commit', '-qm', 'later HEAD');
     expect(f.git('rev-parse', 'HEAD')).not.toBe(f.sha);
     const transition = applyIssueExecutionPolicyTransition({ issue: entered!, policy: normalizeIssueExecutionPolicy(entered!.executionPolicy)!,
-      requestedStatus: 'done', requestedAssigneePatch: {}, actor: { agentId: f.reviewerId, userId: null }, commentBody: 'Approve the frozen candidate.' });
+      requestedStatus: 'done', requestedAssigneePatch: {}, actor: { agentId: f.reviewerId, userId: null }, commentBody: 'Approve the frozen candidate.',
+      reviewedCandidate: { sha: f.sha } });
     const advanced = await issueService(db).update(f.issueId, { ...transition.patch, actorAgentId: f.reviewerId });
     expect(stateOf(advanced)!.sourceReviewCapture).toEqual({ ...stateOf(entered)!.sourceReviewCapture,
       stageId: secondStageId, participantAgentId: secondReviewerId });
@@ -142,22 +144,28 @@ describe('source review handoff transaction (synthetic only)', () => {
     await db.insert(agents).values({ id: replacementId, companyId: f.companyId, name: 'Replacement reviewer', adapterType: 'paperclip_runner' });
     const entered = await f.enter();
     const oldState = stateOf(entered)!;
-    const completedStageIds = mode === 'completed-stage-skip' ? [skippedId] : [];
+    // R-1: a stage counts as done only through coverage at the current candidate, never completedStageIds.
+    const skippedStage = { id: skippedId, type: 'review' as const, participants: [{ type: 'agent' as const, agentId: replacementId, userId: null }] };
+    const stageCoverage = mode === 'completed-stage-skip' ? { [skippedId]: { candidateGeneration: oldState.candidate!.generation,
+      candidateKind: 'git_commit' as const, sha: f.sha, repositoryId: oldState.candidate!.repositoryId, documentRevisionId: null,
+      trust: 'server_captured' as const, scope: { type: 'whole' as const }, stagePolicyKey: stagePolicyKey(skippedStage),
+      disposition: 'accepted' as const, decisionId: randomUUID(), actorAgentId: replacementId, actorUserId: null, runId: null,
+      at: new Date().toISOString() } } : {};
     const policy = normalizeIssueExecutionPolicy({ stages: mode === 'participant-rebind' ? [
       { id: f.stageId, type: 'review', participants: [{ type: 'agent', agentId: replacementId, userId: null }] },
     ] : [
       { id: f.stageId, type: 'review', participants: [{ type: 'agent', agentId: f.reviewerId, userId: null }] },
-      { id: skippedId, type: 'review', participants: [{ type: 'agent', agentId: replacementId, userId: null }] },
+      skippedStage,
       { id: nextId, type: 'review', participants: [{ type: 'agent', agentId: replacementId, userId: null }] },
     ] })!;
-    await db.update(issues).set({ executionPolicy: policyColumn(policy), executionState: { ...oldState, completedStageIds } as unknown as Record<string, unknown> }).where(eq(issues.id, f.issueId));
+    await db.update(issues).set({ executionPolicy: policyColumn(policy), executionState: { ...oldState, stageCoverage } as unknown as Record<string, unknown> }).where(eq(issues.id, f.issueId));
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     // No reviewer owns the writer lease and HEAD has advanced: a recapture must fail.
     await writeFile(join(f.repo, 'example.ts'), 'reviewer-time HEAD\n'); f.git('add', '.');
     f.git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', 'commit', '-qm', 'later HEAD');
     const transition = applyIssueExecutionPolicyTransition({ issue: task!, policy,
       requestedStatus: mode === 'participant-rebind' ? 'in_review' : 'done', requestedAssigneePatch: {},
-      actor: { agentId: f.reviewerId, userId: null }, commentBody: 'Approve the original frozen candidate.' });
+      actor: { agentId: f.reviewerId, userId: null }, commentBody: 'Approve the original frozen candidate.', reviewedCandidate: { sha: f.sha } });
     const updated = await issueService(db).update(f.issueId, { ...transition.patch, actorAgentId: f.reviewerId });
     expect(stateOf(updated)!.sourceReviewCapture).toEqual({ ...oldState.sourceReviewCapture,
       stageId: mode === 'participant-rebind' ? f.stageId : nextId, participantAgentId: replacementId });

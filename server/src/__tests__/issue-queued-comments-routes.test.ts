@@ -29,6 +29,8 @@ import {
   nativeRunResults,
   issues,
   runIdentityContexts,
+  projects,
+  projectWorkspaces,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -276,7 +278,11 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runtimeModeResolvedAt: new Date() })
       .where(eq(heartbeatRuns.id, f.runId));
     const principal = { type: "agent", agentId: f.agentId, userId: null };
-    await db.update(issues).set({ responsibleUserId: "queue-owner", checkoutRunId: f.runId,
+    // R-1.1 (OP-F1): a named SHA needs a repository bound to the task.
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId: f.companyId, name: "Queue project" });
+    await db.insert(projectWorkspaces).values({ id: randomUUID(), companyId: f.companyId, projectId, name: "app", repoUrl: "https://github.com/acme/app" });
+    await db.update(issues).set({ responsibleUserId: "queue-owner", checkoutRunId: f.runId, projectId,
       executionPolicy: { mode: "normal", stages: [{ id: stageId, type: "approval", approvalsNeeded: 1,
         participants: [{ id: randomUUID(), type: "agent", agentId: ctoId, userId: null }] }], commentRequired: true },
       executionState: { status: "changes_requested", currentStageId: stageId, currentStageIndex: 0,
@@ -299,7 +305,9 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       })();
     }, { once: true });
     const response = await request(app(f.companyId, "queue-owner", { agentId: f.agentId, runId: f.runId }))
-      .patch(`/api/issues/${f.issueId}`).send({ status: "in_review", comment: "Both authorized receipts are saved; CTO acceptance is pending." });
+      .patch(`/api/issues/${f.issueId}`).send({ status: "in_review", comment: "Both authorized receipts are saved; CTO acceptance is pending.",
+        // R-1: a resubmit names its candidate.
+        reviewRequest: { instructions: "Accept the saved receipts.", candidateSha: "1".repeat(40) } });
     expect(response.body).not.toHaveProperty("error");
     expect(response.status).toBe(200);
     const [updated] = await db.select().from(issues).where(eq(issues.id, f.issueId));

@@ -221,6 +221,29 @@ describe("useUpdateIssueMutation", () => {
     });
   });
 
+  it("shows no toast for a review-candidate refusal when the caller shows it inline", async () => {
+    const refusal = new ApiError("x", 422, { error: "candidate_required", code: "candidate_required", details: { code: "candidate_required" } });
+    mockUpdate.mockRejectedValue(refusal);
+    render();
+    await act(async () => {
+      await current.mutateAsync({ id: "PAP-1", data: { status: "in_review" }, inlineReviewRefusal: true }).catch(() => undefined);
+    });
+    expect(mockPushToast).not.toHaveBeenCalled();
+    expect(mockUpdate).toHaveBeenCalledWith("PAP-1", { status: "in_review" });
+  });
+
+  it("still toasts a review refusal for an ordinary update, and other errors for the inline caller", async () => {
+    const refusal = new ApiError("x", 422, { error: "candidate_required", code: "candidate_required", details: { code: "candidate_required" } });
+    mockUpdate.mockRejectedValueOnce(refusal);
+    render();
+    await act(async () => { await current.mutateAsync({ id: "PAP-1", data: { status: "in_review" } }).catch(() => undefined); });
+    expect(mockPushToast).toHaveBeenCalledTimes(1);
+    mockPushToast.mockReset();
+    mockUpdate.mockRejectedValueOnce(new ApiError("not_allowed_here", 403, { error: "not_allowed_here" }));
+    await act(async () => { await current.mutateAsync({ id: "PAP-1", data: { status: "in_review" }, inlineReviewRefusal: true }).catch(() => undefined); });
+    expect(mockPushToast).toHaveBeenCalledTimes(1);
+  });
+
   it("pauses an absolute update during an outage and sends it once on reconnect", async () => {
     mockUpdate.mockResolvedValue({ ...issue({ priority: "high" }), changes: {} });
     onlineManager.setOnline(false);

@@ -10,10 +10,28 @@ import type {
   IssueExecutionState,
   IssueMonitorScheduledBy,
   IssueReviewAssessment,
+  IssueReviewedCandidate,
+  IssueStageCoverage,
 } from "@paperclipai/shared";
 import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../errors.js";
 import { assessReviewProgress, assertReviewProgressOwner, assertCanChangeProgressReview, assertReviewProgressStateShape, type ReviewProgressSnapshot } from "./issue-review-progress.js";
+import {
+  applyCandidateSubmission,
+  assertCandidateNotChangedWhilePending,
+  buildApprovalCoverage,
+  coverageReceiptLine,
+  coveredStageIds,
+  coverageCountsInCycle,
+  executionFence,
+  firstUncoveredStage,
+  REVIEW_CANDIDATE_CODES,
+  sameCandidateIdentity,
+  stageCovered,
+  submissionIdentity,
+  type CandidateSubmission,
+  type ExecutionFence,
+} from "./review-candidate.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -37,6 +55,7 @@ type IssueLike = AssigneeLike & {
 type ActorLike = {
   agentId?: string | null;
   userId?: string | null;
+  runId?: string | null;
 };
 
 type RequestedAssigneePatch = {
@@ -69,13 +88,39 @@ type TransitionInput = {
    */
   fallbackReviewerAgentId?: string | null;
   reviewAssessment?: IssueReviewAssessment;
+  /**
+   * The candidate a submit names, already resolved and verified by the caller
+   * (repository binding, document ownership). Undefined: a bare
+   * `reviewRequest.candidateSha` is taken as declared with no repository,
+   * which a submit refuses with `candidate_repository_unbound` (OP-F1).
+   */
+  candidateSubmission?: CandidateSubmission | null;
+  /** Approve only: what the approver reviewed. */
+  reviewedCandidate?: IssueReviewedCandidate | null;
+  /**
+   * The server will capture the writer's HEAD under the row lock and
+   * recompute this submit, so a submit without a named candidate is not
+   * refused here.
+   */
+  deferCandidateCapture?: boolean;
+  now?: Date;
 };
 
 type TransitionResult = {
   patch: Record<string, unknown>;
-  decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
+  decision?: Pick<IssueExecutionDecision, "id" | "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
   expectedReviewSnapshot?: ReviewProgressSnapshot;
+  /** Recompared against the locked row before the write; a mismatch is a 409 with no side effects. */
+  executionFence?: ExecutionFence;
+  /** The submit routed without a candidate because the locked write captures one. */
+  candidateCaptureDeferred?: boolean;
+  /**
+   * OP-F5: the fallback reviewer the transition was computed with, set by the
+   * fallback wrapper even when only a later stage needed it, so the locked
+   * re-route (X06) is computed with the same reviewers.
+   */
+  resolvedFallbackReviewerAgentId?: string;
   /** Set when the stage went to the fallback reviewer because none of its participants was eligible. */
   reviewerFallback?: { stageId: string; agentId: string };
 };
@@ -537,29 +582,15 @@ function findStageById(policy: IssueExecutionPolicy, stageId: string | null | un
   return policy.stages.find((stage) => stage.id === stageId) ?? null;
 }
 
-function nextPendingStage(policy: IssueExecutionPolicy, state: IssueExecutionState | null) {
-  const completed = new Set(state?.completedStageIds ?? []);
-  return policy.stages.find((stage) => !completed.has(stage.id)) ?? null;
-}
-
-function nextPendingStageAfter(
-  policy: IssueExecutionPolicy,
-  completedStage: IssueExecutionStage,
-  state: IssueExecutionState | null,
-) {
-  const completed = new Set(state?.completedStageIds ?? []);
-  const completedIndex = policy.stages.findIndex((stage) => stage.id === completedStage.id);
-  return policy.stages.find((stage, index) => index > completedIndex && !completed.has(stage.id)) ?? null;
-}
-
 function selectStageParticipant(
   stage: IssueExecutionStage,
   opts?: {
     preferred?: IssueExecutionStagePrincipal | null;
-    exclude?: IssueExecutionStagePrincipal | null;
+    exclude?: readonly (IssueExecutionStagePrincipal | null | undefined)[];
   },
 ): IssueExecutionStagePrincipal | null {
-  const participants = stage.participants.filter((participant) => !principalsEqual(participant, opts?.exclude ?? null));
+  const participants = stage.participants.filter((participant) =>
+    !(opts?.exclude ?? []).some((excluded) => principalsEqual(participant, excluded ?? null)));
   if (participants.length === 0) return null;
   if (opts?.preferred) {
     const preferred = participants.find((participant) => principalsEqual(participant, opts.preferred ?? null));
@@ -574,6 +605,40 @@ function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecu
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
 }
 
+/** Everyone who authored this review cycle (H2): never a reviewer of it. */
+function cycleAuthors(state: IssueExecutionState | null, author: IssueExecutionStagePrincipal | null = state?.returnAssignee ?? null) {
+  return [author, ...(state?.priorAuthors ?? [])];
+}
+
+/**
+ * H2: an authorized reassignment while changes are requested makes the new
+ * assignee the author. The replaced author stays excluded from review for the
+ * rest of the cycle. No stage keeps an approval the new author gave, and
+ * after a reassignment only whole reviews by non-authors count (SR-834-2).
+ */
+function rebindChangesRequestedAuthor(state: IssueExecutionState, author: IssueExecutionStagePrincipal): IssueExecutionState {
+  const priorAuthors = cycleAuthors(state).filter((prior): prior is IssueExecutionStagePrincipal => Boolean(prior) &&
+    !principalsEqual(prior, author))
+    .filter((prior, index, all) => all.findIndex((other) => principalsEqual(other, prior)) === index);
+  const byAuthor = (coverage: IssueStageCoverage) => author.type === "agent"
+    ? coverage.actorAgentId === author.agentId
+    : coverage.actorUserId === author.userId;
+  const rebound = { returnAssignee: author, priorAuthors };
+  return {
+    ...state,
+    ...rebound,
+    // SR-834-2: only a whole review by none of the cycle's authors stays.
+    ...(state.stageCoverage
+      ? { stageCoverage: Object.fromEntries(Object.entries(state.stageCoverage)
+        .filter(([, coverage]) => !byAuthor(coverage) && coverageCountsInCycle(coverage, rebound))) }
+      : {}),
+    // F1: nor may it underwrite a later delta review.
+    ...(state.priorCoverage
+      ? { priorCoverage: Object.fromEntries(Object.entries(state.priorCoverage).filter(([, coverage]) => !byAuthor(coverage))) }
+      : {}),
+  };
+}
+
 function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
   if (!principal) {
     return { assigneeAgentId: null, assigneeUserId: null };
@@ -583,64 +648,39 @@ function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
     : { assigneeAgentId: null, assigneeUserId: principal.userId ?? null };
 }
 
-function buildCompletedState(previous: IssueExecutionState | null, currentStage: IssueExecutionStage): IssueExecutionState {
-  const completedStageIds = Array.from(new Set([...(previous?.completedStageIds ?? []), currentStage.id]));
+/**
+ * Task-scoped review state every builder carries (target 5): the candidate and
+ * its coverage, the return assignee and the round count. Stage-scoped flags
+ * (reviewProgress, escalation) are scoped by buildPendingState instead.
+ */
+function carryTaskScopedReviewState(previous: IssueExecutionState | null) {
   return {
+    returnAssignee: previous?.returnAssignee ?? null,
+    ...(previous?.priorAuthors?.length ? { priorAuthors: previous.priorAuthors } : {}),
+    changesRequestedCount: previous?.changesRequestedCount ?? 0,
+    ...(previous?.candidate !== undefined ? { candidate: previous.candidate } : {}),
+    ...(previous?.stageCoverage !== undefined ? { stageCoverage: previous.stageCoverage } : {}),
+    ...(previous?.priorCoverage !== undefined ? { priorCoverage: previous.priorCoverage } : {}),
+    ...(previous?.reviewAttemptId !== undefined ? { reviewAttemptId: previous.reviewAttemptId } : {}),
+  };
+}
+
+function buildCompletedState(previous: IssueExecutionState | null): IssueExecutionState {
+  return {
+    ...carryTaskScopedReviewState(previous),
     status: COMPLETED_STATUS,
     currentStageId: null,
     currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
-    returnAssignee: previous?.returnAssignee ?? null,
     reviewRequest: null,
-    completedStageIds,
+    sourceReviewCapture: previous?.sourceReviewCapture ?? null,
+    // Derived from coverage by the caller; never trusted as input.
+    completedStageIds: previous?.completedStageIds ?? [],
     lastDecisionId: previous?.lastDecisionId ?? null,
     lastDecisionOutcome: "approved",
     monitor: previous?.monitor ?? null,
-    changesRequestedCount: 0,
-  };
-}
-
-function buildStateWithCompletedStages(input: {
-  previous: IssueExecutionState | null;
-  completedStageIds: string[];
-  returnAssignee: IssueExecutionStagePrincipal | null;
-}): IssueExecutionState {
-  return {
-    status: input.previous?.status ?? PENDING_STATUS,
-    currentStageId: input.previous?.currentStageId ?? null,
-    currentStageAttemptId: input.previous?.currentStageAttemptId ?? null,
-    currentStageIndex: input.previous?.currentStageIndex ?? null,
-    currentStageType: input.previous?.currentStageType ?? null,
-    currentParticipant: input.previous?.currentParticipant ?? null,
-    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
-    reviewRequest: input.previous?.reviewRequest ?? null,
-    completedStageIds: input.completedStageIds,
-    lastDecisionId: input.previous?.lastDecisionId ?? null,
-    lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
-    monitor: input.previous?.monitor ?? null,
-  };
-}
-
-function buildSkippedStageCompletedState(input: {
-  previous: IssueExecutionState | null;
-  completedStageIds: string[];
-  returnAssignee: IssueExecutionStagePrincipal | null;
-}): IssueExecutionState {
-  return {
-    status: COMPLETED_STATUS,
-    currentStageId: null,
-    currentStageAttemptId: null,
-    currentStageIndex: null,
-    currentStageType: null,
-    currentParticipant: null,
-    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
-    reviewRequest: null,
-    completedStageIds: input.completedStageIds,
-    lastDecisionId: input.previous?.lastDecisionId ?? null,
-    lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
-    monitor: input.previous?.monitor ?? null,
   };
 }
 
@@ -664,6 +704,7 @@ function buildPendingState(input: {
     input.previous.currentStageId === input.stage.id &&
     principalsEqual(input.previous.currentParticipant, input.participant);
   return {
+    ...carryTaskScopedReviewState(input.previous),
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
     currentStageAttemptId: preserveAttemptId
@@ -752,18 +793,6 @@ function clearExecutionStatePatch(input: {
   }
 }
 
-function canAutoSkipPendingStage(input: {
-  stage: IssueExecutionStage;
-  returnAssignee: IssueExecutionStagePrincipal | null;
-  requestedStatus?: string;
-}) {
-  if (input.requestedStatus !== "done" || input.stage.type !== "review" || !input.returnAssignee) {
-    return false;
-  }
-  return input.stage.participants.length > 0 &&
-    input.stage.participants.every((participant) => principalsEqual(participant, input.returnAssignee));
-}
-
 export function assertExpectedExecutionStageMatch(input: {
   executionState: unknown;
   expectedStageId: string;
@@ -815,6 +844,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const effectiveReviewRequest = input.reviewRequest === undefined
     ? existingState?.reviewRequest ?? null
     : input.reviewRequest;
+  const now = input.now ?? new Date();
+  const submission: CandidateSubmission | null = input.candidateSubmission !== undefined
+    ? input.candidateSubmission
+    : input.reviewRequest?.candidateSha
+      ? { kind: "git_commit", sha: input.reviewRequest.candidateSha, repositoryId: null, verification: "declared" }
+      : null;
 
   if (!input.policy) {
     if (existingState) {
@@ -866,13 +901,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   }
 
   if (activeStage) {
+    assertCandidateNotChangedWhilePending(existingState!, submission);
     const configuredParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
-        exclude: existingState?.returnAssignee ?? null,
+        exclude: cycleAuthors(existingState),
       });
     const activeFallback = configuredParticipant ? null : selectReviewFallbackParticipant({ stage: activeStage,
-      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [existingState?.returnAssignee, actor] });
+      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [...cycleAuthors(existingState), actor] });
     const currentParticipant = configuredParticipant ?? activeFallback;
     if (!currentParticipant) {
       throw noEligibleParticipant(activeStage);
@@ -931,7 +967,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     if (!escalatedHold && !fallbackHeld && !stageHasParticipant(activeStage, currentParticipant)) {
       const participant = selectStageParticipant(activeStage, {
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
-        exclude: existingState?.returnAssignee ?? null,
+        exclude: cycleAuthors(existingState),
       });
       if (!participant) {
         clearExecutionStatePatch({
@@ -963,33 +999,44 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         if (!input.commentBody?.trim()) {
           throw unprocessable(`Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
         }
-        const approvedState = buildCompletedState(existingState, activeStage);
-        // Only stages after the stage being approved are advance candidates.
-        // Scanning the whole policy could wrap back to the first stage when
-        // earlier completedStageIds no longer match the policy (e.g. stage ids
-        // were regenerated by a mid-flow policy edit), turning a final-stage
-        // approval into an endless re-review loop (#7893).
-        const nextStage = nextPendingStageAfter(input.policy, activeStage, approvedState);
+        const decisionId = randomUUID();
+        const coverage = buildApprovalCoverage({ stage: activeStage, state: existingState!, echo: input.reviewedCandidate,
+          actor: { ...input.actor, agentId: actor?.type === "agent" ? actor.agentId : null }, decisionId, now,
+          authors: cycleAuthors(existingState) });
+        // Approval keeps the round count (target 5); only a human or escalation ruling resets it.
+        const approvedState = buildCompletedState({
+          ...existingState!,
+          stageCoverage: { ...(existingState!.stageCoverage ?? {}), [activeStage.id]: coverage },
+        });
+        // Completion gate (X04): every stage must be covered at the current
+        // candidate. Otherwise route to the first uncovered stage in policy
+        // order, wherever it is. Coverage is keyed to the stage policy and the
+        // generation, so regenerated stage ids (#7893) re-run once and then bind.
+        const nextStage = firstUncoveredStage(input.policy, approvedState);
+        const activeIndex = input.policy.stages.findIndex((stage) => stage.id === activeStage.id);
+        const routeReason = nextStage && input.policy.stages.indexOf(nextStage) < activeIndex ? "uncovered_required_stage" : null;
+        const decisionBody = `${input.commentBody.trim()}\n\n${coverageReceiptLine(coverage, { nextStageId: nextStage?.id ?? null, reason: routeReason })}`;
 
         if (!nextStage) {
           patch.executionState = approvedState;
           return {
             patch,
             decision: {
+              id: decisionId,
               stageId: activeStage.id,
               stageType: activeStage.type,
               outcome: "approved",
-              body: input.commentBody.trim(),
+              body: decisionBody,
             },
           };
         }
 
         const configuredNextParticipant = selectStageParticipant(nextStage, {
           preferred: explicitAssignee,
-          exclude: existingState?.returnAssignee ?? null,
+          exclude: cycleAuthors(existingState),
         });
         const nextFallback = configuredNextParticipant ? null : selectReviewFallbackParticipant({ stage: nextStage,
-          fallbackAgentId: input.fallbackReviewerAgentId, exclude: [existingState?.returnAssignee, actor] });
+          fallbackAgentId: input.fallbackReviewerAgentId, exclude: [...cycleAuthors(existingState), actor] });
         const participant = configuredNextParticipant ?? nextFallback;
         if (!participant) {
           throw noEligibleParticipant(nextStage);
@@ -1008,10 +1055,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         return {
           patch,
           decision: {
+            id: decisionId,
             stageId: activeStage.id,
             stageType: activeStage.type,
             outcome: "approved",
-            body: input.commentBody.trim(),
+            body: decisionBody,
           },
           workflowControlledAssignment: true,
           ...(nextFallback ? { reviewerFallback: { stageId: nextStage.id, agentId: nextFallback.agentId! } } : {}),
@@ -1036,6 +1084,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           throw unprocessable("This execution stage has no return assignee");
         }
         const decision = {
+          id: randomUUID(),
           stageId: activeStage.id,
           stageType: activeStage.type,
           outcome: "changes_requested" as const,
@@ -1069,7 +1118,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             !existingState.reviewEscalationAgentUsed &&
             !stageHasParticipant(activeStage, escalationAgent) &&
             !principalsEqual(escalationAgent, actor) &&
-            !principalsEqual(escalationAgent, existingState.returnAssignee)) {
+            !cycleAuthors(existingState).some((author) => principalsEqual(escalationAgent, author))) {
           // Rounds exhausted: the named agent gets one decision before the human.
           buildPendingStagePatch({
             patch,
@@ -1116,7 +1165,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // An escalation target is not the stage's reviewer. Once it has decided,
         // the next round belongs to a configured reviewer again.
         const nextReviewer = stageHasParticipant(activeStage, currentParticipant) ? undefined
-          : { participant: selectStageParticipant(activeStage, { exclude: existingState.returnAssignee }) };
+          : { participant: selectStageParticipant(activeStage, { exclude: cycleAuthors(existingState) }) };
         patch.executionState = buildChangesRequestedState(
           actorIsHuman && reviewState.reviewEscalationAgentUsed ? { ...reviewState, reviewEscalationAgentUsed: false } : reviewState,
           activeStage, nextRounds, nextReviewer);
@@ -1197,94 +1246,112 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     requestedStatus === "done" ||
     requestedStatus === "in_review";
 
-  if (!shouldStartWorkflow) {
+  // H2: reassigning a task whose changes were requested hands the work to a
+  // new author, so the submitter check and reviewer exclusion follow it. The
+  // caller authorizes the assignment. With a submit, the assignee names the
+  // preferred reviewer instead, so the author is not rebound there.
+  if (existingState?.status === CHANGES_REQUESTED_STATUS && !shouldStartWorkflow && explicitAssignee &&
+      !principalsEqual(explicitAssignee, existingState.returnAssignee)) {
+    patch.executionState = rebindChangesRequestedAuthor(existingState, explicitAssignee);
+  }
+
+  if (!shouldStartWorkflow || input.policy.stages.length === 0) {
     return { patch };
   }
 
   // A workflow whose execution already completed is terminal for approve/done:
   // closing the issue must not restart the chain at the first stage (#7893).
-  if (requestedStatus === "done" && existingState?.status === COMPLETED_STATUS) {
+  // A6: only while the issue is already done, or the candidate is unchanged
+  // and still covered, so no path can close the issue at a new revision here.
+  if (requestedStatus === "done" && existingState?.status === COMPLETED_STATUS && (
+    input.issue.status === "done" || (
+      (submission ? sameCandidateIdentity(existingState.candidate, submissionIdentity(submission)) : !input.deferCandidateCapture) &&
+      !firstUncoveredStage(input.policy, existingState)
+    )
+  )) {
     return { patch };
   }
 
-  // A resubmit after changes requested resumes at the requesting stage, unless
-  // a stage earlier in policy order is still incomplete (e.g. a review stage
-  // inserted after the changes request). That stage runs first, so approving
-  // the requesting stage cannot close the issue past an unrun review.
-  const resumingStage = existingState?.status === CHANGES_REQUESTED_STATUS ? currentStage : null;
-  const firstIncompleteStage = nextPendingStage(input.policy, existingState);
-  const resumesEarlierStage = Boolean(resumingStage && firstIncompleteStage &&
-    input.policy.stages.indexOf(firstIncompleteStage) < input.policy.stages.indexOf(resumingStage));
-  let pendingStage = resumingStage && !resumesEarlierStage ? resumingStage : firstIncompleteStage;
-  if (!pendingStage) return { patch };
+  const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
+  const authors = cycleAuthors(existingState, returnAssignee);
+  // A declared candidate is a request from the author, never from a reviewer.
+  if (submission && !input.allowBoardOverride && !principalsEqual(actor, returnAssignee)) {
+    throw unprocessable("Only the author of the work under review can name its candidate.", {
+      code: REVIEW_CANDIDATE_CODES.submitter,
+    });
+  }
+  // OP-F1/TL-R1-D3: a commit with no repository the server accepted can never
+  // be covered. Refuse it here, before the generation moves, so no review
+  // round is spent on it and an unchanged candidate keeps its identity.
+  if (submission?.kind === "git_commit" && !submission.repositoryId) {
+    throw unprocessable("The submitted commit has no repository bound to this task. Name it with candidateRepository, or bind the repository to the task's project or workspace.", {
+      code: REVIEW_CANDIDATE_CODES.repositoryUnbound,
+    });
+  }
+  // X06: resolve the candidate before routing. A new identity starts a new
+  // generation; the same identity keeps every stage's coverage (target 3).
+  // Every submit is a new review attempt (part of the write fence).
+  let submittedState: IssueExecutionState = { ...(existingState ?? blankExecutionState()), reviewAttemptId: randomUUID() };
+  if (submission) {
+    const bound = applyCandidateSubmission({ previous: existingState, submission, actor: input.actor, now });
+    submittedState = {
+      ...submittedState,
+      candidate: bound.candidate,
+      stageCoverage: bound.stageCoverage,
+      priorCoverage: bound.priorCoverage,
+    };
+  } else if (!input.deferCandidateCapture) {
+    throw unprocessable("Submitting for review needs a candidate: reviewRequest.candidateSha (and candidateRepository when the task has several repositories) for code, or documentRevisionId for a document on this task.", {
+      code: REVIEW_CANDIDATE_CODES.required,
+    });
+  }
+
+  // Routing goes to the first uncovered stage in policy order (target 2). An
+  // unchanged resubmit therefore resumes at the requesting stage (OSA-666).
+  const pendingStage = firstUncoveredStage(input.policy, submittedState);
+  if (!pendingStage) {
+    // R13-1: an unnamed submit deferred to the locked capture cannot rely on
+    // the old candidate's coverage: HEAD may have moved. Refuse rather than
+    // complete or close at an uncaptured revision.
+    if (!submission && input.deferCandidateCapture) {
+      throw unprocessable("Every stage is covered at the bound candidate, so the server cannot tell whether your work changed. Name the candidate (reviewRequest.candidateSha, or documentRevisionId) to resubmit.", {
+        code: REVIEW_CANDIDATE_CODES.required,
+        reason: "covered_candidate_unconfirmed",
+      });
+    }
+    return { patch };
+  }
 
   // The requesting stage's participant is preferred only on that same stage.
   const preferredParticipant = (stage: IssueExecutionStage) =>
-    existingState?.status === CHANGES_REQUESTED_STATUS && (!resumesEarlierStage || stage.id === resumingStage?.id)
+    existingState?.status === CHANGES_REQUESTED_STATUS && stage.id === existingState.currentStageId
       ? explicitAssignee ?? existingState.currentParticipant ?? null
       : explicitAssignee;
-  const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
-  // Approval stages cannot fall back to a reviewer or to their own submitter.
-  // Detect an impossible handoff before spending a review turn.
-  if (returnAssignee && pendingStage.type === "review") {
-    const blocked = input.policy.stages.find(stage =>
-      stage.type === "approval" && !existingState?.completedStageIds.includes(stage.id) &&
-      !selectStageParticipant(stage, { exclude: returnAssignee }));
-    if (blocked) throw noEligibleParticipant(blocked);
-  }
-  const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
-  let participant = selectStageParticipant(pendingStage, {
-    preferred: preferredParticipant(pendingStage),
-    exclude: returnAssignee,
-  });
-  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
-    skippedStageIds.push(pendingStage.id);
-    pendingStage = nextPendingStage(
-      input.policy,
-      buildStateWithCompletedStages({
-        previous: existingState,
-        completedStageIds: skippedStageIds,
-        returnAssignee,
-      }),
-    );
-    if (!pendingStage) {
-      patch.executionState = buildSkippedStageCompletedState({
-        previous: existingState,
-        completedStageIds: skippedStageIds,
-        returnAssignee,
+  const selectSubmitParticipant = (stage: IssueExecutionStage) => {
+    const configured = selectStageParticipant(stage, { preferred: preferredParticipant(stage), exclude: authors });
+    const fallback = configured ? null : selectReviewFallbackParticipant({ stage,
+      fallbackAgentId: input.fallbackReviewerAgentId, exclude: [...authors, actor] });
+    return { participant: configured ?? fallback, fallback };
+  };
+  // Q4 and A3 option 1: a stage whose only participant is the author is never
+  // skipped and never counts. When any uncovered stage has no eligible
+  // reviewer the submit is refused and nothing is persisted.
+  for (const stage of input.policy.stages) {
+    if (stage.id !== pendingStage.id && stageCovered(stage, submittedState)) continue;
+    if (!selectSubmitParticipant(stage).participant) {
+      throw unprocessable(`No eligible ${stage.type} participant other than the author is configured for this issue`, {
+        code: REVIEW_CANDIDATE_CODES.noEligibleReviewer, stageId: stage.id, stageType: stage.type,
       });
-      return { patch };
     }
-    participant = selectStageParticipant(pendingStage, {
-      preferred: preferredParticipant(pendingStage),
-      exclude: returnAssignee,
-    });
   }
-  const pendingFallback = participant ? null : selectReviewFallbackParticipant({ stage: pendingStage,
-    fallbackAgentId: input.fallbackReviewerAgentId, exclude: [returnAssignee, actor] });
-  participant = participant ?? pendingFallback;
-  if (!participant) {
-    throw noEligibleParticipant(pendingStage);
-  }
+  const { participant, fallback: pendingFallback } = selectSubmitParticipant(pendingStage);
 
   buildPendingStagePatch({
     patch,
-    previous:
-      skippedStageIds.length === (existingState?.completedStageIds ?? []).length
-        ? existingState
-        // A rerouted resubmit that auto-skipped the earlier stage keeps the
-        // saved review state (counters, capture, progress); buildPendingState
-        // still scopes the stage-specific flags to the requesting stage.
-        : resumesEarlierStage && existingState
-          ? { ...existingState, completedStageIds: skippedStageIds }
-          : buildStateWithCompletedStages({
-              previous: existingState,
-              completedStageIds: skippedStageIds,
-              returnAssignee,
-            }),
+    previous: submittedState,
     policy: input.policy,
     stage: pendingStage,
-    participant,
+    participant: participant!,
     returnAssignee,
     reviewRequest: input.reviewRequest ?? null,
     fallback: Boolean(pendingFallback),
@@ -1293,6 +1360,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     patch,
     workflowControlledAssignment: true,
     ...(pendingFallback ? { reviewerFallback: { stageId: pendingStage.id, agentId: pendingFallback.agentId! } } : {}),
+    ...(!submission && input.deferCandidateCapture ? { candidateCaptureDeferred: true } : {}),
   };
 }
 
@@ -1508,6 +1576,15 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
   const stageResult = applyIssueExecutionStageTransition(input);
   const monitorPatch = applyMonitorTransition(input, stageResult.patch);
   Object.assign(stageResult.patch, monitorPatch);
+  // completedStageIds is a read model of coverage, recomputed on every write.
+  const writtenState = stageResult.patch.executionState as IssueExecutionState | null | undefined;
+  if (writtenState && input.policy) {
+    stageResult.patch.executionState = { ...writtenState, completedStageIds: coveredStageIds(input.policy, writtenState) };
+  }
+  // The fence covers writes to review state and edits to a live review cycle.
+  if (stageResult.patch.executionState !== undefined || previousState?.status === PENDING_STATUS || previousState?.status === CHANGES_REQUESTED_STATUS) {
+    stageResult.executionFence = executionFence({ status: input.issue.status, state: previousState, policy: previousPolicy });
+  }
   // Opting into progress mode must not silently release an existing legacy owner hold.
   if (priorOwnerHold && (input.policy?.reviewGuard || previousPolicy?.reviewGuard) &&
       !stageResult.decision && input.requestedStatus !== "cancelled" && !previousState?.reviewEscalated) {
