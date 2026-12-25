@@ -26,6 +26,15 @@ describe("legacy workflow handoff authority", () => {
   ])("keeps non-self or caller-selected transfers outside the exception: %j", change => {
     expect(isLegacyRunSelfHandoff({ ...input, ...change })).toBe(false);
   });
+  it("lets a run finish its turn after assigning its own task to another agent", () => {
+    const direct = { ...input, explicitAssignee: true, workflowControlledAssignment: false, status: "todo", executionState: null };
+    expect(isLegacyRunSelfHandoff(direct)).toBe(true);
+    for (const change of [{ targetAgentId: worker }, { targetAgentId: null }, { targetUserId: "human" },
+      { workflowControlledAssignment: true }, { run: { ...run, status: "queued" } }, { run: { ...run, runtimeMode: "native" } },
+      { run: { ...run, id: reviewer } }, { run: { ...run, contextSnapshot: { issueId: reviewer } } },
+      { actor: { ...input.actor, type: "board" } }, { actor: { ...input.actor, agentId: reviewer } }])
+      expect(isLegacyRunSelfHandoff({ ...direct, ...change }), JSON.stringify(change)).toBe(false);
+  });
   it("retains human self-handoff behavior", () => {
     expect(isLegacyRunSelfHandoff({ ...input, targetAgentId: null, targetUserId: "human", explicitAssignee: true })).toBe(true);
   });

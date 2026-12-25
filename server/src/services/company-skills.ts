@@ -6409,7 +6409,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
     const existingSkills = await listFull(companyId);
     const existingByKey = existingSkills.find((skill) => skill.key === catalogSkill.key) ?? null;
-    const slugConflict = existingSkills.find((skill) => skill.slug === slug && skill.id !== existingByKey?.id) ?? null;
+    // An installed skill that keeps its slug can always be updated: another
+    // source may have imported a skill with the same slug since, and refusing
+    // here would leave this one on its old text forever.
+    const slugConflict = existingByKey?.slug === slug
+      ? null
+      : existingSkills.find((skill) => skill.slug === slug && skill.id !== existingByKey?.id) ?? null;
     if (slugConflict) {
       throw conflict(`Skill slug "${slug}" is already used by ${slugConflict.key}.`);
     }
