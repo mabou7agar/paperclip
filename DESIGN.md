@@ -259,7 +259,7 @@ It leads the bottom navigation in every mix, with the shared waiting count. The 
 has five items at most and always keeps New Task; the menu holds the rest. The app
 installed on a phone opens here. Browsers and wide windows keep the company home.
 
-Controls are at least 44px tall below the `md` breakpoint. Ask for notification
+Controls are at least 44px tall on touch screens (`data-touch-cards`). Ask for notification
 permission only after a tap, and say in plain words what to do when the device, the
 browser or the server cannot send them. When the site's login ended, the connection
 banner shows at once, with **Sign in again** as a full page load.
