@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createEvidenceBucket, mirrorEvidenceCopy, type EvidenceBucketClient } from "../services/evidence-bucket.js";
+import { createEvidenceBucket, mirrorEvidenceCopy, type EvidenceDestination, type EvidenceBucketClient } from "../services/evidence-bucket.js";
 
 // A fake versioned bucket: never talks to the network or the live bucket.
 function fakeVersionedBucket(options: { failDeletes?: boolean; keepVersionsAfterDelete?: boolean } = {}) {
@@ -150,7 +150,7 @@ describe("evidence bucket", () => {
       endpoint: "https://fake.invalid", bucket: "test-bucket", prefix: "moved", accessKeyId: "a", secretAccessKey: "b",
     }));
     fs.utimesSync(configPath, new Date(), new Date(Date.now() + 5000));
-    await bucket.deleteAllVersions("co/file", undefined, (original as { destination: never }).destination);
+    await bucket.deleteAllVersions("co/file", undefined, (original as unknown as { destination: EvidenceDestination }).destination);
     expect(fake.entries).toEqual([]);
   });
 
