@@ -63,15 +63,24 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 const CODE_WORDS: Record<string, string> = {
-  candidate_required: "This review has no commit or document revision attached. Request changes so the author resubmits with one.",
+  candidate_required: "This review has no commit or document revision attached. Ask the author to resubmit with one.",
+  candidate_unverifiable: "A commit is attached, but its repository was not accepted, so it cannot be approved. Ask the author to resubmit and choose the repository.",
   candidate_repository_required: "This task has several repositories. Choose the one the commit is in.",
-  candidate_repository_unbound: "That repository is not bound to this task.",
-  candidate_document_invalid: "That revision is not a revision of a document on this task.",
-  candidate_echo_mismatch: "The commit or revision you reviewed is no longer the one under review.",
+  candidate_repository_unbound: "That repository is not one of this task's repositories. Choose one from the list.",
+  candidate_repository_none: "This task has no repository linked, so a commit cannot be reviewed here. Link a repository to the task's project, or submit a document revision instead.",
+  candidate_document_invalid: "That revision is not a revision of a document on this task. Choose one from the list.",
+  candidate_echo_mismatch: "The commit or revision you reviewed is no longer the one under review. Reload the task and review the current one.",
   candidate_echo_required: "Approving needs the exact commit or revision you reviewed.",
+  candidate_frozen: "The commit or revision under review cannot be changed while the review is open. Request changes, then submit the new one.",
+  candidate_ambiguous: "More than one commit or revision matches. Name the exact one.",
+  execution_state_changed: "The review changed while your request was being applied. Reload the task and try again.",
 };
 
-/** The server's reason in plain words, with the server's own sentence preferred over a generic one. */
+/**
+ * The server's reason in plain words. Every code we know gets our wording;
+ * the server's own sentence is shown only for a code we do not know.
+ * Two codes cover two cases each, so the details pick the wording.
+ */
 export function describeReviewRefusal(error: unknown): ReviewRefusal {
   const body = record(record(error)?.body);
   const details = record(body?.details);
@@ -82,9 +91,18 @@ export function describeReviewRefusal(error: unknown): ReviewRefusal {
   const boundRepositories = Array.isArray(details?.boundRepositories)
     ? details.boundRepositories.filter((value): value is string => typeof value === "string")
     : [];
+  let wordsKey = code;
+  if (code === "candidate_required" && details?.reason === "candidate_unverifiable") wordsKey = "candidate_unverifiable";
+  if (code === "candidate_repository_unbound" && boundRepositories.length === 0) wordsKey = "candidate_repository_none";
   return {
-    message: serverText ?? (code ? CODE_WORDS[code] : undefined) ?? "The server refused this request.",
+    message: (wordsKey ? CODE_WORDS[wordsKey] : undefined) ?? serverText ?? "The server refused this request.",
     code,
     boundRepositories,
   };
+}
+
+/** True when the server refused a review submit or approval for a candidate reason the form shows inline. */
+export function isReviewCandidateRefusal(error: unknown): boolean {
+  const code = describeReviewRefusal(error).code;
+  return code !== null && (code in CODE_WORDS);
 }

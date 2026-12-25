@@ -70,7 +70,7 @@ describe("ReviewCandidateForm", () => {
     expect(q("review-candidate-error")?.textContent).toContain("40-character");
   });
 
-  it("shows the server's refusal and offers the bound repositories to choose from", async () => {
+  it("shows the refusal in plain words and offers the bound repositories to choose from", async () => {
     const refusal = new ApiError("x", 422, {
       error: "This task has several repositories. Name the one the commit is in with candidateRepository.",
       code: "candidate_repository_required",
@@ -82,7 +82,7 @@ describe("ReviewCandidateForm", () => {
     const onCancel = render(onSubmit);
     act(() => setValue(q("review-candidate-sha") as HTMLInputElement, SHA));
     await act(async () => { q("review-candidate-submit")!.click(); });
-    expect(q("review-candidate-error")?.textContent).toContain("several repositories");
+    expect(q("review-candidate-error")?.textContent).toBe("This task has several repositories. Choose the one the commit is in.");
     expect(onCancel).not.toHaveBeenCalled();
 
     const select = q("review-candidate-repository") as HTMLSelectElement;
@@ -114,7 +114,7 @@ describe("ReviewCandidateForm", () => {
     expect(onSubmit).toHaveBeenCalledWith({ status: "in_review", documentRevisionId: REVISION_ID });
   });
 
-  it("shows the server's reason when a document revision is refused", async () => {
+  it("shows plain words when a document revision is refused", async () => {
     vi.spyOn(issuesApi, "listDocuments").mockResolvedValue([{ key: "plan", title: null }] as never);
     vi.spyOn(issuesApi, "listDocumentRevisions").mockResolvedValue([{ id: REVISION_ID, revisionNumber: 1 }] as never);
     const onSubmit = vi.fn().mockRejectedValue(new ApiError("x", 422, {
@@ -127,6 +127,6 @@ describe("ReviewCandidateForm", () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
     act(() => setValue(q("review-candidate-revision") as HTMLSelectElement, REVISION_ID));
     await act(async () => { q("review-candidate-submit")!.click(); });
-    expect(q("review-candidate-error")?.textContent).toBe("documentRevisionId must be a revision of a document on this task.");
+    expect(q("review-candidate-error")?.textContent).toBe("That revision is not a revision of a document on this task. Choose one from the list.");
   });
 });

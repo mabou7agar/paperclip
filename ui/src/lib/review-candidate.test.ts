@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/api-error";
-import { buildReviewSubmitUpdate, describeReviewRefusal, reviewedCandidateEcho } from "./review-candidate";
+import { buildReviewSubmitUpdate, describeReviewRefusal, isReviewCandidateRefusal, reviewedCandidateEcho } from "./review-candidate";
 
 const SHA = "b".repeat(40);
 
@@ -50,21 +50,52 @@ describe("reviewedCandidateEcho", () => {
 });
 
 describe("describeReviewRefusal", () => {
-  it("uses the server's sentence and reads the bound repositories", () => {
-    const error = new ApiError("x", 422, {
-      error: "This task has several repositories. Name the one the commit is in with candidateRepository.",
-      code: "candidate_repository_required",
-      details: { code: "candidate_repository_required", boundRepositories: ["github.com/a/b", "github.com/a/c"] },
-    });
-    expect(describeReviewRefusal(error)).toEqual({
-      message: "This task has several repositories. Name the one the commit is in with candidateRepository.",
+  const refuse = (code: string, details: Record<string, unknown> = {}) =>
+    new ApiError("x", 422, { error: `Server sentence for ${code} with candidateSha`, code, details: { code, ...details } });
+
+  it("uses plain words, not the server's sentence, for a known code, and reads the bound repositories", () => {
+    const result = describeReviewRefusal(refuse("candidate_repository_required", { boundRepositories: ["github.com/a/b", "github.com/a/c"] }));
+    expect(result).toEqual({
+      message: "This task has several repositories. Choose the one the commit is in.",
       code: "candidate_repository_required",
       boundRepositories: ["github.com/a/b", "github.com/a/c"],
     });
   });
 
-  it("falls back to plain words for a bare code", () => {
+  it("plain words for a bare code", () => {
     const error = new ApiError("Request failed: 422", 422, { error: "candidate_required", code: "candidate_required" });
     expect(describeReviewRefusal(error).message).toContain("no commit or document revision");
+  });
+
+  it("keeps the two cases of candidate_required apart", () => {
+    const none = describeReviewRefusal(refuse("candidate_required")).message;
+    const unverifiable = describeReviewRefusal(refuse("candidate_required", { reason: "candidate_unverifiable" })).message;
+    expect(none).toContain("no commit or document revision attached");
+    expect(unverifiable).toContain("repository was not accepted");
+    expect(unverifiable).not.toBe(none);
+  });
+
+  it("keeps the two cases of candidate_repository_unbound apart", () => {
+    const noRepo = describeReviewRefusal(refuse("candidate_repository_unbound", { boundRepositories: [] })).message;
+    const wrongRepo = describeReviewRefusal(refuse("candidate_repository_unbound", { boundRepositories: ["github.com/a/b"] })).message;
+    expect(noRepo).toContain("no repository linked");
+    expect(wrongRepo).toContain("not one of this task's repositories");
+  });
+
+  it.each(["candidate_unverifiable", "candidate_frozen", "candidate_ambiguous", "execution_state_changed", "candidate_document_invalid", "candidate_echo_mismatch"])(
+    "has plain words for %s", (code) => {
+      const message = describeReviewRefusal(refuse(code)).message;
+      expect(message).not.toContain("Server sentence");
+      expect(message).not.toMatch(/candidateSha|documentRevisionId|candidateRepository/);
+    });
+
+  it("shows the server's sentence only for an unknown code", () => {
+    expect(describeReviewRefusal(refuse("something_new")).message).toBe("Server sentence for something_new with candidateSha");
+  });
+
+  it("recognises review refusals for the toast filter", () => {
+    expect(isReviewCandidateRefusal(refuse("candidate_required"))).toBe(true);
+    expect(isReviewCandidateRefusal(refuse("something_new"))).toBe(false);
+    expect(isReviewCandidateRefusal(new Error("offline"))).toBe(false);
   });
 });

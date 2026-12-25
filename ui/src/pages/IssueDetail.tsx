@@ -4897,6 +4897,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       updateIssueMutation.mutate({ id: issueId!, data }, options),
     mutateAsync: (data: Record<string, unknown>) =>
       updateIssueMutation.mutateAsync({ id: issueId!, data }),
+    // Review submit and approval: the form shows a candidate refusal itself.
+    mutateAsyncInlineRefusal: (data: Record<string, unknown>) =>
+      updateIssueMutation.mutateAsync({ id: issueId!, data, inlineReviewRefusal: true }),
     isPending: updateIssueMutation.isPending,
     variables: updateIssueMutation.variables?.data,
   }), [issueId, updateIssueMutation]);
@@ -4935,7 +4938,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const handleExecutionStageDecisionSubmit = useCallback(
     async (data: Record<string, unknown>): Promise<boolean | { ok: false; reason: string }> => {
       try {
-        await updateIssue.mutateAsync(data);
+        await updateIssue.mutateAsyncInlineRefusal(data);
         return true;
       } catch (error) {
         return { ok: false, reason: describeReviewRefusal(error).message };
@@ -6761,7 +6764,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       onAddSubIssue: openNewSubIssue,
       onUpdate: handleIssuePropertiesUpdate,
       onFocusExecutionDecision: focusExecutionStageDecision,
-      onSubmitForReview: updateIssue.mutateAsync,
+      onSubmitForReview: updateIssue.mutateAsyncInlineRefusal,
       hasActiveRun: resolvedHasActiveRun,
       externalObjects: externalObjectsState.isEnabled
         ? externalObjectsState.groups
@@ -9658,7 +9661,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     onAddSubIssue={openNewSubIssue}
                     onUpdate={handleIssuePropertiesUpdate}
                     onFocusExecutionDecision={focusExecutionStageDecision}
-                    onSubmitForReview={updateIssue.mutateAsync}
+                    onSubmitForReview={updateIssue.mutateAsyncInlineRefusal}
                     inline
                     mobile
                     hasActiveRun={resolvedHasActiveRun}
@@ -9729,7 +9732,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         onAddSubIssue={openNewSubIssue}
                         onUpdate={handleIssuePropertiesUpdate}
                         onFocusExecutionDecision={focusExecutionStageDecision}
-                        onSubmitForReview={updateIssue.mutateAsync}
+                        onSubmitForReview={updateIssue.mutateAsyncInlineRefusal}
                         inline
                         hasActiveRun={resolvedHasActiveRun}
                         externalObjects={
