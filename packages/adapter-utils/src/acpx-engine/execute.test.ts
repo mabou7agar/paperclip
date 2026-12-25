@@ -159,6 +159,7 @@ function buildRuntime(
   onSetConfigOption?: (input: { key: string; value: string }) => void,
   onEnsureSession?: (input: Record<string, unknown>) => void,
   onStartTurn?: (input: Record<string, unknown>) => void,
+  script?: { events?: unknown[]; closeError?: Error; omitDone?: boolean },
 ) {
   return {
     ensureSession: async (input: Record<string, unknown>) => {
@@ -173,7 +174,9 @@ function buildRuntime(
       onStartTurn?.(input);
       return {
         events: (async function* () {
-          yield { type: "done", stopReason: "end_turn" };
+          for (const event of script?.events ?? []) yield event as never;
+          // The real acpx runtime ends the stream without a terminal event.
+          if (!script?.omitDone) yield { type: "done", stopReason: "end_turn" };
         })(),
         result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
         cancel: async () => {},
@@ -182,7 +185,9 @@ function buildRuntime(
     setConfigOption: async (input: { key: string; value: string }) => {
       onSetConfigOption?.(input);
     },
-    close: async () => {},
+    close: async () => {
+      if (script?.closeError) throw script.closeError;
+    },
   };
 }
 
@@ -205,6 +210,15 @@ async function runExecutor(
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
     ensureSessionError?: Error;
+    /** Scripted ACP events yielded before `done` (synthetic credential tests). */
+    events?: unknown[];
+    closeError?: Error;
+    omitDone?: boolean;
+    classifyOutputSafetyNotice?: AcpxEngineExecutorOptions["classifyOutputSafetyNotice"];
+    createRunSanitizer?: AcpxEngineExecutorOptions["createRunSanitizer"];
+    /** Child stderr chunks the agent writes before ensureSession fails or the turn starts. */
+    stderrDuringEnsure?: string[];
+    stderrDuringTurn?: string[];
   } = {},
 ) {
   // Skill reconciliation must never inspect or modify the developer's real
@@ -225,6 +239,8 @@ async function runExecutor(
   const ensureSessionError = options.ensureSessionError;
   const execute = createAcpxEngineExecutor({
     ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
+    ...(options.classifyOutputSafetyNotice ? { classifyOutputSafetyNotice: options.classifyOutputSafetyNotice } : {}),
+    ...(options.createRunSanitizer ? { createRunSanitizer: options.createRunSanitizer } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
       : {}),
@@ -232,11 +248,17 @@ async function runExecutor(
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
         ({ key, value }) => configOptions.push({ key, value }),
-        (input) => { sessionInputs.push(input); if (ensureSessionError) throw ensureSessionError; },
+        (input) => {
+          sessionInputs.push(input);
+          for (const chunk of options.stderrDuringEnsure ?? []) (runtimeOptions.at(-1) as { onAgentStderr?: (c: string) => void }).onAgentStderr?.(chunk);
+          if (ensureSessionError) throw ensureSessionError;
+        },
         (input) => {
           turnInputs.push(input);
+          for (const chunk of options.stderrDuringTurn ?? []) (runtimeOptions.at(-1) as { onAgentStderr?: (c: string) => void }).onAgentStderr?.(chunk);
           options.onStartTurn?.();
         },
+        { events: options.events, closeError: options.closeError, omitDone: options.omitDone },
       ) as never;
     },
   });
@@ -10330,5 +10352,684 @@ describe("ACPX issue #26122 regressions", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// OSA-1099: the run key must never reach a command line, a log, a returned
+// summary or an error. Every value below is synthetic.
+describe("ACPX engine credential sanitizer (OSA-1099, synthetic values only)", () => {
+  const HOST_KEY = "pcp_SYNTH_k3Y9aZq7LmN2";
+  const UNKNOWN_KEY = "pcp_SYNTHUNKNOWN_Zx81Qw44Rt";
+  const ARABIC = "تم إنجاز المهمة بنجاح";
+
+  async function runWithEvents(
+    events: unknown[],
+    extra: Parameters<typeof runExecutor>[1] = {},
+    config: Record<string, unknown> = {},
+  ) {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const out = await runExecutor(
+      { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd, ...config },
+      { authToken: HOST_KEY, events, ...extra },
+    );
+    const everything = JSON.stringify({ logs: out.logs, result: out.result, meta: out.meta, events: out.events });
+    return { ...out, everything, ...reconstruct(out.logs) };
+  }
+
+  /** Rebuild the ordered structured events and the per-channel text from stdout lines. */
+  function reconstruct(logs: Array<{ stream: string; text: string }>) {
+    const parsed = logs.filter((l) => l.stream === "stdout").flatMap((l) =>
+      l.text.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as Record<string, unknown>));
+    const text = parsed.filter((e) => e.type === "acpx.text_delta" && e.channel === "output").map((e) => String(e.text)).join("");
+    return { parsed, text };
+  }
+
+  // Async on purpose: spawnSync would block the event loop that serves the stub server.
+  async function spawnAsync(command: string, args: string[], env: Record<string, string | undefined>, timeoutMs: number, input?: string) {
+    const { spawn } = await import("node:child_process");
+    return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn(command, args, { env: env as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (c) => { stdout += c; });
+      child.stderr.on("data", (c) => { stderr += c; });
+      const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+      child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      child.stdin.on("error", () => {}); // the child may exit without reading stdin
+      child.stdin.end(input ?? "");
+    });
+  }
+
+  it("teaches a self-contained helper: key on curl stdin only, private capture, status-only failures (rendered note)", async () => {
+    const { meta } = await runWithEvents([], { context: { taskId: "issue-1" } });
+    const prompt = String(meta[0]?.prompt ?? "");
+    expect(prompt).not.toMatch(/-H "Authorization: Bearer \$/);
+    expect(prompt).not.toContain("--fail-with-body");
+    expect(prompt).toContain("paperclip_api() {");
+    expect(prompt).toContain("set -- -q -sS --max-redirs 0");
+    expect(prompt).toContain("-K -");
+    expect(prompt).toContain("set +x");
+    expect(prompt).toContain('paperclip_api GET "$PAPERCLIP_API_BASE/api/agents/me"');
+    expect(prompt).toContain('paperclip_api POST "$PAPERCLIP_API_BASE/api/issues/$PAPERCLIP_TASK_ID/comments" "$BODY_FILE"');
+    expect(prompt).toContain("Never retry a POST");
+    expect(prompt).not.toContain(HOST_KEY);
+  });
+
+  it("runs the rendered helper against a stub: no key in argv or xtrace, status-only failures, no request on a bad key, one mutation", async (ctx) => {
+    const probe = await spawnAsync("sh", ["-c", "command -v curl"], { PATH: process.env.PATH }, 5000);
+    if (probe.status !== 0) return ctx.skip();
+    const realCurl = probe.stdout.trim();
+    const http = await import("node:http");
+    const received: Array<{ method?: string; url?: string; auth?: string; runId?: string; body: string }> = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        received.push({ method: req.method, url: req.url, auth: String(req.headers.authorization ?? ""), runId: String(req.headers["x-paperclip-run-id"] ?? ""), body });
+        // The error bodies echo the request headers, as a misbehaving server could.
+        if (req.url === "/reset") return void req.socket.destroy(); // POST accepted, then the connection drops
+        const status = req.url === "/e401" ? 401 : req.url === "/e500" ? 500 : 200;
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(status === 200 ? '{"ok":true}' : `echo ${JSON.stringify(req.headers)}`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const { meta } = await runWithEvents([], { context: { taskId: "issue-1" } });
+      const lines = String(meta[0]?.prompt ?? "").split("\n");
+      const start = lines.findIndex((line) => line.startsWith("  paperclip_api() {"));
+      const end = lines.findIndex((line, i) => i > start && line === "  }");
+      expect(start).toBeGreaterThan(-1);
+      const helper = lines.slice(start, end + 1).join("\n");
+      const examples = lines.filter((line) => /^ {2}paperclip_api (GET|POST) /.test(line));
+      expect(examples).toHaveLength(2);
+      const root = await makeTempRoot();
+      const shim = path.join(root, "bin");
+      await fs.mkdir(shim, { recursive: true });
+      const argvLog = path.join(root, "argv.log");
+      await fs.writeFile(path.join(shim, "curl"), `#!/bin/sh\nprintf '%s\n' "$*" >> "${argvLog}"\nexec "${realCurl}" "$@"\n`, { mode: 0o755 });
+      const bodyFile = path.join(root, "body.json");
+      await fs.writeFile(bodyFile, '{"body":"hello"}');
+      const base = `http://127.0.0.1:${port}`;
+      const script = [
+        "set -x", `PAPERCLIP_API_BASE="${base}"`, `BODY_FILE="${bodyFile}"`, helper,
+        'echo "--- examples"', ...examples,
+        'echo "--- 401"; paperclip_api GET "$PAPERCLIP_API_BASE/e401"; echo "rc=$?"',
+        'echo "--- 500"; paperclip_api POST "$PAPERCLIP_API_BASE/e500" "$BODY_FILE"; echo "rc=$?"',
+        'echo "--- transport"; paperclip_api GET "http://127.0.0.1:1/x"; echo "rc=$?"',
+        'echo "--- reset"; paperclip_api POST "$PAPERCLIP_API_BASE/reset" "$BODY_FILE"; echo "rc=$?"',
+        'echo "--- badkey"; PAPERCLIP_API_KEY=\'bad"key\' paperclip_api POST "$PAPERCLIP_API_BASE/never" "$BODY_FILE"; echo "rc=$?"',
+        'echo "--- emptykey"; PAPERCLIP_API_KEY= paperclip_api GET "$PAPERCLIP_API_BASE/never"; echo "rc=$?"',
+      ].join("\n");
+      const run = await spawnAsync("bash", ["-c", script], {
+        PATH: `${shim}:${process.env.PATH}`, PAPERCLIP_API_KEY: HOST_KEY, PAPERCLIP_RUN_ID: "run-9", PAPERCLIP_TASK_ID: "issue-1",
+      }, 30_000);
+      const output = `${run.stdout}\n${run.stderr}`;
+      expect(output).not.toContain(HOST_KEY);
+      expect(output).not.toContain("echo {"); // no echoed error body reaches output
+      expect(await fs.readFile(argvLog, "utf8")).not.toContain(HOST_KEY);
+      const section = (name: string) => run.stdout.split(`--- ${name}\n`)[1]?.split("\n---")[0] ?? "";
+      expect(section("examples")).toContain('{"ok":true}');
+      expect(section("401")).toContain("HTTP 401");
+      expect(section("500")).toContain("HTTP 500");
+      expect(section("transport")).toMatch(/error: curl exit \d+/);
+      expect(section("reset")).toMatch(/error: curl exit \d+/);
+      expect(section("badkey")).toContain("error: invalid key");
+      expect(section("emptykey")).toContain("error: invalid key");
+      expect(received.filter((r) => r.url === "/never")).toHaveLength(0);
+      expect(received.filter((r) => r.url === "/reset")).toHaveLength(1); // the uncertain POST was not retried
+      expect(received.every((r) => r.auth === `Bearer ${HOST_KEY}` && r.runId === "run-9")).toBe(true);
+      const examplePosts = received.filter((r) => r.method === "POST" && r.url?.endsWith("/comments"));
+      expect(examplePosts).toHaveLength(1);
+      expect(examplePosts[0]!.body).toBe('{"body":"hello"}');
+      const argv = (await fs.readFile(argvLog, "utf8")).trim().split("\n");
+      expect(argv.every((line) => line.startsWith("-q ") && line.includes("-K -"))).toBe(true);
+      // Each agent command may run in a fresh shell: the saved helper (it holds no key) is sourced there.
+      const helperFile = path.join(root, "paperclip-api.sh");
+      await fs.writeFile(helperFile, `${helper}\n`);
+      expect(await fs.readFile(helperFile, "utf8")).not.toContain(HOST_KEY);
+      const fresh = await spawnAsync("bash", ["-c", `. "${helperFile}"; paperclip_api GET "${base}/ok"`], {
+        PATH: `${shim}:${process.env.PATH}`, PAPERCLIP_API_KEY: HOST_KEY, PAPERCLIP_RUN_ID: "run-9",
+      }, 20_000);
+      expect(fresh.stdout.trim()).toBe('{"ok":true}');
+      expect(`${fresh.stdout}${fresh.stderr}`).not.toContain(HOST_KEY);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("sanitizes every sink: deltas split across events, tool snapshots, safety notice, summary and teardown", async () => {
+    const out = await runWithEvents(
+      [
+        { type: "text_delta", stream: "output", text: "calling with Authorization: Bearer pcp_SYN" },
+        { type: "text_delta", stream: "output", text: "THUNKNOWN_Zx81" },
+        { type: "text_delta", stream: "output", text: "Qw44Rt and done " },
+        { type: "tool_call", toolCallId: "t1", title: `curl -H "Authorization: Bearer ${UNKNOWN_KEY}"`, status: "in_progress",
+          input: { command: `curl -H "Authorization: Bearer ${HOST_KEY}"`, nested: [{ [`k_${HOST_KEY}`]: `{\"authorization\":\"Bearer ${UNKNOWN_KEY}\"}` }] } },
+        { type: "tool_call", toolCallId: "t1", tag: "tool_call_update", status: "failed", text: `401 echo ${HOST_KEY}` },
+        { type: "text_delta", stream: "output", text: `${ARABIC} ${HOST_KEY} ` },
+        { type: "text_delta", stream: "output", text: "final Bearer pcp_SYNTHUNK" },
+      ],
+      {
+        closeError: new Error(`close failed Authorization: Bearer ${UNKNOWN_KEY}`),
+        classifyOutputSafetyNotice: (event: { text: string }) => (event.text.includes("NOTICE") ? { eventType: "x", title: "notice" } : null),
+      },
+    );
+    for (const secret of [HOST_KEY, UNKNOWN_KEY, "SYNTHUNKNOWN", "Zx81Qw44Rt", "pcp_SYNTHUNK"]) {
+      expect(out.everything, secret).not.toContain(secret);
+    }
+    expect(out.everything).toContain(ARABIC);
+    expect(String(out.result.summary)).toContain(ARABIC);
+    expect(out.text).toContain("calling with Authorization: Bearer ***REDACTED*** and done");
+    // Held text is released before the result event, never after it.
+    const lastDelta = out.parsed.map((e) => e.type).lastIndexOf("acpx.text_delta");
+    expect(lastDelta).toBeLessThan(out.parsed.map((e) => e.type).indexOf("acpx.result"));
+    // Every line stays valid JSON with its numbers intact.
+    expect(out.parsed.length).toBeGreaterThan(3);
+  });
+
+  it("emits a safety notice summary without the key", async () => {
+    const out = await runWithEvents(
+      [{ type: "text_delta", stream: "output", text: `NOTICE Authorization: Bearer ${UNKNOWN_KEY}` }],
+      { classifyOutputSafetyNotice: (event: { text: string }) => (event.text.includes("NOTICE") ? { eventType: "x", title: "notice" } : null) },
+    );
+    expect(out.everything).toContain("acpx.safety_notice");
+    expect(out.everything).not.toContain(UNKNOWN_KEY);
+  });
+
+  it("masks a credential-named launch env value of any length and keeps ordinary text flowing", async () => {
+    const out = await runWithEvents(
+      [{ type: "text_delta", stream: "output", text: "value sh0rt1 and ordinary words" }],
+      {},
+      { env: { SOME_SERVICE_TOKEN: "sh0rt1" } },
+    );
+    expect(out.everything).not.toContain("sh0rt1");
+    expect(out.text).toBe("value ***REDACTED*** and ordinary words");
+    expect(out.parsed.map((e) => e.type).lastIndexOf("acpx.text_delta")).toBeLessThan(out.parsed.map((e) => e.type).indexOf("acpx.result"));
+  });
+
+  it("keeps two concurrent runs with identical tool call ids isolated", async () => {
+    const eventsFor = (key: string, other: string) => [
+      { type: "tool_call", toolCallId: "same", title: "T", status: "in_progress", input: { a: `Bearer ${key}`, b: other } },
+      { type: "text_delta", stream: "output", text: `mine ${key} theirs ${other}` },
+    ];
+    const [a, b] = await Promise.all([
+      runWithEvents(eventsFor(HOST_KEY, "other_run_plain_value"), { authToken: HOST_KEY }),
+      runWithEvents(eventsFor("pcp_SYNTH_second_Zz91", "other_run_plain_value"), { authToken: "pcp_SYNTH_second_Zz91" }),
+    ]);
+    expect(a.everything).not.toContain(HOST_KEY);
+    expect(b.everything).not.toContain("pcp_SYNTH_second_Zz91");
+    expect(a.everything).toContain("other_run_plain_value");
+    expect(b.everything).toContain("other_run_plain_value");
+  });
+
+  it("falls back to fixed metadata only when a payload cannot be serialised", async () => {
+    // BigInt makes JSON.stringify throw: the line must carry no dynamic string.
+    const out = await runWithEvents([{ type: "tool_call", toolCallId: `id_${UNKNOWN_KEY}`, tag: `tag_${HOST_KEY}`, status: "in_progress", title: `Bearer ${UNKNOWN_KEY}`, input: { n: BigInt(10) } }]);
+    expect(out.everything).not.toContain(UNKNOWN_KEY);
+    expect(out.everything).not.toContain(HOST_KEY);
+    expect(out.parsed.find((e) => e.redacted === true)).toEqual({ type: "acpx.tool_call", status: "in_progress", redacted: true });
+  });
+
+  it("keeps a credential masked when a tool event arrives in the middle of it (every split position)", async () => {
+    const cases = [
+      { label: "registered key", secret: HOST_KEY, prefix: "value ", suffix: " end", fragments: ["k3Y9aZq7LmN2", "SYNTH_k3"], expected: "value ***REDACTED*** end" },
+      { label: "unknown Bearer value", secret: UNKNOWN_KEY, prefix: "value Bearer ", suffix: " end", fragments: ["Zx81Qw44Rt", "UNKNOWN_Z"], expected: "value Bearer ***REDACTED*** end" },
+    ];
+    const tools: Array<{ label: string; event: Record<string, unknown> }> = [
+      { label: "tool_call_update", event: { type: "tool_call", toolCallId: "t1", tag: "tool_call_update", status: "in_progress", title: "T" } },
+      { label: "new tool_call", event: { type: "tool_call", toolCallId: "t2", status: "pending", title: "T2" } },
+    ];
+    for (const omitDone of [false, true]) {
+    for (const c of cases) {
+      for (const tool of tools) {
+        for (let i = 0; i <= c.secret.length; i += 1) {
+          const out = await runWithEvents([
+            { type: "text_delta", stream: "output", text: `${c.prefix}${c.secret.slice(0, i)}` },
+            tool.event,
+            { type: "text_delta", stream: "output", text: `${c.secret.slice(i)}${c.suffix}` },
+          ], { omitDone });
+          const where = `${c.label} / ${tool.label} / split ${i} / ${omitDone ? "no done event" : "done event"}`;
+          expectHeldTextBeforeResult(out.parsed, where);
+          expect(out.text, where).toBe(c.expected);
+          for (const secretPart of [c.secret, ...c.fragments]) {
+            expect(out.everything, `${where} leaks ${secretPart}`).not.toContain(secretPart);
+          }
+          // The summary is the last output segment; a new tool call starts a new one,
+          // so only an update keeps the whole text in one segment.
+          const summary = String(out.result.summary);
+          if (tool.label === "tool_call_update") expect(summary, where).toBe(c.expected);
+          for (const secretPart of [c.secret, ...c.fragments]) expect(summary, `${where} summary leaks ${secretPart}`).not.toContain(secretPart);
+        }
+      }
+    }
+    }
+  }, 600_000);
+
+  function expectHeldTextBeforeResult(parsed: Array<Record<string, unknown>>, where: string) {
+    const types = parsed.map((e) => e.type);
+    const result = types.indexOf("acpx.result");
+    if (result >= 0) expect(types.lastIndexOf("acpx.text_delta"), `${where}: text after result`).toBeLessThan(result);
+  }
+
+  // Ordinary words that look like the start of a credential are held back briefly;
+  // they must still end up in the summary, in the segment they were written in.
+  describe.each([{ omitDone: false }, { omitDone: true }])("run summary with held words (omitDone=$omitDone)", ({ omitDone }) => {
+    const text = (t: string) => ({ type: "text_delta", stream: "output", text: t });
+    const newCall = { type: "tool_call", toolCallId: "n1", status: "pending", title: "Run" };
+    const updateCall = { type: "tool_call", toolCallId: "n1", tag: "tool_call_update", status: "in_progress", title: "Run" };
+    const summaryCases: Array<{ name: string; events: unknown[]; summary: string; text: string }> = [
+      { name: "last word of the turn", events: [text("Here is the new token")], summary: "Here is the new token", text: "Here is the new token" },
+      { name: "held word, then a new tool call, nothing after", events: [text("I checked the token"), newCall], summary: "I checked the token", text: "I checked the token" },
+      { name: "held word, new tool call, more text", events: [text("I will reset the password"), newCall, text("All done.")], summary: "All done.", text: "I will reset the passwordAll done." },
+      { name: "held word and a tool update", events: [text("I checked the token"), updateCall, text(" now")], summary: "I checked the token now", text: "I checked the token now" },
+    ];
+    for (const c of summaryCases) {
+      it(c.name, async () => {
+        const out = await runWithEvents(c.events, { omitDone });
+        expect(out.text).toBe(c.text);
+        expect(String(out.result.summary)).toBe(c.summary);
+        expectHeldTextBeforeResult(out.parsed, c.name);
+      });
+    }
+  });
+
+  it("keeps every log line valid JSON when a very short credential is registered", async () => {
+    const out = await runWithEvents(
+      [{ type: "status", text: "usage", tag: "usage_update", used: 101, size: 1000 }, { type: "text_delta", stream: "output", text: "n=1" }],
+      {},
+      { env: { SOME_SERVICE_TOKEN: "1" } },
+    );
+    const status = out.parsed.find((e) => e.type === "acpx.status");
+    expect(status).toMatchObject({ used: 101, size: 1000 });
+    expect(out.text).toBe("n=***REDACTED***");
+  });
+
+  it("masks everything rather than skipping a credential once the form limit is exceeded", async () => {
+    const env: Record<string, string> = {};
+    for (let i = 0; i < 1100; i += 1) env[`SYNTH_${i}_TOKEN`] = `synthetic-credential-value-${i}`;
+    const out = await runWithEvents([{ type: "text_delta", stream: "output", text: `late ${HOST_KEY} value` }], {}, { env });
+    expect(out.everything).not.toContain(HOST_KEY);
+  });
+
+
+  it("fails closed on every output when the sanitizer itself throws", async () => {
+    const { createRunOutputSanitizer } = await import("./run-output-sanitizer.js");
+    const out = await runWithEvents(
+      [
+        { type: "text_delta", stream: "output", text: `Bearer ${UNKNOWN_KEY}` },
+        { type: "tool_call", toolCallId: `id_${HOST_KEY}`, tag: `tag_${UNKNOWN_KEY}`, status: "in_progress", title: "x", input: { h: `Bearer ${UNKNOWN_KEY}` } },
+        { type: "text_delta", stream: "output", text: `after ${UNKNOWN_KEY}` },
+      ],
+      {
+        closeError: new Error(`close ${UNKNOWN_KEY}`),
+        createRunSanitizer: () => {
+          const real = createRunOutputSanitizer();
+          return {
+            ...real,
+            sanitizeText: () => { throw new Error("injected"); },
+            sanitizeValue: () => { throw new Error("injected"); },
+            createDeltaStream: () => { throw new Error("injected"); },
+          };
+        },
+      },
+    );
+    expect(out.everything).not.toContain(UNKNOWN_KEY);
+    expect(out.everything).not.toContain(HOST_KEY);
+    expect(String(out.result.summary ?? "")).not.toContain(UNKNOWN_KEY);
+    // Only fixed metadata survives a sanitizer fault: the dynamic id and tag are dropped.
+    const failed = out.parsed.find((e) => e.type === "acpx.tool_call" && e.redacted === true);
+    expect(failed).toEqual({ type: "acpx.tool_call", status: "in_progress", redacted: true });
+  });
+
+  describe("child stderr, failure tail and thrown errors", () => {
+    async function withServerStderr<T>(body: () => Promise<T>): Promise<{ value: T; written: string }> {
+      const original = process.stderr.write;
+      const writes: string[] = [];
+      process.stderr.write = ((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; }) as typeof process.stderr.write;
+      try {
+        const value = await body();
+        return { value, written: writes.join("") };
+      } finally {
+        process.stderr.write = original;
+      }
+    }
+    async function stderrRun(runId: string, extra: Parameters<typeof runExecutor>[1], config: Record<string, unknown> = {}) {
+      const root = await makeTempRoot();
+      const stateDir = path.join(root, "state");
+      const cwd = path.join(root, "worktree");
+      await fs.mkdir(cwd, { recursive: true });
+      const { value, written } = await withServerStderr(() =>
+        runExecutor({ agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd, ...config }, { authToken: HOST_KEY, runId, ...extra }));
+      const file = await fs.readFile(path.join(stateDir, "run-stderr", `${runId}.log`), "utf8").catch(() => "");
+      return { ...value, written, file, stateDir, everything: JSON.stringify({ logs: value.logs, result: value.result }) };
+    }
+
+    it("masks a registered key and an unknown Bearer value in child stderr at every split position (file and server stderr)", async () => {
+      const cases = [
+        { secret: HOST_KEY, wrap: (v: string) => `Command failed: curl -H "Authorization: Bearer ${v}" https://x\n`, fragments: ["k3Y9aZq7LmN2", "SYNTH_k3"] },
+        { secret: UNKNOWN_KEY, wrap: (v: string) => `request headers: Bearer ${v}\n`, fragments: ["Zx81Qw44Rt", "UNKNOWN_Z"] },
+      ];
+      for (const c of cases) {
+        const chunks: string[] = [];
+        for (let i = 0; i <= c.secret.length; i += 1) {
+          const whole = c.wrap(c.secret);
+          const at = whole.indexOf(c.secret) + i;
+          chunks.push(whole.slice(0, at), whole.slice(at));
+        }
+        const out = await stderrRun(`run-stderr-split-${c.secret.length}`, { stderrDuringTurn: chunks });
+        for (const part of [c.secret, ...c.fragments]) {
+          expect(out.file, `file leaks ${part}`).not.toContain(part);
+          expect(out.written, `server stderr leaks ${part}`).not.toContain(part);
+        }
+        expect(out.file).toContain("***REDACTED***");
+        expect(out.written).toContain("***REDACTED***");
+      }
+    });
+
+    it("keeps ordinary stderr and the nes/close lines in the file unchanged", async () => {
+      const out = await stderrRun("run-stderr-ordinary", {
+        stderrDuringTurn: ["Error handling request { method: 'nes/close' } { code: -32601 }\n", "some genuine crash: TypeError\n", `${ARABIC}\n`],
+      });
+      expect(out.file).toContain("nes/close");
+      expect(out.file).toContain("some genuine crash: TypeError");
+      expect(out.file).toContain(ARABIC);
+      expect(out.written).not.toContain("nes/close");
+      expect(out.written).toContain("some genuine crash: TypeError");
+      expect(out.written).toContain(ARABIC);
+    });
+
+    it("masks a key that sits across the 4,096-byte failure tail cut (run log and acpx.error)", async () => {
+      // The raw file tail would start 10 chars into the key.
+      const out = await stderrRun("run-stderr-tail-cut", {
+        ensureSessionError: new Error("session/new failed"),
+        expectedExitCode: 1,
+        stderrDuringEnsure: ["A".repeat(100), HOST_KEY, "B".repeat(4084)],
+      });
+      for (const part of [HOST_KEY, "k3Y9aZq7LmN2", "aZq7LmN2"]) {
+        expect(out.everything, `leaks ${part}`).not.toContain(part);
+        expect(out.file, `file leaks ${part}`).not.toContain(part);
+        expect(out.written, `stderr leaks ${part}`).not.toContain(part);
+      }
+      const errorLine = reconstruct(out.logs).parsed.find((e) => e.type === "acpx.error");
+      expect(String(errorLine?.childStderrTail ?? "")).toContain("BBBB");
+    });
+
+    it("masks a key split across the ensureSession failure without a trailing newline", async () => {
+      const out = await stderrRun("run-stderr-held", {
+        ensureSessionError: new Error("session/new failed"),
+        expectedExitCode: 1,
+        stderrDuringEnsure: [`failed with Bearer ${UNKNOWN_KEY.slice(0, 12)}`],
+      });
+      for (const part of [UNKNOWN_KEY, UNKNOWN_KEY.slice(0, 12), "SYNTHUNKNOWN"]) {
+        expect(out.everything, `leaks ${part}`).not.toContain(part);
+        expect(out.file, `file leaks ${part}`).not.toContain(part);
+        expect(out.written, `stderr leaks ${part}`).not.toContain(part);
+      }
+    });
+
+    it("keeps masking stderr that arrives after the run has returned", async () => {
+      const root = await makeTempRoot();
+      const stateDir = path.join(root, "state");
+      const cwd = path.join(root, "worktree");
+      await fs.mkdir(cwd, { recursive: true });
+      const { value, written } = await withServerStderr(async () => {
+        const ran = await runExecutor({ agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd }, { authToken: HOST_KEY, runId: "run-stderr-late" });
+        const late = ran.runtimeOptions[0] as { onAgentStderr?: (c: string) => void };
+        late.onAgentStderr?.(`late failure Bearer ${UNKNOWN_KEY}\n`);
+        late.onAgentStderr?.(`late failure with ${HOST_KEY}\n`);
+        return ran;
+      });
+      void value;
+      const file = await fs.readFile(path.join(stateDir, "run-stderr", "run-stderr-late.log"), "utf8");
+      for (const part of [HOST_KEY, UNKNOWN_KEY]) {
+        expect(file, `file leaks ${part}`).not.toContain(part);
+        expect(written, `stderr leaks ${part}`).not.toContain(part);
+      }
+      expect(file).toContain("late failure");
+    });
+
+    describe("a key split across a stderr release is still masked", () => {
+      const secrets = [
+        { name: "registered key", secret: HOST_KEY, pre: "late failure ", post: " end\n" },
+        { name: "unknown Bearer", secret: UNKNOWN_KEY, pre: "late failure Bearer ", post: " end\n" },
+      ];
+      const leaked = (text: string, secret: string) => {
+        const core = secret.slice(4);
+        for (let i = 0; i + 5 <= core.length; i += 1) if (text.includes(core.slice(i, i + 5))) return true;
+        return false;
+      };
+      for (const mode of ["both halves after return", "first half before failure, rest after return", "first half before normal end, rest after return"] as const) {
+        for (const c of secrets) {
+          it(`${mode} / ${c.name}`, async () => {
+            const badFile: number[] = []; const badServer: number[] = [];
+            for (let i = 1; i < c.secret.length; i += 1) {
+              const root = await makeTempRoot(); const stateDir = path.join(root, "state"); const cwd = path.join(root, "worktree");
+              await fs.mkdir(cwd, { recursive: true });
+              const a = c.pre + c.secret.slice(0, i); const b = c.secret.slice(i) + c.post;
+              const { written } = await withServerStderr(async () => {
+                const ran = await runExecutor({ agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd }, {
+                  authToken: HOST_KEY, runId: "run-split-stderr",
+                  ...(mode.startsWith("first half before failure") ? { ensureSessionError: new Error("session/new failed"), expectedExitCode: 1, stderrDuringEnsure: [a] } : {}),
+                  ...(mode.startsWith("first half before normal") ? { stderrDuringTurn: [a] } : {}),
+                });
+                const late = ran.runtimeOptions[0] as { onAgentStderr?: (c: string) => void };
+                if (mode.startsWith("both")) late.onAgentStderr?.(a);
+                late.onAgentStderr?.(b);
+              });
+              const file = await fs.readFile(path.join(stateDir, "run-stderr", "run-split-stderr.log"), "utf8").catch(() => "");
+              if (leaked(file, c.secret)) { badFile.push(i); }
+              if (leaked(written, c.secret)) badServer.push(i);
+            }
+            expect(badFile.length + badServer.length).toBe(0);
+          });
+        }
+      }
+      it("ordinary stderr is unchanged", async () => {
+        const words = ["the token", " password", "\n", " Bearer", " reset it\n", "تم إنجاز", " api", " Error: boom\n    at x (y.ts:1:2)\n", " basic test.", " a"];
+        let seed = 7; const r = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+        let bad = 0, masked = 0; const show: string[] = [];
+        for (let n = 0; n < 300; n += 1) {
+          const chunks = Array.from({ length: 1 + Math.floor(r() * 7) }, () => words[Math.floor(r() * words.length)]!);
+          const out = await stderrRun(`run-ord-${n}`, { stderrDuringTurn: chunks });
+          if (out.file.includes("REDACTED")) { masked += 1; continue; }
+          if (out.file !== chunks.join("")) { bad += 1; if (show.length < 5) show.push(JSON.stringify({ chunks, got: out.file })); }
+        }
+        expect(bad).toBe(0);
+      });
+    });
+
+    it("writes a fixed note, never the chunk, when the sanitizer fails", async () => {
+      const { createRunOutputSanitizer } = await import("./run-output-sanitizer.js");
+      const out = await stderrRun("run-stderr-fault", {
+        createRunSanitizer: () => ({
+          ...createRunOutputSanitizer(),
+          sanitizeText: () => { throw new Error("injected"); },
+          createDeltaStream: () => { throw new Error("injected"); },
+        }),
+        stderrDuringTurn: [`boom ${HOST_KEY} Bearer ${UNKNOWN_KEY}\n`],
+      });
+      for (const part of [HOST_KEY, UNKNOWN_KEY]) {
+        expect(out.file).not.toContain(part);
+        expect(out.written).not.toContain(part);
+      }
+      expect(out.file).toContain("Child stderr withheld");
+    });
+
+    it("masks a thrown error's message, stack and cause, and withholds them if sanitizing fails", async () => {
+      const { protectThrownError } = await import("./execute.js");
+      const { createRunOutputSanitizer } = await import("./run-output-sanitizer.js");
+      const sanitizer = createRunOutputSanitizer();
+      sanitizer.registerCredential(HOST_KEY, { essential: true });
+      const inner = new Error(`inner Bearer ${UNKNOWN_KEY} and ${HOST_KEY}`);
+      const err = new Error(`Command failed: curl ${HOST_KEY}`, { cause: inner });
+      expect(err.stack).toContain(HOST_KEY);
+      protectThrownError(err, sanitizer);
+      for (const part of [HOST_KEY, UNKNOWN_KEY]) {
+        expect(err.message).not.toContain(part);
+        expect(err.stack ?? "").not.toContain(part);
+        expect(inner.message).not.toContain(part);
+        expect(inner.stack ?? "").not.toContain(part);
+      }
+      expect(err.message).toContain("Command failed");
+
+      const failing = new Error(`oops ${HOST_KEY}`, { cause: `str ${HOST_KEY}` });
+      protectThrownError(failing, { ...sanitizer, sanitizeText: () => { throw new Error("injected"); } });
+      expect(JSON.stringify([failing.message, failing.stack, failing.cause])).not.toContain(HOST_KEY);
+    });
+  });
+
+  describe("randomised runs (fixed seeds, synthetic values)", () => {
+    const rng = (seed: number) => () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const T = (t: string, stream = "output") => ({ type: "text_delta", stream, text: t });
+    const NEW = (n: number) => ({ type: "tool_call", toolCallId: `n${n}`, status: "pending", title: "Run" });
+    const UPD = (n: number) => ({ type: "tool_call", toolCallId: `n${n}`, tag: "tool_call_update", status: "in_progress", title: "Run" });
+    const oracle = (events: any[]) => {
+      const segs = [""];
+      for (const e of events) {
+        if (e.type === "text_delta" && e.stream === "output") segs[segs.length - 1] += e.text;
+        else if (e.type === "tool_call" && e.tag !== "tool_call_update") segs.push("");
+      }
+      return [...segs].reverse().map((s) => s.trim()).find(Boolean) ?? "end_turn";
+    };
+    it("two new tool calls after a held word", async () => {
+      const out = await runWithEvents([T("I checked the token"), NEW(1), NEW(2)], { omitDone: true });
+      expect(out.result.summary).toBe("I checked the token");
+    });
+    it("fuzz ordinary text", async () => {
+      const words = ["the token", " password", "s", " Bearer", " ", "تم إنجاز", " Done.", "\n", " secret", " author", " api", " a", " reset it", " \"token\"", ", ok"];
+      let bad = 0, badText = 0, masked = 0; const show: string[] = [];
+      const N = 1500;
+      for (let n = 0; n < N; n += 1) {
+        const r = rng(n + 1); r(); r();
+        const events: any[] = [];
+        const len = 1 + Math.floor(r() * 7);
+        for (let i = 0; i < len; i += 1) {
+          const x = r();
+          events.push(x < 0.6 ? T(words[Math.floor(r() * words.length)]!) : x < 0.8 ? NEW(i) : x < 0.9 ? UPD(i) : T(" thinking token", "thought"));
+        }
+        const out = await runWithEvents(events, { omitDone: n % 2 === 0 });
+        const raw = events.filter((e) => e.type === "text_delta" && e.stream === "output").map((e) => e.text).join("");
+        if (JSON.stringify(out.logs).includes("REDACTED")) { masked += 1; continue; }
+        if (out.text !== raw) { badText += 1; if (show.length < 12) show.push("TEXT " + JSON.stringify({ raw, got: out.text })); }
+        const want = oracle(events);
+        if (String(out.result.summary) !== want) { bad += 1; if (show.length < 12) show.push("SUMMARY " + JSON.stringify({ ev: events.map((e) => e.type === "tool_call" ? (e.tag ? "UPD" : "NEW") : e.stream === "thought" ? "THOUGHT" : e.text), want, got: out.result.summary })); }
+      }
+      // Masked runs are skipped above, so bound how many there may be: a pass must mean
+      // that nearly all 1,500 runs were compared and found unchanged.
+      expect(masked, `masked runs: ${masked} of ${N}`).toBeLessThanOrEqual(100);
+      expect(bad + badText, show.join("\n")).toBe(0);
+    }, 400_000);
+    it("fuzz secrets", async () => {
+      let leaks = 0; const show: string[] = []; const N = 1500;
+      for (let n = 0; n < N; n += 1) {
+        const r = rng(n + 77777); r(); r();
+        const known = n % 2 === 0; const secret = known ? HOST_KEY : UNKNOWN_KEY;
+        const pre = known ? ["value ", "see:", "\"", "Authorization: Bearer ", ""][Math.floor(r() * 5)]! : ["Bearer ", "Authorization: Bearer ", "{\"authorization\":\"Bearer "][Math.floor(r() * 3)]!;
+        const whole = pre + secret + [" end", "\" x", "\n", ""][Math.floor(r() * 4)]!;
+        const stream = r() < 0.8 ? "output" : "thought";
+        const events: any[] = []; let at = 0; let k = 0;
+        while (at < whole.length) {
+          const step = 1 + Math.floor(r() * 12); events.push(T(whole.slice(at, at + step), stream)); at += step;
+          const x = r(); k += 1;
+          if (x < 0.25) events.push(NEW(k)); else if (x < 0.4) events.push(UPD(k)); else if (x < 0.5) events.push(T(" other", stream === "output" ? "thought" : "output"));
+          else if (x < 0.6) events.push({ type: "status", text: "usage", tag: "usage_update", used: 5, size: 10 });
+        }
+        const out = await runWithEvents(events, { omitDone: r() < 0.7 });
+        const views = [out.everything, String(out.result.summary), out.parsed.filter((e) => e.type === "acpx.text_delta" && e.channel === stream).map((e) => e.text).join("")];
+        const core = secret.slice(4);
+        let hit = "";
+        for (let i = 0; i + 5 <= core.length && !hit; i += 1) if (views.some((v) => v.includes(core.slice(i, i + 5)))) hit = core.slice(i, i + 5);
+        if (hit) { leaks += 1; if (show.length < 8) show.push(JSON.stringify({ n, hit, ev: events.map((e) => e.type === "tool_call" ? (e.tag ? "UPD" : "NEW") : e.type === "status" ? "STATUS" : `${e.stream[0]}:${e.text}`), text: views[2], summary: views[1] })); }
+      }
+      expect(leaks, show.join("\n")).toBe(0);
+    }, 400_000);
+      it("keeps ordinary uses of the word basic in the log and the summary", async () => {
+      const out = await runWithEvents([T("I added basic end-to-end tests"), NEW(1), T("This is only a basic test.")], { omitDone: true });
+      expect(out.text).toBe("I added basic end-to-end testsThis is only a basic test.");
+      expect(out.result.summary).toBe("This is only a basic test.");
+    });
+    it("masks the value after an Authorization Basic or Bearer scheme, letters only or not", async () => {
+      for (const header of ["Authorization: Basic dXNlcjpwYXNz", "Authorization: Bearer abc"]) {
+        for (let i = 0; i <= header.length; i += 1) {
+          const out = await runWithEvents([T(`${header.slice(0, i)}`), NEW(1), T(`${header.slice(i)} more`)], { omitDone: i % 2 === 0 });
+          expect(out.text, `${header} @${i}`).toBe(`${header.slice(0, header.lastIndexOf(" ") + 1)}***REDACTED*** more`);
+        }
+      }
+    }, 120_000);
+  });
+
+
+  describe("generated Python wrapper against a stub (401/500 echo, transport failure, timeout after POST)", () => {
+    it("never prints the key or retries a mutation, whatever the stub does", async (ctx) => {
+      const probe = await spawnAsync("sh", ["-c", "command -v curl && command -v python3"], { PATH: process.env.PATH }, 5000);
+      if (probe.status !== 0) return ctx.skip();
+      const http = await import("node:http");
+      const posts: string[] = [];
+      const server = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          if (req.method === "POST") posts.push(req.url ?? "");
+          if (req.url === "/hang") return; // accepted, never answered
+          const status = req.url === "/e401" ? 401 : req.url === "/e500" ? 500 : 200;
+          res.writeHead(status);
+          res.end(`echo ${JSON.stringify(req.headers)}`);
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const port = (server.address() as { port: number }).port;
+        const root = await makeTempRoot();
+        const script = path.join(root, "call.py");
+        await fs.writeFile(script, [
+          "import os, subprocess, sys",
+          "key = os.environ['PAPERCLIP_API_KEY']",
+          "if not key or any(c in key for c in '\\r\\n\"'):",
+          "    print('error: invalid key'); sys.exit(2)",
+          "url = sys.argv[2]",
+          "args = ['curl', '-q', '-sS', '--max-redirs', '0', '-m', '1', '-K', '-', '-o', '/dev/null', '-w', '%{http_code}', '-X', sys.argv[1], url]",
+          "try:",
+          "    if os.environ.get('FORCE_EXC'): raise RuntimeError('boom ' + key)",
+          "    r = subprocess.run(args, input='header = \"Authorization: Bearer %s\"\\n' % key, capture_output=True, text=True, timeout=5)",
+          "except subprocess.TimeoutExpired:",
+          "    print('error: timeout'); sys.exit(3)",
+          "except Exception as e:",
+          "    print('error: ' + type(e).__name__); sys.exit(3)",
+          "print('status ' + r.stdout.strip() if r.returncode == 0 else 'error: curl exit %d' % r.returncode)",
+        ].join("\n"));
+        // Record the arguments curl receives; the key may only ever be on its stdin.
+        const shim = path.join(root, "bin");
+        await fs.mkdir(shim, { recursive: true });
+        const realCurl = (await spawnAsync("sh", ["-c", "command -v curl"], { PATH: process.env.PATH }, 5000)).stdout.trim();
+        const argvLog = path.join(root, "argv.log");
+        await fs.writeFile(path.join(shim, "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argvLog}"\nexec "${realCurl}" "$@"\n`, { mode: 0o755 });
+        const call = (method: string, target: string, p = port, extra: Record<string, string> = {}) =>
+          spawnAsync("bash", ["-x", "-c", `python3 "${script}" ${method} "http://127.0.0.1:${p}${target}"`], { PATH: `${shim}:${process.env.PATH}`, PAPERCLIP_API_KEY: HOST_KEY, ...extra }, 15_000);
+        const ok = await call("GET", "/ok");
+        const e401 = await call("GET", "/e401");
+        const e500 = await call("POST", "/e500");
+        const transport = await call("GET", "/ok", 1);
+        const hang = await call("POST", "/hang");
+        const forced = await call("POST", "/ok", port, { FORCE_EXC: "1" });
+        for (const r of [ok, e401, e500, transport, hang, forced]) expect(`${r.stdout}${r.stderr}`).not.toContain(HOST_KEY);
+        expect(ok.stdout).toContain("status 200");
+        expect(e401.stdout).toContain("status 401");
+        expect(e500.stdout).toContain("status 500");
+        expect(transport.stdout).toContain("error: curl exit");
+        expect(hang.stdout).toContain("error: curl exit 28");
+        expect(posts.filter((p) => p === "/hang")).toHaveLength(1);
+        expect(forced.stdout).toContain("error: RuntimeError");
+        expect(posts.filter((p) => p === "/ok")).toHaveLength(0); // the forced exception sent nothing
+        const argv = (await fs.readFile(argvLog, "utf8")).trim().split("\n");
+        expect(argv.length).toBeGreaterThanOrEqual(5);
+        expect(argv.every((line) => line.startsWith("-q ") && line.includes("-K -") && !line.includes(HOST_KEY))).toBe(true);
+      } finally {
+        server.closeAllConnections?.();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }, 60_000);
   });
 });

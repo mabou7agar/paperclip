@@ -1663,6 +1663,9 @@ POST /api/responsibilities/{responsibilityId}/status-report
 
 Keep the credential in memory or pass it directly from the secure source; do not place the literal value in the command text or echo it. The example assumes `PROPOSED_SECRET_VALUE` is already populated without printing it:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```bash
 PAPERCLIP_API_BASE="${PAPERCLIP_API_URL%/}"
 PAPERCLIP_API_BASE="${PAPERCLIP_API_BASE%/api}"
@@ -1670,12 +1673,9 @@ jq -n \
   --arg name "integrations/vendor/api-token" \
   --arg value "$PROPOSED_SECRET_VALUE" \
   --arg justification "Credential supplied for the current task" \
-  '{kind:"secret", name:$name, value:$value, justification:$justification}' |
-curl -s -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  --data-binary @- \
-  "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals"
+  '{kind:"secret", name:$name, value:$value, justification:$justification}' > "$BODY_FILE"
+paperclip_api POST "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals" "$BODY_FILE"
+rm -f "$BODY_FILE"   # the body file holds the secret value
 unset PROPOSED_SECRET_VALUE
 ```
 
@@ -1700,12 +1700,8 @@ jq -n \
   --arg secretProposalId "$SECRET_PROPOSAL_ID" \
   --arg configPath "env.VENDOR_API_TOKEN" \
   --arg justification "Inject the approved credential into my adapter environment" \
-  '{kind:"binding", secretProposalId:$secretProposalId, configPath:$configPath, justification:$justification}' |
-curl -s -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  --data-binary @- \
-  "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals"
+  '{kind:"binding", secretProposalId:$secretProposalId, configPath:$configPath, justification:$justification}' > "$BODY_FILE"
+paperclip_api POST "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals" "$BODY_FILE"
 ```
 
 A binding must specify exactly one of `secretProposalId`, `secretId`, or `sourceConfigPath`. `configPath` accepts `env.<KEY>` for environment injection or `access.<ALIAS>` for API-only access. Under the default `self_and_reports` policy, `targetAgentId` may identify a downward report of the proposer; omitting it targets the proposer. Other targets are denied, and approval rechecks the current chain of command.
@@ -1721,12 +1717,8 @@ jq -n \
   --arg sourceConfigPath "access.openai_api_key" \
   --arg configPath "access.evals_openai_api_key" \
   --arg justification "Use the existing OpenAI credential under the eval-specific alias" \
-  '{kind:"binding", sourceConfigPath:$sourceConfigPath, configPath:$configPath, justification:$justification}' |
-curl -s -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  --data-binary @- \
-  "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals"
+  '{kind:"binding", sourceConfigPath:$sourceConfigPath, configPath:$configPath, justification:$justification}' > "$BODY_FILE"
+paperclip_api POST "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals" "$BODY_FILE"
 ```
 
 `sourceConfigPath` must name an existing binding on the proposing agent; another agent's path and an unknown path both return `404`. Omit `targetAgentId` to bind the alias back to yourself. Supplying more than one source selector (`sourceConfigPath`, `secretId`, or `secretProposalId`) is rejected.
@@ -1744,9 +1736,7 @@ The card uses `continuationPolicy: "wake_assignee"`. On resolution the issue ass
 **After any secret card resolves, re-verify through `GET /api/agents/me/secrets`. Acceptance is not execution.** On the resumed run, call:
 
 ```bash
-curl -s \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  "$PAPERCLIP_API_BASE/api/agents/me/secrets"
+paperclip_api GET "$PAPERCLIP_API_BASE/api/agents/me/secrets"
 ```
 
 Confirm the expected secret metadata and delivery are present before using the new binding. If the wake reports `failed`, or the metadata is absent, treat the alias as unavailable, inspect the failure comment, fix the cause, and submit a fresh proposal. Never infer success merely because the card says accepted.

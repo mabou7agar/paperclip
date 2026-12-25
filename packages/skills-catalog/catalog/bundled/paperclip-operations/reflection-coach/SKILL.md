@@ -60,9 +60,11 @@ Every proposal must satisfy all of these:
 
 ### 1) Confirm target and scope
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```sh
-curl -sS "$PAPERCLIP_API_URL/api/agents/<targetAgentId>" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY"
+paperclip_api GET "$PAPERCLIP_API_URL/api/agents/<targetAgentId>"
 ```
 
 Record `name`, `role`, `reportsTo`, `adapterType`, `adapterConfig.instructionsFilePath` (where `AGENTS.md` lives), and current assigned skills via `GET /api/agents/<targetAgentId>/skills`. Refuse and exit if `targetAgentId == $PAPERCLIP_AGENT_ID`.
@@ -70,15 +72,14 @@ Record `name`, `role`, `reportsTo`, `adapterType`, `adapterConfig.instructionsFi
 ### 2) Pull the recent record
 
 ```sh
-curl -sS "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?assigneeAgentId=<targetAgentId>&status=done,in_review,blocked&limit=25" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY"
+paperclip_api GET "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?assigneeAgentId=<targetAgentId>&status=done,in_review,blocked&limit=25"
 ```
 
 For each issue, pull the trajectory substrate — the issue body and its comments:
 
 ```sh
-curl -sS "$PAPERCLIP_API_URL/api/issues/<issueId>" -H "Authorization: Bearer $PAPERCLIP_API_KEY"
-curl -sS "$PAPERCLIP_API_URL/api/issues/<issueId>/comments" -H "Authorization: Bearer $PAPERCLIP_API_KEY"
+paperclip_api GET "$PAPERCLIP_API_URL/api/issues/<issueId>"
+paperclip_api GET "$PAPERCLIP_API_URL/api/issues/<issueId>/comments"
 ```
 
 Keep status transitions, blocker reasons, reviewer comments, approval outcomes, human corrections, and PR-link comments. Comments are the closest thing Paperclip has to an execution trace — treat them as first-class evidence.

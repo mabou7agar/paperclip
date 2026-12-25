@@ -6,9 +6,11 @@ Use this reference to choose task file placement or inspect and run workspace se
 
 Start from the issue, not from memory:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```sh
-curl -sS -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/heartbeat-context"
+paperclip_api GET "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/heartbeat-context"
 ```
 
 Read `currentExecutionWorkspace`:
@@ -40,28 +42,22 @@ Prefer Paperclip-managed runtime service controls over manual `pnpm dev &` or ad
 
 ```sh
 # Start all configured services; waits for configured readiness checks.
-curl -sS -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -H "Content-Type: application/json" \
-  "$PAPERCLIP_API_URL/api/execution-workspaces/<workspace-id>/runtime-services/start" \
-  -d '{}'
+cat > "$BODY_FILE" <<'JSON'
+{}
+JSON
+paperclip_api POST "$PAPERCLIP_API_URL/api/execution-workspaces/<workspace-id>/runtime-services/start" "$BODY_FILE"
 
 # Restart all configured services.
-curl -sS -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -H "Content-Type: application/json" \
-  "$PAPERCLIP_API_URL/api/execution-workspaces/<workspace-id>/runtime-services/restart" \
-  -d '{}'
+cat > "$BODY_FILE" <<'JSON'
+{}
+JSON
+paperclip_api POST "$PAPERCLIP_API_URL/api/execution-workspaces/<workspace-id>/runtime-services/restart" "$BODY_FILE"
 
 # Stop all running services.
-curl -sS -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -H "Content-Type: application/json" \
-  "$PAPERCLIP_API_URL/api/execution-workspaces/<workspace-id>/runtime-services/stop" \
-  -d '{}'
+cat > "$BODY_FILE" <<'JSON'
+{}
+JSON
+paperclip_api POST "$PAPERCLIP_API_URL/api/execution-workspaces/<workspace-id>/runtime-services/stop" "$BODY_FILE"
 ```
 
 To target a configured service, pass one of:

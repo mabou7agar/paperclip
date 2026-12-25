@@ -232,22 +232,21 @@ bash skills/paperclip/scripts/paperclip-upload-artifact.sh render.bin \
 If the helper is unavailable, use the same API shape:
 
 ```sh
-curl -sS -X POST \
-  "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues/$PAPERCLIP_TASK_ID/attachments" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -F 'file=@"dist/demo.mp4";type=video/mp4'
+( set +x   # tracing off before the key is expanded
+  case "$PAPERCLIP_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key"; exit 2;; esac
+  printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" | curl -q -sS --max-redirs 0 -K - -X POST \
+    "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues/$PAPERCLIP_TASK_ID/attachments" \
+    -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
+    -F 'file=@"dist/demo.mp4";type=video/mp4' )
 ```
 
 Then create a work product when the uploaded file is the deliverable:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```sh
-curl -sS -X POST \
-  "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/work-products" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \
-  -H "Content-Type: application/json" \
-  --data-binary @artifact-work-product.json
+paperclip_api POST "$PAPERCLIP_API_URL/api/issues/$PAPERCLIP_TASK_ID/work-products" "artifact-work-product.json"
 ```
 
 Use `type: "artifact"`, `provider: "paperclip"`, and metadata containing the

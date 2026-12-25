@@ -9,6 +9,7 @@ import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
 import { emitStartupReuse, environmentStartupReuse, summarizeStartupReuse, type StartupReuseReason } from "../startup-reuse.js";
 import { withAdapterExecutionPhase, type AdapterExecutionPhase } from "../execution-phase.js";
+import { createRunOutputSanitizer, type DeltaStream, type RunOutputSanitizer } from "./run-output-sanitizer.js";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import os from "node:os";
@@ -172,6 +173,7 @@ import {
   createHostRunSite,
   type AcpxAgentProcessIdentity,
   type AcpxProcessIdentitySink,
+  type ChildStderrProtector,
   type ChildStderrState,
   type RuntimeCacheEntry,
 } from "./run-site-host.js";
@@ -198,12 +200,15 @@ const defaultModuleDir = path.dirname(fileURLToPath(import.meta.url));
 const PAPERCLIP_MANAGED_CODEX_SKILLS_MANIFEST = ".paperclip-managed-skills.json";
 const BENIGN_NES_CLOSE_STDERR = /method: ['"]nes\/close['"].*-32601/;
 
-function routeChildStderr(state: ChildStderrState, chunk: string) {
+const CHILD_STDERR_WITHHELD_NOTE = "[paperclip] Child stderr withheld: the credential sanitizer is not available.\n";
+
+function writeChildStderrText(state: ChildStderrState, text: string) {
+  if (!text) return;
   if (state.logPath) {
     fsSync.mkdirSync(path.dirname(state.logPath), { recursive: true });
-    fsSync.appendFileSync(state.logPath, chunk);
+    fsSync.appendFileSync(state.logPath, text);
   }
-  const combined = state.pendingLiveLine + chunk;
+  const combined = state.pendingLiveLine + text;
   const lastNewline = combined.lastIndexOf("\n");
   if (lastNewline < 0) {
     state.pendingLiveLine = combined;
@@ -218,7 +223,22 @@ function routeChildStderr(state: ChildStderrState, chunk: string) {
   if (filtered) process.stderr.write(filtered);
 }
 
+/** Child stderr is masked by this run's sanitizer before the file and the server's stderr see it. */
+function routeChildStderr(state: ChildStderrState, chunk: string) {
+  let text: string;
+  try {
+    text = state.protect ? state.protect.push(chunk) : CHILD_STDERR_WITHHELD_NOTE;
+  } catch {
+    text = CHILD_STDERR_WITHHELD_NOTE;
+  }
+  writeChildStderrText(state, text);
+}
+
+/** Release text the protector holds back, then the unfinished live line. */
 function flushChildStderr(state: ChildStderrState) {
+  let held = "";
+  try { held = state.protect ? state.protect.release() : ""; } catch { held = CHILD_STDERR_WITHHELD_NOTE; }
+  writeChildStderrText(state, held);
   if (state.pendingLiveLine && !BENIGN_NES_CLOSE_STDERR.test(state.pendingLiveLine)) {
     process.stderr.write(state.pendingLiveLine);
   }
@@ -411,6 +431,8 @@ export interface AcpxEngineExecutorOptions {
     failure: AcpxTerminalSessionFailure,
     now: Date,
   ) => AcpxTerminalFailureClassification | null;
+  /** Test seam: supplies the per-run credential sanitizer (fault injection). */
+  createRunSanitizer?: () => RunOutputSanitizer;
   classifyOutputSafetyNotice?: (
     event: Pick<Extract<AcpRuntimeEvent, { type: "text_delta" }>, "tag" | "text" | "messageId">,
   ) => { eventType: string; title: string } | null;
@@ -2646,11 +2668,14 @@ async function buildRuntime(input: {
         }),
       measureBridgeStep: (step, run) =>
         measureStartupStep(input.ctx, nowMs, step, run, concurrentBridgeStepMetrics),
-      finalizeLaunchEnv: (contributions) =>
-        finalizeLaunchEnvironment(env, contributions, {
+      finalizeLaunchEnv: (contributions) => {
+        const launchEnv = finalizeLaunchEnvironment(env, contributions, {
           acpxAgent,
           inheritHostEnvironment: !useRemoteProcessSession,
-        }).env,
+        }).env;
+        registerRunCredentialEnvironment(input.ctx, launchEnv);
+        return launchEnv;
+      },
       onPaperclipBridgeLog: () =>
         input.ctx.onLog("stdout", "[paperclip] Sandbox ACP API callback bridge enabled for this run.\n"),
       stopBridges: async ({ controlBridge, agentBridge }) => {
@@ -2753,6 +2778,7 @@ async function buildRuntime(input: {
         acpxAgent,
         inheritHostEnvironment: !useRemoteProcessSession,
       }).env;
+      registerRunCredentialEnvironment(input.ctx, runtimeEnv);
     }
   } catch (err) {
     // On a partial concurrent bring-up failure, ONE bridge may have started while
@@ -3253,24 +3279,54 @@ function renderPaperclipEnvNote(env: Record<string, string>): string {
   ].join("\n");
 }
 
+/**
+ * Self-contained shell helper taught to agents. The key is validated, travels only on
+ * curl's stdin config, and the response is captured privately: a failure prints a
+ * status or error class, never a body, an argument list or curl's own message.
+ */
+const PAPERCLIP_API_HELPER_LINES: string[] = [
+  String.raw`  paperclip_api() { # usage: paperclip_api METHOD URL [BODY_FILE]`,
+  String.raw`    ( set +x`,
+  String.raw`      case "$PAPERCLIP_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key"; exit 2;; esac`,
+  String.raw`      out=$(mktemp) || { echo "error: no temp file"; exit 3; }`,
+  String.raw`      m="$1"; u="$2"; f="$3"`,
+  String.raw`      set -- -q -sS --max-redirs 0 -m 30 -K - -X "$m" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -o "$out" -w '%{http_code}'`,
+  String.raw`      [ -n "$f" ] && set -- "$@" -H "Content-Type: application/json" --data-binary @"$f"`,
+  String.raw`      code=$(printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_API_KEY" | curl "$@" "$u" 2>/dev/null); rc=$?`,
+  String.raw`      st=0`,
+  String.raw`      case "$rc:$code" in 0:2??) cat "$out";; 0:*) echo "HTTP $code"; st=1;; *) echo "error: curl exit $rc"; st=1;; esac`,
+  String.raw`      rm -f "$out"; exit $st )`,
+  String.raw`  }`,
+];
+
 function renderApiAccessNote(env: Record<string, string>): string {
   if (!env.PAPERCLIP_API_URL || !env.PAPERCLIP_API_KEY) return "";
   const lines = [
     "Paperclip API access note:",
     "Use terminal commands with curl to make Paperclip API requests.",
+    "Never put the key value (PAPERCLIP_API_KEY) in a command line, a -H argument, a log or any output.",
     "Normalize the base URL before adding API paths:",
     `  PAPERCLIP_API_BASE="\${PAPERCLIP_API_URL%/}"; PAPERCLIP_API_BASE="\${PAPERCLIP_API_BASE%/api}"`,
+    "Each command you run may start in a fresh shell, so a function defined earlier can be gone. Put this helper at the start of every command that uses it, or save it once to a file outside the repository (it holds no key) and source that file at the start of each command. It checks the key, sends it to curl on stdin, keeps the response private, and prints the response body only for a 2xx status. On any failure it prints only `HTTP <status>` or `error: <class>`:",
+    ...PAPERCLIP_API_HELPER_LINES,
     "GET example:",
-    `  curl -s -H "Authorization: Bearer $PAPERCLIP_API_KEY" "$PAPERCLIP_API_BASE/api/agents/me"`,
+    String.raw`  paperclip_api GET "$PAPERCLIP_API_BASE/api/agents/me"`,
   ];
   if (env.PAPERCLIP_TASK_ID) {
     lines.push(
-      "Scoped issue comment example:",
-      `  curl -s -X POST -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "Content-Type: application/json" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -d '{"body":"Status update from agent."}' "$PAPERCLIP_API_BASE/api/issues/$PAPERCLIP_TASK_ID/comments"`,
+      "Scoped issue comment example. Write the JSON body to a file first (BODY_FILE); the helper never sends it on stdin, which carries the config:",
+      String.raw`  paperclip_api POST "$PAPERCLIP_API_BASE/api/issues/$PAPERCLIP_TASK_ID/comments" "$BODY_FILE"`,
     );
   } else {
     lines.push("Use a real issue id from the current context before making issue write requests.");
   }
+  lines.push(
+    "Rules for any script or subprocess you write that calls the Paperclip API:",
+    "- Keep the key out of argv, URLs, logs and exceptions. Read it from the environment and send it to curl's stdin config.",
+    "- Check the key value first: not empty, no CR, LF or quote characters. If it is invalid, stop with a fixed message.",
+    "- Capture stdout and stderr privately. On failure print only the HTTP status or an error class, never the command, the raw error, stderr or a response body.",
+    "- Never use -v, --trace or set -x around the call. Never retry a POST or other mutation whose outcome is unknown; read the state first.",
+  );
   return lines.join("\n");
 }
 
@@ -3366,8 +3422,262 @@ async function buildPrompt(ctx: AdapterExecutionContext, resumedSession: boolean
   };
 }
 
+/**
+ * Per-run output protection (OSA-1099). One sanitizer is created before any
+ * output and every sink of the run goes through it: structured log lines,
+ * free-text diagnostics, the returned summary and error, and teardown notes.
+ * State is keyed by the run's wrapped context and released on every exit path.
+ */
+type RunRedaction = {
+  sanitizer: RunOutputSanitizer;
+  rawOnLog: AdapterExecutionContext["onLog"];
+  textStreams: Map<string, { stream: DeltaStream; tag?: string }>;
+  logStreams: Map<string, DeltaStream>;
+  /** Set once the streams are finalized; later diagnostics are sanitized whole. */
+  closed: boolean;
+  /** The child stderr state this run writes through; finalized with the run. */
+  childStderr?: ChildStderrState;
+  /** Receives the already-sanitized output text, so the run summary is built from it. */
+  onOutputText?: (text: string, pieces: ReadonlyArray<{ segment: number | null; text: string }>) => void;
+};
+function tryParseJson(text: string): unknown {
+  try { const value = JSON.parse(text); return value !== null && typeof value === "object" ? value : undefined; } catch { return undefined; }
+}
+/** Sanitize free text for the run summary; a sanitizer fault masks the whole text. */
+function safeSanitizeText(ctx: AdapterExecutionContext, text: string): string {
+  const run = runRedactions.get(ctx);
+  if (!run) return text;
+  try { return run.sanitizer.sanitizeText(text); } catch { return text.length > 0 ? "***REDACTED***" : text; }
+}
+const runRedactions = new WeakMap<object, RunRedaction>();
+const SANITIZER_FAILED_NOTE = "[paperclip] Output withheld: the credential sanitizer failed.\n";
+// On a sanitizer failure only values whose form is fixed are emitted: event types
+// from a closed list, finite statuses, finite numbers and booleans. Dynamic strings
+// (ids, tags, titles, text) are omitted because nothing can prove they are free of a credential.
+const FAIL_CLOSED_EVENT_TYPES = new Set(["acpx.text_delta", "acpx.tool_call", "acpx.status", "acpx.result", "acpx.error", "acpx.safety_notice"]);
+const FAIL_CLOSED_STATUSES = new Set(["pending", "in_progress", "completed", "failed", "cancelled"]);
+const FAIL_CLOSED_NUMBER_KEYS = ["used", "size", "code"];
+const FAIL_CLOSED_CHANNELS = new Set(["output", "thought"]);
+
+function registerRunCredentialEnvironment(ctx: AdapterExecutionContext, env: Record<string, string | undefined>) {
+  const sanitizer = runRedactions.get(ctx)?.sanitizer;
+  try { sanitizer?.registerEnvironment(env); } catch { try { sanitizer?.markDegraded(); } catch { /* sinks fail closed on their own */ } }
+}
+
 async function emitAcpxLog(ctx: AdapterExecutionContext, payload: Record<string, unknown>) {
-  await ctx.onLog("stdout", `${JSON.stringify(payload)}\n`);
+  const run = runRedactions.get(ctx);
+  if (!run) {
+    await ctx.onLog("stdout", `${JSON.stringify(payload)}\n`);
+    return;
+  }
+  let line: string;
+  try {
+    // Sanitize values and keys, then serialize: a text pass over the finished
+    // line would also rewrite numbers, booleans and key names of a short credential.
+    line = JSON.stringify(run.sanitizer.sanitizeValue(payload));
+  } catch {
+    const safe: Record<string, unknown> = {};
+    if (typeof payload.type === "string" && FAIL_CLOSED_EVENT_TYPES.has(payload.type)) safe.type = payload.type;
+    if (typeof payload.status === "string" && FAIL_CLOSED_STATUSES.has(payload.status)) safe.status = payload.status;
+    if (typeof payload.channel === "string" && FAIL_CLOSED_CHANNELS.has(payload.channel)) safe.channel = payload.channel;
+    for (const key of FAIL_CLOSED_NUMBER_KEYS) {
+      const value = payload[key];
+      if (typeof value === "number" && Number.isFinite(value)) safe[key] = value;
+    }
+    if (typeof payload.retryable === "boolean") safe.retryable = payload.retryable;
+    safe.redacted = true;
+    line = JSON.stringify(safe);
+  }
+  await run.rawOnLog("stdout", `${line}\n`);
+}
+
+/** Wrap a run's context so every free-text onLog call is sanitized as a stream. */
+function protectRunContext(
+  rawCtx: AdapterExecutionContext,
+  createSanitizer: () => RunOutputSanitizer = createRunOutputSanitizer,
+): { ctx: AdapterExecutionContext; run: RunRedaction } {
+  const sanitizer = createSanitizer();
+  try { sanitizer.registerCredential(rawCtx.authToken, { essential: true }); } catch { try { sanitizer.markDegraded(); } catch { /* fail-closed paths below */ } }
+  const run: RunRedaction = { sanitizer, rawOnLog: rawCtx.onLog, textStreams: new Map(), logStreams: new Map(), closed: false };
+  const onLog: AdapterExecutionContext["onLog"] = async (stream, chunk) => {
+    let out: string;
+    try {
+      const jsonLine = /^\s*\{[\s\S]*\}\s*$/.test(chunk) ? tryParseJson(chunk) : undefined;
+      if (jsonLine !== undefined) {
+        // A complete JSON line stays valid JSON: sanitize its values, not its bytes.
+        out = `${JSON.stringify(sanitizer.sanitizeValue(jsonLine))}${chunk.endsWith("\n") ? "\n" : ""}`;
+      } else if (run.closed) {
+        // After finalization no stream may hold text back; late diagnostics are sanitized whole.
+        out = sanitizer.sanitizeText(chunk);
+      } else {
+        let delta = run.logStreams.get(stream);
+        if (!delta) { delta = sanitizer.createDeltaStream(); run.logStreams.set(stream, delta); }
+        out = delta.push(chunk);
+      }
+    } catch {
+      out = SANITIZER_FAILED_NOTE;
+    }
+    if (out) await run.rawOnLog(stream, out);
+  };
+  const ctx = { ...rawCtx, onLog } as AdapterExecutionContext;
+  runRedactions.set(ctx, run);
+  return { ctx, run };
+}
+
+/** Build the protector that masks a run's child stderr as one delta stream. */
+function createChildStderrProtector(run: RunRedaction): ChildStderrProtector {
+  let stream: DeltaStream | null = null;
+  // Raw text fed to the stream that it may still hold back (rolling window).
+  let fed = "";
+  // Raw text a release wrote out early, to be sanitized again with the next chunk.
+  let pendingRaw = "";
+  // What was already written for the start of the next result.
+  let ahead = "";
+  const settle = (out: string): { emit: string; total: string } => {
+    if (!ahead) return { emit: out, total: out };
+    if (out.startsWith(ahead)) return { emit: out.slice(ahead.length), total: out };
+    if (ahead.startsWith(out)) return { emit: "", total: ahead };
+    return { emit: out, total: ahead + out };
+  };
+  return {
+    push(chunk) {
+      stream ??= run.sanitizer.createDeltaStream();
+      const input = pendingRaw + chunk;
+      pendingRaw = "";
+      fed = (fed + input).slice(-20000);
+      const out = stream.push(input);
+      const { emit } = settle(out);
+      ahead = ahead && !out.startsWith(ahead) && ahead.startsWith(out) ? ahead.slice(out.length) : "";
+      return emit;
+    },
+    release() {
+      if (!stream) return "";
+      const held = stream.heldLength;
+      if (held === 0) return "";
+      const raw = fed.slice(Math.max(0, fed.length - held));
+      const out = stream.flush();
+      const { emit, total } = settle(out);
+      pendingRaw = raw;
+      ahead = total;
+      fed = "";
+      return emit;
+    },
+  };
+}
+
+/** Release held child stderr text, to both the file and the server's stderr. */
+function flushRunChildStderr(ctx: AdapterExecutionContext) {
+  const state = runRedactions.get(ctx)?.childStderr;
+  if (state) flushChildStderr(state);
+}
+
+const ERROR_TEXT_WITHHELD = "Run failed. The error text was withheld.";
+
+/**
+ * Masks a thrown error in place: `message`, `stack` and the `cause` chain. The stack
+ * copies the message when the error is created, so changing `message` alone leaves
+ * the raw text there. A value that cannot be sanitized is replaced by fixed text.
+ */
+/** @internal Exported for the credential tests only. */
+export function protectThrownError(err: unknown, sanitizer: RunOutputSanitizer, depth = 0): void {
+  if (!(err instanceof Error) || depth > 4) return;
+  const set = (key: "message" | "stack", fixed: string) => {
+    try {
+      const current = (err as unknown as Record<string, unknown>)[key];
+      if (typeof current !== "string") return;
+      let next: string;
+      try { next = sanitizer.sanitizeText(current); } catch { next = fixed; }
+      if (next !== current) Object.defineProperty(err, key, { value: next, writable: true, configurable: true, enumerable: false });
+    } catch {
+      try { Object.defineProperty(err, key, { value: fixed, writable: true, configurable: true, enumerable: false }); } catch { /* frozen: nothing more to do */ }
+    }
+  };
+  set("message", ERROR_TEXT_WITHHELD);
+  set("stack", `${err.name}: ${ERROR_TEXT_WITHHELD}`);
+  let cause: unknown;
+  try { cause = (err as { cause?: unknown }).cause; } catch { return; }
+  if (cause instanceof Error) {
+    protectThrownError(cause, sanitizer, depth + 1);
+  } else if (typeof cause === "string") {
+    let next: string;
+    try { next = sanitizer.sanitizeText(cause); } catch { next = ERROR_TEXT_WITHHELD; }
+    try { Object.defineProperty(err, "cause", { value: next, writable: true, configurable: true, enumerable: false }); } catch { /* ignore */ }
+  }
+}
+
+/** Finalize every open stream once, then drop all credential state. */
+async function finalizeRunRedaction(ctx: AdapterExecutionContext, run: RunRedaction) {
+  if (run.closed) return;
+  run.closed = true;
+  try {
+    for (const [channel, entry] of run.textStreams) {
+      const rest = entry.stream.finish();
+      if (rest) {
+        if (channel === "output") run.onOutputText?.(rest, entry.stream.pieces);
+        await emitAcpxLog(ctx, { type: "acpx.text_delta", text: rest, channel, tag: entry.tag });
+      }
+    }
+    for (const [stream, delta] of run.logStreams) {
+      const rest = delta.finish();
+      if (rest) await run.rawOnLog(stream as "stdout" | "stderr", rest);
+    }
+  } catch { /* finalization never fails the run */ }
+  try {
+    const state = run.childStderr;
+    if (state?.protect) {
+      let rest = "";
+      try { rest = state.protect.release(); } catch { rest = CHILD_STDERR_WITHHELD_NOTE; }
+      writeChildStderrText(state, rest);
+      flushChildStderr(state);
+    }
+  } catch { /* finalization never fails the run */ }
+  // The open streams are dropped. The credential forms stay reachable only through
+  // this run's own wrapped context, so a late diagnostic is still masked and the
+  // state is collected with the run; nothing is shared with another run.
+  run.textStreams.clear();
+  run.logStreams.clear();
+}
+
+/** Flush a channel's held text before a boundary event so ordering is kept. */
+async function flushRunTextStreams(ctx: AdapterExecutionContext) {
+  const run = runRedactions.get(ctx);
+  if (!run) return;
+  for (const [channel, entry] of run.textStreams) {
+    let rest = "";
+    try { rest = entry.stream.flush(); } catch { rest = "***REDACTED***"; }
+    if (rest) {
+      if (channel === "output") run.onOutputText?.(rest, entry.stream.pieces);
+      await emitAcpxLog(ctx, { type: "acpx.text_delta", text: rest, channel, tag: entry.tag });
+    }
+  }
+}
+
+/** How many chars of output text the stream is holding back right now. */
+function heldRunOutputLength(ctx: AdapterExecutionContext): number {
+  const entry = runRedactions.get(ctx)?.textStreams.get("output");
+  try { return entry ? entry.stream.heldLength : 0; } catch { return 0; }
+}
+/** Record that the held output text was written in segment `segmentId`. */
+function markRunOutputBoundary(ctx: AdapterExecutionContext, segmentId: number): void {
+  try { runRedactions.get(ctx)?.textStreams.get("output")?.stream.markBoundary(segmentId); } catch { /* the held text then lands in the current segment */ }
+}
+
+function sanitizeRunResult(sanitizer: RunOutputSanitizer, result: AdapterExecutionResult): AdapterExecutionResult {
+  try {
+    const next = { ...result } as Record<string, unknown>;
+    for (const key of ["summary", "errorMessage", "errorMeta", "resultJson"]) {
+      if (next[key] !== undefined && next[key] !== null) next[key] = sanitizer.sanitizeValue(next[key]);
+    }
+    return next as unknown as AdapterExecutionResult;
+  } catch {
+    return {
+      ...result,
+      summary: undefined,
+      errorMessage: result.errorMessage ? "Run output withheld: the credential sanitizer failed." : result.errorMessage,
+      errorMeta: undefined,
+      resultJson: undefined,
+    } as AdapterExecutionResult;
+  }
 }
 
 /**
@@ -3381,12 +3691,15 @@ async function emitAcpxLog(ctx: AdapterExecutionContext, payload: Record<string,
 export function buildAcpxRunSummary(input: {
   outputSegments: string[];
   fallback?: string | null;
+  /** Applied to every segment and the fallback before one is selected. */
+  sanitize?: (text: string) => string;
 }): string {
+  const clean = input.sanitize ?? ((text: string) => text);
   for (let i = input.outputSegments.length - 1; i >= 0; i -= 1) {
-    const text = (input.outputSegments[i] ?? "").trim();
+    const text = clean(input.outputSegments[i] ?? "").trim();
     if (text) return text;
   }
-  const fallback = (input.fallback ?? "").trim();
+  const fallback = clean(input.fallback ?? "").trim();
   return fallback;
 }
 
@@ -3405,13 +3718,32 @@ async function emitRuntimeEvent(
   toolTitles?: Map<string, string>,
   coalescePlaceholderToolUpdates?: boolean,
 ) {
+  // Flush held text only at the end of the turn. A tool event in the middle of a
+  // credential must not end the hold: the rest of the value would then pass unmasked.
+  if (event.type === "done" || event.type === "error") await flushRunTextStreams(ctx);
   if (event.type === "text_delta") {
-    await emitAcpxLog(ctx, {
-      type: "acpx.text_delta",
-      text: event.text,
-      channel: event.stream === "thought" ? "thought" : "output",
-      tag: event.tag,
-    });
+    const channel = event.stream === "thought" ? "thought" : "output";
+    const run = runRedactions.get(ctx);
+    let text = event.text;
+    if (run) {
+      try {
+        let entry = run.textStreams.get(channel);
+        if (!entry) { entry = { stream: run.sanitizer.createDeltaStream() }; run.textStreams.set(channel, entry); }
+        entry.tag = event.tag;
+        text = entry.stream.push(event.text);
+      } catch {
+        text = "***REDACTED***";
+      }
+      // The summary is built from this sanitized text, never from the raw delta.
+      if (channel === "output" && text) {
+        let pieces: ReadonlyArray<{ segment: number | null; text: string }> = [{ segment: null, text }];
+        try { pieces = run.textStreams.get(channel)?.stream.pieces ?? pieces; } catch { /* current segment */ }
+        run.onOutputText?.(text, pieces);
+      }
+      // A delta that is entirely a held candidate is emitted with the next one.
+      if (text === "" && event.text !== "") return;
+    }
+    await emitAcpxLog(ctx, { type: "acpx.text_delta", text, channel, tag: event.tag });
     return;
   }
   if (event.type === "tool_call") {
@@ -3930,6 +4262,7 @@ async function emitAcpxFailure(input: {
   if (typeof requestError.code === "number" && Number.isSafeInteger(requestError.code)) {
     classified.errorMeta = { ...classified.errorMeta, rpcCode: requestError.code };
   }
+  if (!suppressChildStderrTail) flushRunChildStderr(ctx);
   const childStderrTail = suppressChildStderrTail
     ? null
     : await readChildStderrTail({ logPath: prepared.childStderrLogPath });
@@ -4351,7 +4684,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
   const stagingLocks = deps.stagingLocks ?? defaultStagingLocks;
   const engine = resolveEngineSettings(deps);
 
-  return async function executeAcpxEngine(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const executeAcpxEngineRun = async function executeAcpxEngine(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
     let billingIdentity: AcpxEngineBillingIdentity | null = null;
     try {
       billingIdentity = (await deps.resolveBillingIdentity?.(ctx)) ?? null;
@@ -4810,6 +5143,16 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           : undefined;
         flushChildStderr(childStderrState);
         childStderrState.logPath = prepared.childStderrLogPath;
+        {
+          // A reused runtime masks stderr with this run's sanitizer, not the last run's.
+          const stderrRun = runRedactions.get(ctx);
+          if (stderrRun) {
+            childStderrState.protect = createChildStderrProtector(stderrRun);
+            stderrRun.childStderr = childStderrState;
+          } else {
+            childStderrState.protect = undefined;
+          }
+        }
         // Resume with this run's launch environment; keep it out of the saved
         // conversation record without mutating the live runtime's options.
         const runtimeStore = createEphemeralSessionEnvironmentStore(persistedRuntimeStore, prepared.env);
@@ -5303,9 +5646,21 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // automatic comment dump.
       const outputSegments: string[] = [];
       let currentOutputChunk: string[] = [];
+      const outputRun = runRedactions.get(ctx);
+      // Text held back while a tool call closes a segment is released later; the
+      // stream reports which segment each part was written in.
+      if (outputRun) {
+        outputRun.onOutputText = (_text, pieces) => {
+          for (const piece of pieces) {
+            if (!piece.text) continue;
+            if (piece.segment !== null && piece.segment < outputSegments.length) outputSegments[piece.segment] += piece.text;
+            else currentOutputChunk.push(piece.text);
+          }
+        };
+      }
       const flushOutputSegment = () => {
         if (currentOutputChunk.length === 0) return;
-        outputSegments.push(currentOutputChunk.join(""));
+        outputSegments.push(safeSanitizeText(ctx, currentOutputChunk.join("")));
         currentOutputChunk = [];
       };
       let eventBreakdown: AcpRuntimeUsageBreakdown | null = null;
@@ -5594,13 +5949,20 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                 await emitAcpxLog(ctx, { type: "acpx.safety_notice", eventType: notice.eventType, title: notice.title, summary: event.text });
                 continue;
               }
-              currentOutputChunk.push(event.text);
+              if (!outputRun) currentOutputChunk.push(event.text);
             } else if (event.type === "tool_call" && event.tag !== "tool_call_update") {
               // ACP makes tool-call status optional. The normalized event tag is
               // the reliable boundary between an initial call and its updates,
               // so a statusless initial call must still end the preceding output
               // segment while updates must not create extra boundaries.
-              flushOutputSegment();
+              if (heldRunOutputLength(ctx) > 0) {
+                // Close the segment even when it is empty so the held text has a place to return to.
+                outputSegments.push(safeSanitizeText(ctx, currentOutputChunk.join("")));
+                currentOutputChunk = [];
+                markRunOutputBoundary(ctx, outputSegments.length - 1);
+              } else {
+                flushOutputSegment();
+              }
             }
             if (event.type === "status" && event.tag === "usage_update") {
               eventBreakdown = event.breakdown ?? eventBreakdown;
@@ -5629,9 +5991,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           // (output segments, tool inventory) after finalization reads it.
           await turn.closeStream({ reason: stalledTool ? "paperclip stalled tool cancel deadline" : "paperclip duplex loss cancel deadline" }).catch(() => {});
           await drainEvents.catch(() => {});
+          // The runtime's event stream carries no terminal event, so held text is
+          // released here, when the stream has ended, not on `done`.
+          await flushRunTextStreams(ctx);
           flushOutputSegment();
           return cancelDeadlineTerminal();
         }
+        await flushRunTextStreams(ctx);
         flushOutputSegment();
         // `turn.result` settles only when the agent's provider process
         // returns or rejects; a latched loss that armed the deadline after
@@ -5863,6 +6229,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           summary: buildAcpxRunSummary({
             outputSegments,
             fallback: terminalStopReason || terminal.status,
+            sanitize: (text) => safeSanitizeText(ctx, text),
           }),
           clearSession,
         };
@@ -6281,7 +6648,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           };
         },
       };
-      const result = await runAttempt(plan);
+      const result = sanitizeRunResult(runRedactions.get(ctx)!.sanitizer, await runAttempt(plan));
       const previousSession = parseObject(ctx.runtime.sessionParams);
       if (asString(previousSession.acpSessionId, "") && result.sessionParams?.configFingerprint
         && (previousSession.configFingerprint !== result.sessionParams.configFingerprint
@@ -6291,7 +6658,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         } };
       }
       return result;
+    } catch (err) {
+      protectThrownError(err, runRedactions.get(ctx)!.sanitizer);
+      throw err;
     } finally {
+      // Finalize the run's output streams before the lease is released, so the
+      // lease release stays the run's last act and nothing is held after return.
+      await finalizeRunRedaction(ctx, runRedactions.get(ctx)!);
       // Record the in-memory evidence synchronously, but never let diagnostic
       // persistence hold the staging lease or delay the completed run's return.
       // The emitter catches sink failures, including a later rejection.
@@ -6325,6 +6698,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         void emitRunPhaseTiming(ctx, "release_staging_lease", now() - leaseStart, "ok");
       }
     }
+  };
+
+  // Not async: it returns the run's own promise so no extra ticks follow the lease release.
+  return function executeAcpxEngineProtected(rawCtx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+    const { ctx } = protectRunContext(rawCtx, deps.createRunSanitizer);
+    return executeAcpxEngineRun(ctx);
   };
 }
 

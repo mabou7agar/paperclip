@@ -26,31 +26,31 @@ Agent-authored cards require `tasks:assign`, remain company-scoped, and are avai
 
 Normalize the run-provided API base and create a manual card:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```bash
 PAPERCLIP_API_BASE="${PAPERCLIP_API_URL%/}"
 PAPERCLIP_API_BASE="${PAPERCLIP_API_BASE%/api}"
 
-curl -sS -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"interestPrompt":"Blocked or in-review launch work updated this week"}' \
-  "$PAPERCLIP_API_BASE/api/companies/$PAPERCLIP_COMPANY_ID/status-cards"
+cat > "$BODY_FILE" <<'JSON'
+{"interestPrompt":"Blocked or in-review launch work updated this week"}
+JSON
+paperclip_api POST "$PAPERCLIP_API_BASE/api/companies/$PAPERCLIP_COMPANY_ID/status-cards" "$BODY_FILE"
 ```
 
 Creation returns `201` and queues compilation automatically. Save the returned card id. To refine an owned card or request a refresh:
 
 ```bash
-curl -sS -X PATCH \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"interestPrompt":"Blocked or in-review launch work updated this week. Call out the single next decision."}' \
-  "$PAPERCLIP_API_BASE/api/status-cards/$STATUS_CARD_ID"
+cat > "$BODY_FILE" <<'JSON'
+{"interestPrompt":"Blocked or in-review launch work updated this week. Call out the single next decision."}
+JSON
+paperclip_api PATCH "$PAPERCLIP_API_BASE/api/status-cards/$STATUS_CARD_ID" "$BODY_FILE"
 
-curl -sS -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"full":false}' \
-  "$PAPERCLIP_API_BASE/api/status-cards/$STATUS_CARD_ID/refresh"
+cat > "$BODY_FILE" <<'JSON'
+{"full":false}
+JSON
+paperclip_api POST "$PAPERCLIP_API_BASE/api/status-cards/$STATUS_CARD_ID/refresh" "$BODY_FILE"
 ```
 
 Do not call `/query` or `/summary` while authoring. Those write-back routes are reserved for the assigned Summarizer generation issue and run.

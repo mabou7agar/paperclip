@@ -110,9 +110,10 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
       expect(query(invocation)).toContain(invocation.runId);
       expect(query(invocation)).toContain("company-synthetic");
       expect(invocation.systemPrompt).toContain("$PAPERCLIP_API_KEY");
-      expect(invocation.systemPrompt).toContain('-H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID"');
+      expect(invocation.systemPrompt).not.toMatch(/Bearer\s+\$\{?PAPERCLIP_API_KEY/);
+      expect(invocation.systemPrompt).toContain("paperclip_api() {");
       expect(invocation.systemPrompt).toContain("body=$(cat <<'MD'");
-      expect(invocation.systemPrompt).toContain("--data-binary @-");
+      expect(invocation.systemPrompt).toContain('paperclip_api PATCH "$api/issues/$PAPERCLIP_TASK_ID" "$BODY_FILE"');
       expect(invocation.systemPrompt).toContain('$api/issues/$PAPERCLIP_TASK_ID');
       expect(invocation.systemPrompt).not.toContain(invocation.runId);
     }

@@ -165,10 +165,12 @@ paperclipai plugin install ~/dev/paperclip-plugins/hello-plugin
 
 When the behavior you care about is a branch-only route, hit it directly against the same target you installed into, so you prove the route exists there rather than inferring it from plugin output:
 
+> **Calling the API:** `paperclip_api METHOD URL [BODY_FILE]` is the helper defined in the `paperclip` skill, under "Calling the API without exposing the key". Define it in the same shell before you use it, and create `BODY_FILE=$(mktemp)` for a request with a body. Never put the API key in a command-line argument.
+
+
 ```bash
 # Same base URL you installed into; expect JSON, not "API route not found".
-curl -s "http://127.0.0.1:3120/api/companies/<companyId>/<branch-route>" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" | head
+paperclip_api GET "http://127.0.0.1:3120/api/companies/<companyId>/<branch-route>" | head
 ```
 
 If that returns the route's JSON, the branch runtime is serving the route and the plugin is exercising real published behavior. If it returns `API route not found`, the service on that port is not running your branch code — restart the branch server (step 1) and re-check `plugin target` before continuing.
