@@ -1,4 +1,5 @@
 import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
+import { queueEvidenceMirrorDeletion, queuePrimaryObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import { prepareSourceReviewHandoff, type ReviewSubmitRebind } from "./source-review-handoff.js";
 import { assertExecutionFence, executionFence, type ExecutionFence } from "./review-candidate.js";
@@ -80,7 +81,7 @@ import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSo
 import { recordCustomerRequestOutcome } from "./customer-platform/customer-request-outcome.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { assertHandedOffRunTaskOwnership, isWorkflowReviewReturn } from "../run-task-ownership.js";
+import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
@@ -13432,14 +13433,7 @@ export function issueService(db: Db) {
           // manager run that never owned this task must retain normal authority.
           if (actorRun?.runtimeMode === "legacy" && actorRun.contextSnapshot?.issueId === id &&
               receiptExisting.assigneeAgentId === actorAgentId &&
-              typeof patch.assigneeAgentId === "string" && patch.assigneeAgentId !== actorAgentId &&
-              (parseIssueExecutionState(patch.executionState)?.status === "pending" || isWorkflowReviewReturn({
-                previousState: receiptExisting.executionState,
-                nextState: patch.executionState,
-                reviewerAgentId: actorAgentId,
-                returnAgentId: patch.assigneeAgentId,
-                status: patch.status,
-              }))) {
+              typeof patch.assigneeAgentId === "string" && patch.assigneeAgentId !== actorAgentId) {
             await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb),
               '{legacyWorkflowHandoffIssueId}', to_jsonb(${id}::text), true)` })
               .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, receiptExisting.companyId),
@@ -16594,7 +16588,7 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
+    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; primaryDeleteFailed?: boolean; actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
         const existing = await tx
           .select({
@@ -16626,12 +16620,17 @@ export function issueService(db: Db) {
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         await tx.delete(issueAttachments).where(eq(issueAttachments.id, id));
         await tx.delete(assets).where(eq(assets.id, existing.assetId));
+        // The evidence-bucket copy goes through the retry queue in the same transaction:
+        // the attachment is gone only if its bucket delete is guaranteed to be attempted.
+        const evidenceMirrorQueued = await queueEvidenceMirrorDeletion(tx, existing.companyId, [existing.objectKey]);
+        // Paperclip's own copy could not be deleted inline: keep retrying it instead of orphaning it.
+        if (options?.primaryDeleteFailed) await queuePrimaryObjectDeletion(tx, existing.companyId, existing.objectKey);
         if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
           && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
           && options.mcpCleanup.objectKey === existing.objectKey) {
           await recordMcpAttachmentCleanup(tx, options.mcpCleanup);
         }
-        return existing;
+        return { ...existing, evidenceMirrorQueued: evidenceMirrorQueued > 0 };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {

@@ -18,7 +18,12 @@ export function isWorkflowReviewReturn(input: {
     next.returnAssignee?.type === "agent" && next.returnAssignee.agentId === input.returnAgentId;
 }
 
-/** The native workflow may hand off a legacy caller after its final write. */
+/**
+ * A legacy run may hand its own task to the next owner after its final write:
+ * the workflow moves it to the next stage, or the run assigns another agent.
+ * The run then finishes its turn. Stopping it first would drop the
+ * reassignment whenever the stop outlasts the request.
+ */
 export function isLegacyRunSelfHandoff(input: {
   actor: { type: string; source?: string; agentId?: string; runId?: string | null };
   issue: { id: string; companyId: string; assigneeAgentId: string | null; executionState?: unknown };
@@ -38,9 +43,10 @@ export function isLegacyRunSelfHandoff(input: {
       run.companyId !== issue.companyId || run.contextSnapshot?.issueId !== issue.id) return false;
   // Preserve the existing return-to-human behavior.
   if (input.targetAgentId === null && typeof input.targetUserId === "string") return true;
-  if (input.workflowControlledAssignment !== true || input.explicitAssignee || run.status !== "running" ||
-      typeof input.targetAgentId !== "string" || input.targetAgentId === actor.agentId ||
-      input.targetUserId !== null || !actor.agentId) return false;
+  if (run.status !== "running" || typeof input.targetAgentId !== "string" ||
+      input.targetAgentId === actor.agentId || input.targetUserId !== null || !actor.agentId) return false;
+  if (input.explicitAssignee) return input.workflowControlledAssignment !== true;
+  if (input.workflowControlledAssignment !== true) return false;
   const state = parseIssueExecutionState(input.executionState);
   if (input.status === "in_review" && state?.status === "pending" &&
       state.currentParticipant?.type === "agent" && state.currentParticipant.agentId === input.targetAgentId) return true;

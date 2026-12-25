@@ -7270,7 +7270,7 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
     expect(await svc.getById(seeded.issueId)).toMatchObject({ status: "in_progress", assigneeAgentId: seeded.assigneeAgentId });
   });
 
-  it("records no outgoing receipt for a reassignment that is not a workflow handoff or review return", async () => {
+  it("records the outgoing receipt when a legacy run assigns its own task to another agent directly", async () => {
     const seeded = await seedOwnershipIssue({ checkoutStatus: "failed", assigneeMatchesActor: false });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: seeded.issueId } })
       .where(eq(heartbeatRuns.id, seeded.actorRunId));
@@ -7280,12 +7280,15 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
       returnAssignee: { type: "agent", agentId: seeded.assigneeAgentId, userId: null }, lastDecisionId: null, lastDecisionOutcome: null };
     await db.update(issues).set({ status: "in_review", assigneeAgentId: seeded.actorAgentId, executionState: pendingReview })
       .where(eq(issues.id, seeded.issueId));
-    // Same reassignment, but the next state moved to another stage: not a return under this review.
+    // Not a return under this review: the next state moved to another stage.
     await svc.update(seeded.issueId, { status: "in_progress", assigneeAgentId: seeded.assigneeAgentId,
       executionState: { ...pendingReview, status: "changes_requested", lastDecisionOutcome: "changes_requested", currentStageId: randomUUID() },
       actorAgentId: seeded.actorAgentId, actorRunId: seeded.actorRunId });
     const [receipt] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.actorRunId));
-    expect(receipt.resultJson?.legacyWorkflowHandoffIssueId).toBeUndefined();
+    expect(receipt.resultJson?.legacyWorkflowHandoffIssueId).toBe(seeded.issueId);
+    await expect(svc.update(seeded.issueId, { title: "Stale outgoing edit",
+      actorAgentId: seeded.actorAgentId, actorRunId: seeded.actorRunId }))
+      .rejects.toMatchObject({ status: 403, details: { code: "issue_handed_off" } });
   });
 
   it("allows a same-task manager run without an outgoing ownership receipt", async () => {
