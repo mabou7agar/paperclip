@@ -196,7 +196,7 @@ describeDb("evidence-bucket copy deletion", () => {
     afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
     // A bucket whose PUT the test completes by hand. Lists and deletes work on in-memory versions.
-    function raceBucket(options: { landOnReject?: boolean } = {}) {
+    function raceBucket(options: { landOnReject?: boolean; putDeadlineMs?: number } = {}) {
       const configPath = path.join(dir, `${randomUUID()}.json`);
       fs.writeFileSync(configPath, JSON.stringify({ endpoint: A.endpoint, bucket: A.bucket, prefix: "A", accessKeyId: "a", secretAccessKey: "b" }));
       const entries: string[] = [];
@@ -225,7 +225,7 @@ describeDb("evidence-bucket copy deletion", () => {
           }
         },
       } as unknown as EvidenceBucketClient;
-      const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => client });
+      const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => client, putDeadlineMs: options.putDeadlineMs });
       return { bucket, entries, pending, puts: () => puts };
     }
     const mirror = (bucket: EvidenceBucket, companyId: string, objectKey: string) => mirrorEvidenceCopy(bucket, {
@@ -318,6 +318,43 @@ describeDb("evidence-bucket copy deletion", () => {
       expect(fake.entries).toEqual([]);
       expect(await records(companyId)).toEqual([]);
       expect(await queue(companyId)).toEqual([]);
+    });
+
+    it("a client that ignores the abort succeeds after the deadline and after cleanup closed everything: the late copy is still removed", async () => {
+      current.target = { kind: "none" };
+      const fake = raceBucket({ putDeadlineMs: 20 }); // the fake never honours the abort signal
+      const { companyId, ids } = await seed([`${randomUUID()}/late`]);
+      const key = await keyOf(ids[0]!);
+      const mirroring = mirror(fake.bucket, companyId, key); // deadline passes: recorded as failed
+      await until(() => fake.pending.length === 1);
+      await issueService(db).removeAttachment(ids[0]!);
+      await mirroring;
+      expect((await records(companyId))[0]).toMatchObject({ putOutcome: "failed" });
+      await new Promise((r) => setTimeout(r, 120)); // a full (short) grace after settlement
+      const w = realWorker(fake.bucket, 60);
+      await run(w);
+      expect(await records(companyId)).toEqual([]); // closed: the empty key was verified
+      expect(await queue(companyId)).toEqual([]);
+      fake.pending[0]!.resolve(); // the abandoned request finally lands
+      await until(async () => (await queue(companyId)).length === 1);
+      expect(fake.entries).toHaveLength(1);
+      await run(w);
+      expect(fake.entries).toEqual([]);
+      expect(await queue(companyId)).toEqual([]);
+    });
+
+    it("a late success for a live attachment is recorded and keeps its copy", async () => {
+      current.target = { kind: "none" };
+      const fake = raceBucket({ putDeadlineMs: 20 });
+      const { companyId, ids } = await seed([`${randomUUID()}/latelive`]);
+      const key = await keyOf(ids[0]!);
+      const mirroring = mirror(fake.bucket, companyId, key);
+      await until(() => fake.pending.length === 1);
+      await mirroring;
+      fake.pending[0]!.resolve();
+      await until(async () => (await records(companyId))[0]?.putOutcome === "landed");
+      expect(await queue(companyId)).toEqual([]);
+      expect(fake.entries).toHaveLength(1);
     });
 
     it("a live attachment keeps its copy in each ordering", async () => {

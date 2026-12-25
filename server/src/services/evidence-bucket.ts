@@ -42,8 +42,10 @@ export type EvidenceBucket = {
    * Uploads one copy, bounded by a total deadline that covers SDK retries (the request is aborted
    * when it passes). "not_sent": nothing was sent (no config, or it no longer points at `expected`).
    * "failed" is ambiguous: the object may still have landed, so cleanup must treat it as possible.
+   * `onLateLanding` fires if the request succeeds after the deadline already reported "failed"
+   * (a client that ignores the abort).
    */
-  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination): Promise<PutOutcome>;
+  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination, onLateLanding?: () => void): Promise<PutOutcome>;
   open(objectKey: string, range?: { start: number; end: number }): Promise<
     { stream: Readable; contentType?: string; contentLength?: number } | null
   >;
@@ -138,7 +140,7 @@ export function createEvidenceBucket(options: {
       return t ? { endpoint: t.endpoint, bucket: t.bucket, prefix: t.prefix } : null;
     },
 
-    async put(objectKey, body, contentType, expected) {
+    async put(objectKey, body, contentType, expected, onLateLanding) {
       const t = target();
       if (!t) return "not_sent";
       if (expected && (expected.endpoint !== t.endpoint || expected.bucket !== t.bucket || expected.prefix !== t.prefix)) return "not_sent";
@@ -159,7 +161,14 @@ export function createEvidenceBucket(options: {
           Body: body,
           ContentType: contentType,
         }), { abortSignal: controller.signal });
-        send.catch(() => undefined);
+        let pastDeadline = false;
+        send.then(() => {
+          if (!pastDeadline) return;
+          try { onLateLanding?.(); } catch (err) {
+            logger.warn({ objectKey, reason: err instanceof Error ? err.message : String(err) }, "evidence late-landing handler failed");
+          }
+        }, () => undefined);
+        deadline.catch(() => { pastDeadline = true; });
         await Promise.race([send, deadline]);
         return "landed";
       } catch (err) {
@@ -267,7 +276,15 @@ export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   const destination = bucket.destination();
   if (!destination) return;
   if (!(await input.registerCopy(destination))) return;
-  const outcome = await bucket.put(input.objectKey, input.body, input.contentType, destination);
+  // A client that ignores the abort can still succeed after the deadline reported "failed":
+  // record that, or queue cleanup at the original destination if the record is already gone.
+  const onLateLanding = () => {
+    void input.settleCopy("landed")
+      .then((recorded) => (recorded ? undefined : input.copyOutlivedRecord(destination)))
+      .catch((err: unknown) => logger.warn({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
+        "could not record a late evidence upload"));
+  };
+  const outcome = await bucket.put(input.objectKey, input.body, input.contentType, destination, onLateLanding);
   if (outcome === "not_sent") return;
   let recorded = false;
   try {

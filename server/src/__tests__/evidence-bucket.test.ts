@@ -164,6 +164,26 @@ describe("evidence bucket", () => {
     expect(signal?.aborted).toBe(true);
   });
 
+  it("reports a success that arrives after the deadline, so cleanup can still react", async () => {
+    let resolveSend!: () => void;
+    const slow = { send: () => new Promise((r) => { resolveSend = () => r({}); }) } as unknown as EvidenceBucketClient;
+    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => slow, putDeadlineMs: 20 });
+    const late = vi.fn();
+    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain", undefined, late)).toBe("failed");
+    expect(late).not.toHaveBeenCalled();
+    resolveSend();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(late).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report a late landing for an upload that finished in time", async () => {
+    const fake = fakeVersionedBucket();
+    const late = vi.fn();
+    expect(await make(fake).put("co/file", Buffer.from("x"), "text/plain", undefined, late)).toBe("landed");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(late).not.toHaveBeenCalled();
+  });
+
   it("records a failed upload as failed (the object may still have landed)", async () => {
     const failing = { send: async () => { throw new Error("socket hang up"); } } as unknown as EvidenceBucketClient;
     const outcomes: string[] = [];
