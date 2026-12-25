@@ -2650,6 +2650,14 @@ async function resolveAuthoritativeBaseRef(
   if (await resolveBaseRefSha(repoRoot, configured)) {
     return { resolved: true, baseRef: configured, warnings, refreshed: false };
   }
+  // A full commit SHA that this clone has not downloaded yet is not a branch
+  // name. Finding the default branch also fetches it, so look once more after.
+  if (/^[0-9a-f]{40}$/i.test(configured)) {
+    await detectDefaultBranch(repoRoot, resolveGitAuth);
+    if (await resolveBaseRefSha(repoRoot, configured)) {
+      return { resolved: true, baseRef: configured, warnings, refreshed: false };
+    }
+  }
   const remoteCandidate = `origin/${configured}`;
   const { warnings: fetchWarnings, diagnostic } = await refreshRemoteTrackingBaseRefWithDiagnostic(repoRoot, remoteCandidate, resolveGitAuth);
   warnings.push(...fetchWarnings);

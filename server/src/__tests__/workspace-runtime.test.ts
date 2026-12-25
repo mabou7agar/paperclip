@@ -1271,6 +1271,23 @@ describe("realizeExecutionWorkspace", () => {
     ]);
   });
 
+  it("fetches a full commit SHA on the default branch that the clone has not downloaded", async () => {
+    const { sourceRepo, remotePath, repoRoot } = await createClonedRepoWithRemote();
+    const advancedSha = await advanceRemoteMaster(sourceRepo, remotePath, "released.txt");
+    await expect(readGit(repoRoot, ["cat-file", "-e", `${advancedSha}^{commit}`])).rejects.toThrow();
+
+    const workspace = await realizeWorktreeForTest(repoRoot, advancedSha);
+
+    expect(workspace.created).toBe(true);
+    expect(workspace.baseRefSha).toBe(advancedSha);
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(advancedSha);
+  });
+
+  it("still refuses a full commit SHA that the remote does not have", async () => {
+    const { repoRoot } = await createClonedRepoWithRemote();
+    await expect(realizeWorktreeForTest(repoRoot, "0123456789".repeat(4))).rejects.toThrow("could not be resolved to a commit");
+  });
+
   it("bases a fresh worktree on a remote-only branch supplied as fix/foo", async () => {
     const { sourceRepo, remotePath, repoRoot } = await createClonedRepoWithRemote();
     const remoteSha = await pushRemoteOnlyBranch(sourceRepo, remotePath, "fix/foo", "remote-only.txt");

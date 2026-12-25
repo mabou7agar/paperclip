@@ -114,6 +114,45 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     return { companyId, skillId, key: `company/${companyId}/cached` };
   }
 
+  it("updates an installed catalog skill after another source imported the same slug", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Catalog clash", issuePrefix: `T${companyId.slice(0, 6)}` });
+    const catalogSkillId = "summarize-status";
+    const clash = {
+      companyId, key: "acme/fork/summarize-status", slug: "summarize-status", name: "Imported copy",
+      markdown: "# Imported", sourceType: "github" as const, sourceLocator: "https://github.com/acme/fork",
+      sourceRef: "a".repeat(40), trustLevel: "markdown_only" as const, compatibility: "compatible" as const,
+      metadata: { owner: "acme", repo: "fork" }, fileInventory: [{ path: "SKILL.md", kind: "skill" as const }],
+    };
+
+    const installed = await svc.installFromCatalog(companyId, { catalogSkillId });
+    expect(installed.action).toBe("created");
+    await db.insert(companySkills).values(clash);
+    // Pretend the installed copy came from an older catalog release.
+    await db.update(companySkills)
+      .set({ metadata: { ...installed.skill.metadata, originHash: "older-release" } })
+      .where(eq(companySkills.id, installed.skill.id));
+
+    const updated = await svc.installFromCatalog(companyId, { catalogSkillId, force: true });
+    expect(updated.action).toBe("updated");
+    expect(updated.skill.id).toBe(installed.skill.id);
+    expect(updated.skill.metadata?.originHash).toBe(updated.catalogSkill.contentHash);
+    const imported = await db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, clash.key)));
+    expect(imported[0]?.markdown).toBe("# Imported");
+  });
+
+  it("still refuses a new catalog install whose slug is taken", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Catalog clash", issuePrefix: `T${companyId.slice(0, 6)}` });
+    await db.insert(companySkills).values({
+      companyId, key: "acme/fork/summarize-status", slug: "summarize-status", name: "Imported copy",
+      markdown: "# Imported", sourceType: "github", sourceLocator: "https://github.com/acme/fork",
+      sourceRef: "a".repeat(40), trustLevel: "markdown_only", compatibility: "compatible",
+      metadata: { owner: "acme", repo: "fork" }, fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+    });
+    await expect(svc.installFromCatalog(companyId, { catalogSkillId: "summarize-status" })).rejects.toMatchObject({ status: 409 });
+  });
+
   it("reads installed versions without upstream access and ignores cosmetic provenance changes", async () => {
     const { companyId, skillId, key } = await createPinnedRuntimeFixture();
     const upstream = vi.fn().mockRejectedValue(new Error("Upstream unavailable"));
