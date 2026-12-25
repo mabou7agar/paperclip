@@ -17404,8 +17404,8 @@ export function issueRoutes(
           runToStopForReassignment.agentId === req.actor.agentId &&
           runToStopForReassignment.companyId === existing.companyId &&
           runToStopForReassignment.contextSnapshot?.issueId === existing.id;
-        // A legacy run may also hand its task to the next workflow participant
-        // (review handoff or review return) after its final write.
+        // A legacy run may also hand its task to another agent after its final
+        // write: a workflow handoff, a review return or a direct assignment.
         const isSelfHandoff = isHumanSelfHandoff || isLegacyRunSelfHandoff({
           actor: req.actor,
           issue: existing,

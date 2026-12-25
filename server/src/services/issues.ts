@@ -79,7 +79,7 @@ import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSo
 import { recordCustomerRequestOutcome } from "./customer-platform/customer-request-outcome.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { assertHandedOffRunTaskOwnership, isWorkflowReviewReturn } from "../run-task-ownership.js";
+import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
@@ -13407,14 +13407,7 @@ export function issueService(db: Db) {
           // manager run that never owned this task must retain normal authority.
           if (actorRun?.runtimeMode === "legacy" && actorRun.contextSnapshot?.issueId === id &&
               receiptExisting.assigneeAgentId === actorAgentId &&
-              typeof patch.assigneeAgentId === "string" && patch.assigneeAgentId !== actorAgentId &&
-              (parseIssueExecutionState(patch.executionState)?.status === "pending" || isWorkflowReviewReturn({
-                previousState: receiptExisting.executionState,
-                nextState: patch.executionState,
-                reviewerAgentId: actorAgentId,
-                returnAgentId: patch.assigneeAgentId,
-                status: patch.status,
-              }))) {
+              typeof patch.assigneeAgentId === "string" && patch.assigneeAgentId !== actorAgentId) {
             await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb),
               '{legacyWorkflowHandoffIssueId}', to_jsonb(${id}::text), true)` })
               .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, receiptExisting.companyId),
