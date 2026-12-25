@@ -25,11 +25,20 @@ Never print or paste API keys. The helper reads credentials from environment var
 
 ## Create a Bridge Key
 
+Board calls send the key to curl on stdin through `board_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+board_curl() { # curl with the BOARD_API_KEY sent on stdin, never in an argument
+  ( set +x
+    case "$BOARD_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$BOARD_API_KEY" | curl -q -K - "$@" )
+}
+```
+
 Create the key from a board-authenticated Paperclip API session and store the returned token once:
 
 ```sh
-curl -X POST "$PAPERCLIP_API_URL/api/agents/$HERMES_AGENT_ID/keys" \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -X POST "$PAPERCLIP_API_URL/api/agents/$HERMES_AGENT_ID/keys" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Hermes task bridge",
