@@ -292,6 +292,7 @@ import {
   IssueMonitorComposerStrip,
   hasVisibleMonitorSurface,
 } from "../components/IssueMonitorBanner";
+import { describeReviewRefusal } from "../lib/review-candidate";
 import { ExecutionStageDecisionCard } from "../components/ExecutionStageDecisionCard";
 import {
   getPendingExecutionStageForUser,
@@ -4932,12 +4933,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     });
   }, [pushToast]);
   const handleExecutionStageDecisionSubmit = useCallback(
-    async (data: Record<string, unknown>): Promise<boolean> => {
+    async (data: Record<string, unknown>): Promise<boolean | { ok: false; reason: string }> => {
       try {
         await updateIssue.mutateAsync(data);
         return true;
-      } catch {
-        return false;
+      } catch (error) {
+        return { ok: false, reason: describeReviewRefusal(error).message };
       }
     },
     [updateIssue],
@@ -6760,6 +6761,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       onAddSubIssue: openNewSubIssue,
       onUpdate: handleIssuePropertiesUpdate,
       onFocusExecutionDecision: focusExecutionStageDecision,
+      onSubmitForReview: updateIssue.mutateAsync,
       hasActiveRun: resolvedHasActiveRun,
       externalObjects: externalObjectsState.isEnabled
         ? externalObjectsState.groups
@@ -6843,6 +6845,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openIssueGallery,
     handleIssuePropertiesUpdate,
     focusExecutionStageDecision,
+    updateIssue.mutateAsync,
     issuePanelKey,
     openNewSubIssue,
     openPanel,
@@ -9655,6 +9658,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     onAddSubIssue={openNewSubIssue}
                     onUpdate={handleIssuePropertiesUpdate}
                     onFocusExecutionDecision={focusExecutionStageDecision}
+                    onSubmitForReview={updateIssue.mutateAsync}
                     inline
                     mobile
                     hasActiveRun={resolvedHasActiveRun}
@@ -9725,6 +9729,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         onAddSubIssue={openNewSubIssue}
                         onUpdate={handleIssuePropertiesUpdate}
                         onFocusExecutionDecision={focusExecutionStageDecision}
+                        onSubmitForReview={updateIssue.mutateAsync}
                         inline
                         hasActiveRun={resolvedHasActiveRun}
                         externalObjects={
