@@ -25,6 +25,7 @@ import {
   environments,
   heartbeatRuns,
   issueComments,
+  issueDocuments,
   issueInboxArchives,
   issueRecoveryActions,
   issueRelations,
@@ -2321,7 +2322,13 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       await db.update(issues).set({ executionPolicy: { mode: "normal", commentRequired: false,
         stages: [{ id: randomUUID(), type: "review", participants: [{ type: "agent", agentId: f.managerId }] }] } })
         .where(eq(issues.id, f.sourceIssueId));
-      return request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "done" });
+      // The handoff names what is under review (R-1), so the hold is what refuses it.
+      const [documentId, documentRevisionId] = [randomUUID(), randomUUID()];
+      await db.insert(documents).values({ id: documentId, companyId: f.companyId, latestBody: "Case" });
+      await db.insert(documentRevisions).values({ id: documentRevisionId, companyId: f.companyId, documentId, revisionNumber: 1, body: "Case" });
+      await db.insert(issueDocuments).values({ companyId: f.companyId, issueId: f.sourceIssueId, documentId, key: "case" });
+      return request(f.agent).patch(`/api/issues/${f.sourceIssueId}`)
+        .send({ status: "done", documentRevisionId });
     }],
     ["status change while a live previous run also owns the task", async (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) => {
       await seedLiveOwnerRun(f);
