@@ -232,6 +232,37 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   });
 
+  describe("two decisions at the same time over HTTP", () => {
+    function agentApp(companyId: string, agentId: string, runId: string) {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "agent", source: "agent_jwt", agentId, companyId, runId } as never; next(); });
+      app.use("/api", issueRoutes(db, {} as never));
+      app.use(errorHandler);
+      return app;
+    }
+    async function runFor(f: Fixture, agentId: string) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId, status: "running", invocationSource: "assignment",
+        contextSnapshot: { issueId: f.issueId } });
+      return runId;
+    }
+    it("two PATCH approves by the same participant sent together: one 200, one 409, one row, last_decision_id is that row", async () => {
+      const f = await fixture();
+      await submit(f, SHA1);
+      const app = agentApp(f.companyId, f.qa, await runFor(f, f.qa));
+      const send = () => request(app).patch(`/api/issues/${f.issueId}`).send({ status: "done", comment: "Approved", reviewedCandidate: { sha: SHA1 } });
+      const responses = await Promise.all([send(), send()]);
+      const statuses = responses.map((r) => r.status).sort();
+      expect({ statuses, bodies: responses.map((r) => r.body?.details?.code ?? r.body?.error ?? null) }).toMatchObject({ statuses: [200, 409] });
+      const loser = responses.find((r) => r.status === 409)!;
+      expect(loser.body.details.code).toMatch(/^execution_(state|stage)_changed$/);
+      const rows = await rowsOf(f.issueId);
+      expect(rows).toHaveLength(1);
+      expect(((await read(f.issueId)).executionState as unknown as IssueExecutionState).lastDecisionId).toBe(rows[0].id);
+    });
+  });
+
   describe("a decision on an old commit", () => {
     it("an echo of the old sha after a new candidate is bound: 422 candidate_echo_mismatch, no row", async () => {
       const f = await fixture();
@@ -357,8 +388,18 @@ const support = await getEmbeddedPostgresTestSupport();
       ["a done or cancelled task reopened", async (f) => {
         await db.update(issues).set({ status: "todo", executionState: null }).where(eq(issues.id, f.issueId));
       }],
-      ["wake-queue reopen, heartbeat blocked, reopen on queued comment, work-intent outbox (direct null writes)", async (f) => {
-        await db.update(issues).set({ executionState: null }).where(eq(issues.id, f.issueId));
+      // The four writers below each call the issue service with exactly this patch (the file and line are in the name).
+      ["wake-queue reopen (wake-queue/adapters/postgres.ts, status todo, state null)", async (f) => {
+        await issueService(db).update(f.issueId, { status: "todo", executionState: null } as never);
+      }],
+      ["heartbeat blocks the task (heartbeat/queue.ts, status blocked, state null)", async (f) => {
+        await issueService(db).update(f.issueId, { status: "blocked", executionState: null } as never);
+      }],
+      ["heartbeat reopens on a queued comment (heartbeat/queue.ts, status todo, state null)", async (f) => {
+        await issueService(db).update(f.issueId, { status: "todo", executionState: null } as never);
+      }],
+      ["work-intent outbox (work-intent-outbox.ts, status todo, state null)", async (f) => {
+        await issueService(db).update(f.issueId, { status: "todo", executionState: null } as never);
       }],
     ];
     for (const [name, reset] of resets) {
@@ -450,14 +491,43 @@ const support = await getEmbeddedPostgresTestSupport();
       await request(app).get(`/api/issues/${f.issueId}/execution-decisions`).query({ limit: "x" }).expect(400);
     });
 
-    it("another company cannot read it, and a low-trust agent is denied", async () => {
+    it("another company's board user gets exactly 404 and no rows", async () => {
       const f = await fixture();
       await submit(f, SHA1); await reject(f, f.qa, SHA1);
       const other = await fixture();
       const outsider = await member(other.companyId, `u-${randomUUID()}`);
       const res = await request(outsider).get(`/api/issues/${f.issueId}/execution-decisions`);
-      expect([403, 404]).toContain(res.status);
-      expect(res.body).not.toHaveProperty("0");
+      expect(res.status).toBe(404);
+      expect(JSON.stringify(res.body)).not.toContain(SHA1);
+    });
+
+    it("an agent of another company is refused, and so is an ordinary agent without read access to a private issue", async () => {
+      const f = await fixture();
+      await submit(f, SHA1); await reject(f, f.qa, SHA1);
+      const other = await fixture();
+      const foreignRun = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: foreignRun, companyId: other.companyId, agentId: other.coder, status: "running", invocationSource: "assignment",
+        contextSnapshot: { issueId: other.issueId } });
+      const foreign = appFor({ type: "agent", source: "agent_jwt", agentId: other.coder, companyId: other.companyId, runId: foreignRun } as never);
+      const foreignRes = await request(foreign).get(`/api/issues/${f.issueId}/execution-decisions`);
+      expect([foreignRes.status, JSON.stringify(foreignRes.body).includes(SHA1)]).toEqual([404, false]);
+      // Same company, ordinary agent, no grant on this private task. (Without the privacy flag the company default is open.)
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.issueId }).where(eq(issues.id, f.issueId));
+      const stranger = randomUUID();
+      await db.insert(agents).values({ id: stranger, companyId: f.companyId, name: "Stranger", role: "engineer", status: "active", adapterType: "codex_local",
+        adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+      const strangerRun = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: strangerRun, companyId: f.companyId, agentId: stranger, status: "running", invocationSource: "assignment",
+        contextSnapshot: { issueId: randomUUID() } });
+      const res = await request(appFor({ type: "agent", source: "agent_jwt", agentId: stranger, companyId: f.companyId, runId: strangerRun } as never))
+        .get(`/api/issues/${f.issueId}/execution-decisions`);
+      expect(JSON.stringify(res.body)).not.toContain(SHA1);
+      expect(res.status).toBe(404);
+    });
+
+    it("a low-trust agent is denied", async () => {
+      const f = await fixture();
+      await submit(f, SHA1); await reject(f, f.qa, SHA1);
       const runId = randomUUID();
       const lowTrustAgent = randomUUID();
       await db.insert(agents).values({ id: lowTrustAgent, companyId: f.companyId, name: "Low trust", role: "engineer", status: "active", adapterType: "codex_local",
