@@ -1,0 +1,13 @@
+[Unit]
+Description=Offline workspace snapshot and archive deduplication
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/workspace-cold-store
+MountImages=/opt/workspace-archives/project/copies.raw:/opt/workspace-archives/project/copies:rw,nosuid,nodev,noexec
+EnvironmentFile=/opt/workspace-cold-store/project.conf
+ExecStart=/usr/bin/python3 -B run.py
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=3h

@@ -236,6 +236,29 @@ async function stockGitFiles() {
   return templateFiles;
 }
 
+// Only the offline archive operator bundles this flag. It retains the original
+// storage bytes and verifies a complete, independent restore before deletion.
+declare const __VERIFIED_OFFLINE_ARCHIVE__: boolean;
+
+async function generatedCloneMetadata(cwd: string, name: string, signal?: AbortSignal) {
+  if (typeof __VERIFIED_OFFLINE_ARCHIVE__ === "undefined" || !__VERIFIED_OFFLINE_ARCHIVE__) return false;
+  if (name === "objects/info/commit-graph") {
+    await gitCacheCommand(cwd, ["-c", "core.commitGraph=true", "commit-graph", "verify"], signal);
+    return true;
+  }
+  const marker = /^objects\/pack\/(pack-[0-9a-f]{40})\.promisor$/.exec(name);
+  if (!marker && name !== "objects/info/packs") return false;
+  const file = path.join(cwd, ".git", name);
+  if ((await fs.lstat(file)).size > 65536) return false;
+  const text = await fs.readFile(file, "utf8");
+  if (!marker) return text.split("\n").every(line => !line || /^P pack-[0-9a-f]{40}\.pack$/.test(line));
+  if (!text.split("\n").every(line => !line || /^[0-9a-f]{40} [0-9a-f]{40}$/.test(line))) return false;
+  for (const ext of ["pack", "idx"]) {
+    if (!(await fs.lstat(path.join(path.dirname(file), marker[1] + "." + ext))).isFile()) return false;
+  }
+  return true;
+}
+
 export async function assertReproducibleBaseGitStorage(cwd: string, signal?: AbortSignal, options: { savedCommitMessage?: boolean } = {}) {
   const root = path.join(cwd, ".git");
   const allowed = new Set(["HEAD", "ORIG_HEAD", "FETCH_HEAD", "index", "config", "description", "hooks", "info", "refs", "objects", "logs", "packed-refs", "worktrees", "branches",
@@ -274,7 +297,9 @@ export async function assertReproducibleBaseGitStorage(cwd: string, signal?: Abo
         || /^objects\/pack\/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap)$/.test(name)
         || /^(refs|logs\/refs)\/(heads|remotes\/origin)\//.test(name)
         || name === "logs/HEAD";
-      if (!valid) throw new Error("unknown_git_storage_file");
+      if (!valid && !(options.savedCommitMessage && await generatedCloneMetadata(cwd, name, signal))) {
+        throw new Error("unknown_git_storage_file");
+      }
     }
   }
   for (const directory of ["objects", "refs", "logs"]) await walk(directory);
@@ -375,8 +400,7 @@ export async function assertReproducibleManagedCheckout(checkout: string, input:
   if (input.restorePoint) {
     const { headOnRemote, preserve } = await provenManagedCheckoutHistory(checkout, input.repoUrl, input.resolveGitAuth, signal);
     if (!linked) {
-      const unreachable = await gitCacheCommand(checkout, ["fsck", "--connectivity-only", "--unreachable", "--no-progress"], signal);
-      if (unreachable.trim()) throw new Error("unreachable_managed_checkout_objects");
+      await checkEmbeddedObjects(checkout, signal);
     }
     return { headOnRemote, preserve };
   }
@@ -392,10 +416,23 @@ export async function assertReproducibleManagedCheckout(checkout: string, input:
     throw new Error("unpushed_managed_checkout");
   }
   if (!linked) {
-    const unreachable = await gitCacheCommand(checkout, ["fsck", "--connectivity-only", "--unreachable", "--no-progress"], signal);
-    if (unreachable.trim()) throw new Error("unreachable_managed_checkout_objects");
+    await checkEmbeddedObjects(checkout, signal);
   }
   return { headOnRemote: true, preserve: [] };
+}
+
+async function checkEmbeddedObjects(checkout: string, signal?: AbortSignal) {
+  const archivedPartial = typeof __VERIFIED_OFFLINE_ARCHIVE__ !== "undefined" && __VERIFIED_OFFLINE_ARCHIVE__
+    && (await fs.readdir(path.join(checkout, ".git/objects/pack"))).some(name => /^pack-[a-f0-9]{40}\.promisor$/.test(name));
+  // The operator requires full offline fsck without promisor markers and
+  // compares the entire original object store before dispatch and deletion.
+  // Keep unreferenced objects in that archive. No lazy fetch or config write.
+  const args = archivedPartial ? ["-c", "protocol.allow=never", "-c", "remote.origin.promisor=true"] : [];
+  const result = await gitCacheCommand(checkout, [...args, "fsck", "--connectivity-only", "--unreachable", "--no-progress"], signal);
+  if (result.trim() && (!archivedPartial || !result.trim().split("\n").every(line =>
+    /^unreachable (commit|tree|tag|blob) [0-9a-f]{40}$/.test(line)))) {
+    throw new Error("unreachable_managed_checkout_objects");
+  }
 }
 
 const MANAGED_CHECKOUT_LOCAL_TIP_LIMIT = 5_000;
@@ -493,7 +530,11 @@ async function commitsMissingUpstream(checkout: string, localTips: string[], rep
     await fs.writeFile(path.join(store, "objects", "info", "alternates"), `${path.join(await fs.realpath(common), "objects")}\n`);
     try {
       const auth = await resolveGitAuth(repoUrl);
-      await serverGit([...auth?.configArgs ?? [], "-C", store, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+      // This comparison walks commits only. The archive operator verifies blobs
+      // separately during a full, network-disabled restore.
+      const filter = typeof __VERIFIED_OFFLINE_ARCHIVE__ !== "undefined" && __VERIFIED_OFFLINE_ARCHIVE__
+        ? ["--filter=blob:none"] : [];
+      await serverGit([...auth?.configArgs ?? [], "-C", store, "fetch", ...filter, "--quiet", "--no-tags", "--no-recurse-submodules",
         "--", repoUrl, "+refs/heads/*:refs/upstream/heads/*", "+refs/tags/*:refs/upstream/tags/*"],
         { ...options, env: { ...options.env, ...auth?.env } });
     } catch (error) {
@@ -563,8 +604,18 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
 } = {}) {
   if (!options.restorePoint && (await gitCacheCommand(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], signal)).length) throw new Error("dirty_or_untracked_files");
   if ((await gitCacheCommand(cwd, ["ls-files", "-v"], signal)).split("\n").some(line => /^[a-zS] /.test(line))) throw new Error("unsupported_index_flags");
-  const localConfig = await gitCacheCommand(cwd, ["config", "--local", "--name-only", "--list"], signal);
-  if (localConfig.split("\n").filter(Boolean).some(key => !/^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge))$/.test(key))) throw new Error("unsupported_local_git_config");
+  const gitDir = (await gitCacheCommand(cwd, ["rev-parse", "--absolute-git-dir"], signal)).trim();
+  const common = (await gitCacheCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
+  // A linked checkout keeps its common repository. Conflict rendering does not
+  // affect the index or checkout, and the setting remains in the common config.
+  const localConfig = await gitCacheCommand(cwd, ["config", "--local", "--null", "--name-only", "--list"], signal);
+  const keys = localConfig.split("\0").filter(Boolean);
+  const style = "merge.conflictstyle";
+  if (keys.includes(style) && (gitDir === common
+    || await gitCacheCommand(cwd, ["config", "--local", "--null", "--get-all", style], signal) !== "zdiff3\0")) {
+    throw new Error("unsupported_local_git_config");
+  }
+  if (keys.some(key => key !== style && !/^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge))$/.test(key))) throw new Error("unsupported_local_git_config");
   const regenerable = await findRegenerableWorkspaceDirs(cwd, { signal });
   const ignored = (await gitCacheCommand(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], signal)).split("\0").filter(Boolean);
   const unexplained = ignored.filter(file => !(options.preserveSettings && file === PAPERCLIP_CLAUDE_SETTINGS_FILE) && !regenerable.some(dir => file.startsWith(`${dir}/`))
@@ -584,8 +635,6 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
   }
   const entries = await gitCacheCommand(cwd, ["ls-tree", "-r", "HEAD"], signal);
   if (/^160000 /m.test(entries)) throw new Error("unsupported_submodules");
-  const gitDir = (await gitCacheCommand(cwd, ["rev-parse", "--absolute-git-dir"], signal)).trim();
-  const common = (await gitCacheCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
   for (const root of new Set([gitDir, common])) {
     for (const name of ["shallow", "shallow.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer", "info/sparse-checkout", "objects/info/alternates", "refs/replace", "refs/stash", "modules", "lfs"]) {
       if (await fs.lstat(path.join(root, name)).then(() => true, (e: NodeJS.ErrnoException) => { if(e.code === "ENOENT") return false; throw e; })) throw new Error("unsupported_local_git_state");

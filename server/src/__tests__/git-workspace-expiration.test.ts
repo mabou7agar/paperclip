@@ -1,3 +1,4 @@
+import { uniqueTrackingHint } from "../services/git-workspace-expiration.js";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -43,6 +44,21 @@ import {
 
 describeEmbeddedPostgres("reconstructable Git expiration", () => {
   useGitWorkspaceExpirationHarness();
+
+  it("preserves shared zdiff3 across expiration and reopen while rejecting unsafe config", async () => {
+    const f = await fixture(true);
+    git(f.baseCwd, "config", "merge.conflictstyle", "zdiff3");
+    git(f.baseCwd, "config", "merge.custom.driver", "false");
+    expect((await f.expire({ dryRun: true })).skipReason).toBe("unsupported_local_git_config");
+    git(f.baseCwd, "config", "--unset", "merge.custom.driver");
+    git(f.baseCwd, "config", "--add", "merge.conflictstyle", "unknown");
+    expect((await f.expire({ dryRun: true })).skipReason).toBe("unsupported_local_git_config");
+    git(f.baseCwd, "config", "--replace-all", "merge.conflictstyle", "zdiff3");
+    expect(await f.expire({ expireBase: false })).toMatchObject({ expired: true, baseExpired: false });
+    expect(await f.reopen()).toMatchObject({ ok: true });
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(f.commitA);
+    expect(git(f.cwd, "config", "--local", "merge.conflictstyle")).toBe("zdiff3");
+  }, 90000);
 
   it("expires through the lifecycle worker and restores the recorded commit after upstream advances", async () => {
     const f = await fixture();
@@ -230,6 +246,22 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
       await fs.writeFile(path.join(nestedCwd, "draft.md"), "nested untracked work\n");
       return unpushed;
     }
+
+    it("bounds unpublished history without origin HEAD and reopens the exact commit", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const f = await nestedFixture(false);
+      const cwd = f.nested.cwd;
+      git(cwd, "update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD");
+      git(cwd, "update-ref", "refs/remotes/origin/main", f.nestedA);
+      git(cwd, "commit", "--allow-empty", "-m", "Unpublished");
+      const local = git(cwd, "rev-parse", "HEAD");
+      const result = await f.expire({ expireBase: false, restorePoint: { ...restorePoint(), limits: { maxCommits: 1 } } });
+      expect(result).toMatchObject({ expired: true, restorePoint: true, skipReason: null });
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      expect(git(cwd, "rev-parse", "HEAD")).toBe(local);
+      expect(await fs.readFile(f.nestedSettingsPath)).toEqual(f.settings);
+      vi.unstubAllEnvs();
+    });
 
     it("expires a workspace whose nested checkout has unsaved work and restores the checkout exactly", async () => {
       vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
@@ -693,4 +725,11 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(await f.expire()).toMatchObject({ expired: true });
   });
 
+});
+
+it("rejects descendant and ambiguous tracking hints", () => {
+  const main = "a".repeat(40) + " refs/remotes/origin/main";
+  expect(uniqueTrackingHint(main + "/topic")).toBe("");
+  expect(uniqueTrackingHint(main + "\n" + main.replace("/main", "/master"))).toBe("");
+  expect(uniqueTrackingHint(main)).toBe("a".repeat(40));
 });
