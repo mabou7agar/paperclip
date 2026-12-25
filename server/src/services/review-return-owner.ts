@@ -59,7 +59,8 @@ export async function claimReviewReturn(db: Db, input: Claim) {
         !first.participants.some(p => p.agentId === issue.assigneeAgentId) ||
         state.completedStageIds.length || state.lastDecisionId || state.changesRequestedCount ||
         state.reviewEscalated || state.sourceReviewCapture || state.reviewProgress ||
-        (state.reviewRequest?.candidateSha && state.reviewRequest.candidateSha !== input.candidateSha)) {
+        (state.reviewRequest?.candidateSha && state.reviewRequest.candidateSha !== input.candidateSha) ||
+        (state.candidate && state.candidate.sha !== input.candidateSha)) {
       throw conflict("Expected an idle first review without decisions or holds");
     }
     const stage = policy.stages.find(s => s.type === "approval" && s.participants.length > 0 &&

@@ -27,6 +27,16 @@ vi.mock("../services/heartbeat.js", async (original) => {
 
 const [security, lead, executive, alternate] = Array.from({ length: 4 }, () => randomUUID());
 const agent = (agentId: string) => ({ type: "agent", agentId });
+// R-1: every submit names a candidate and every agent approval echoes it.
+const CANDIDATE_SHA = "f".repeat(40);
+const REPO = "github.com/acme/app";
+const SUBMIT = { kind: "git_commit", sha: CANDIDATE_SHA, repositoryId: REPO, verification: "declared" } as const;
+const ECHO = { sha: CANDIDATE_SHA } as const;
+const boundCandidate = {
+  generation: 1, kind: "git_commit", sha: CANDIDATE_SHA, repositoryId: REPO, documentRevisionId: null,
+  verification: "declared", captureRef: null, setByAgentId: lead, setByUserId: null, setByRunId: null,
+  setAt: "2026-12-01T00:00:00.000Z",
+};
 const policy = normalizeIssueExecutionPolicy({ stages: [
   { type: "review", participants: [agent(security)] },
   { type: "approval", participants: [agent(lead)] },
@@ -37,6 +47,7 @@ const submit = (approver = lead) => applyIssueExecutionPolicyTransition({
   policy: normalizeIssueExecutionPolicy({ ...policy, stages: policy.stages.map((s, i) =>
     i === 1 ? { ...s, participants: [...s.participants, agent(approver)] } : s) }),
   actor: { agentId: lead }, requestedStatus: "in_review", requestedAssigneePatch: {},
+  candidateSubmission: SUBMIT, reviewedCandidate: ECHO,
 });
 
 it("preflights downstream approval and accepts configured alternatives", () => {
@@ -48,6 +59,7 @@ it("preflights downstream approval and accepts configured alternatives", () => {
     policy: normalizeIssueExecutionPolicy({ ...policy, stages: policy.stages.map((stage, n) =>
       n === 1 ? { ...stage, participants: [...stage.participants, agent(alternate)] } : stage) }),
     actor: { agentId: security }, requestedStatus: "done", requestedAssigneePatch: {}, commentBody: "Approved",
+    reviewedCandidate: ECHO,
   });
   expect(next.patch.assigneeAgentId).toBe(alternate);
 });
@@ -71,6 +83,7 @@ const support = await getEmbeddedPostgresTestSupport();
     currentParticipant: { ...agent(security), userId: null }, returnAssignee: { ...agent(lead), userId: null },
     completedStageIds: [], changesRequestedCount: 0, lastDecisionId: null, lastDecisionOutcome: null,
     reviewRequest: { instructions: "Preserve this plan", candidateSha: sha },
+    candidate: boundCandidate,
   };
   beforeAll(async () => {
     pg = await startEmbeddedPostgresTestDatabase("review-return-");
@@ -160,6 +173,16 @@ const support = await getEmbeddedPostgresTestSupport();
         .toMatchObject({ statusVersion: 0, executionState: state });
       expect((await claim(userId, { ...body, expectedStatusVersion: 9 })).status).toBe(409);
       expect(wake).not.toHaveBeenCalled();
+      // R-1: a claim for another commit must not change the author of a review bound to a different one,
+      // even when the review request names no commit.
+      const other = { ...state, reviewRequest: { instructions: "Preserve this plan" },
+        candidate: { ...boundCandidate, sha: "e".repeat(40) } };
+      await db.update(issues).set({ executionState: other }).where(eq(issues.id, issueId));
+      expect((await claim(userId)).status).toBe(409);
+      expect(await db.select().from(activityLog)).toHaveLength(0);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0])
+        .toMatchObject({ statusVersion: 0, executionState: other });
+      await db.update(issues).set({ executionState: state }).where(eq(issues.id, issueId));
       wake.mockRejectedValueOnce(new Error("simulated dispatch outage"));
       const replies = await Promise.all([claim(userId), claim(userId)]);
       expect(replies.map(r => r.status).sort()).toEqual([200, 409]);
@@ -201,7 +224,8 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(returned.patch.assigneeUserId).toBe(userId);
       expect(() => applyIssueExecutionPolicyTransition({ issue: { ...saved, status: "in_progress",
         executionState: { ...returned.patch.executionState as object, returnAssignee: state.returnAssignee } },
-        policy, requestedStatus: "in_review", requestedAssigneePatch: {}, actor: { agentId: lead } }))
+        policy, requestedStatus: "in_review", requestedAssigneePatch: {}, actor: { agentId: lead },
+        candidateSubmission: SUBMIT, reviewedCandidate: ECHO }))
         .toThrow(/No eligible approval/);
       expect(await db.select().from(issueExecutionDecisions)).toHaveLength(0);
       const [queued] = await db.select().from(heartbeatRuns);
@@ -213,7 +237,7 @@ const support = await getEmbeddedPostgresTestSupport();
           scopeKind: "issue", status: "running", contextSnapshot: { issueId } });
         const response = await request(server).patch("/api/issues/" + issueId)
           .set("test-actor", "agent").set("reviewer", agentId).set("run", runId)
-          .send({ status: "done", comment: "Approved pinned revision" });
+          .send({ status: "done", comment: "Approved pinned revision", reviewedCandidate: ECHO });
         expect(response.status, JSON.stringify(response.body).slice(0, 400)).toBe(200);
         const decisions = await db.select().from(issueExecutionDecisions);
         expect(decisions).toHaveLength(index + 1);
