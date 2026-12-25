@@ -64,6 +64,7 @@ function createMemoryPersistence(
 const payload = {
   text: "Pick options",
   card: {
+    title: "Options",
     body: "Pick options",
     selection: {
       multiple: true,

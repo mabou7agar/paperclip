@@ -69,6 +69,21 @@ async function cleanupOrphanedPromptMessage(
     .catch(() => undefined);
 }
 
+const TELEGRAM_MESSAGE_MAX_CHARS = 4_096;
+
+/**
+ * Why a reply cannot be used as a written answer. Telegram splits longer text
+ * into several messages, so a full-length one may be only the first part.
+ */
+export function telegramReplyTextProblem(message: { text: string; attachments?: readonly unknown[] }): string | null {
+  if (message.attachments?.length) {
+    return "Files cannot be part of an answer here. Send text only, or answer in Paperclip.";
+  }
+  return message.text.length >= TELEGRAM_MESSAGE_MAX_CHARS
+    ? "This text is too long for one Telegram message, so part of it may be missing. Send a shorter one, or answer in Paperclip."
+    : null;
+}
+
 export async function handleTelegramCustomAnswerPrompt(
   db: Db,
   deps: TelegramCustomAnswerPromptDeps,
@@ -93,10 +108,7 @@ export async function handleTelegramCustomAnswerPrompt(
 ): Promise<{ committed: boolean }> {
   const {
     record,
-    event,
-    runtimeContext,
     conversation,
-    principal,
     publication,
     interaction,
     tokenPayload,
@@ -114,7 +126,92 @@ export async function handleTelegramCustomAnswerPrompt(
     return { committed: true };
   }
 
-  const promptText = `Reply directly to this message with your custom answer for:\n\n${clampTelegramPromptExcerpt(question.prompt)}`;
+  return postTelegramReplyPrompt(db, deps, {
+    ...input,
+    promptText: `Reply directly to this message with your custom answer for:\n\n${clampTelegramPromptExcerpt(question.prompt)}`,
+    promptPayload: {
+      version: 1,
+      publicationId: publication.id,
+      interactionId: interaction.id,
+      expiresAt: tokenPayload.expiresAt,
+    },
+    bind: async (tx, promptMessageId) => {
+      const existing = await tx
+        .select()
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, record.endpoint.companyId),
+            eq(chatActions.endpointId, record.endpoint.id),
+            eq(chatActions.conversationId, conversation.id),
+            eq(chatActions.kind, "telegram_reply_question"),
+            eq(chatActions.status, "issued"),
+            sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,
+          ),
+        )
+        .for("update")
+        .then((rows) => rows[0] ?? null);
+
+      if (existing) {
+        const prevIds = Array.isArray(existing.payload.promptMessageIds)
+          ? (existing.payload.promptMessageIds as string[])
+          : [];
+        await tx
+          .update(chatActions)
+          .set({
+            payload: {
+              ...existing.payload,
+              promptMessageIds: [...new Set([...prevIds, promptMessageId])],
+            },
+            updatedAt: new Date(),
+          })
+          .where(eq(chatActions.id, existing.id));
+      } else {
+        await tx
+          .insert(chatActions)
+          .values({
+            companyId: record.endpoint.companyId,
+            endpointId: record.endpoint.id,
+            conversationId: conversation.id,
+            kind: "telegram_reply_question",
+            providerActionId: `telegram_reply:${publication.id}`,
+            payload: {
+              version: 1,
+              publicationId: publication.id,
+              interactionId: interaction.id,
+              questionId: question.id,
+              mode: "other",
+              promptMessageIds: [promptMessageId],
+              expiresAt: tokenPayload.expiresAt,
+            },
+            status: "issued",
+          })
+          .onConflictDoNothing();
+      }
+    },
+  });
+}
+
+/** Posts a message to reply to, and binds it only while the card is still open. */
+export async function postTelegramReplyPrompt(
+  db: Db,
+  deps: TelegramCustomAnswerPromptDeps,
+  input: {
+    record: EndpointRecord;
+    event: ChatSdkCallbackEvent<ActionEvent>;
+    runtimeContext: RuntimeContext;
+    conversation: typeof chatConversations.$inferSelect;
+    principal: {
+      principal: typeof chatExternalPrincipals.$inferSelect;
+      userId: string;
+    };
+    interaction: IssueThreadInteraction;
+    promptText: string;
+    promptPayload: Record<string, unknown>;
+    bind?: (tx: DbTransaction, promptMessageId: string) => Promise<void>;
+  },
+): Promise<{ committed: boolean }> {
+  const { record, event, runtimeContext, conversation, principal, interaction, promptText } = input;
   const thread =
     event.event.thread ??
     (await deps.runtimeFor(record.endpoint)).thread(
@@ -151,58 +248,7 @@ export async function handleTelegramCustomAnswerPrompt(
         .for("update");
       if (currentInteraction?.status !== "pending") return false;
 
-      const existing = await tx
-        .select()
-        .from(chatActions)
-        .where(
-          and(
-            eq(chatActions.companyId, record.endpoint.companyId),
-            eq(chatActions.endpointId, record.endpoint.id),
-            eq(chatActions.conversationId, conversation.id),
-            eq(chatActions.kind, "telegram_reply_question"),
-            eq(chatActions.status, "issued"),
-            sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,
-          ),
-        )
-        .for("update")
-        .then((rows) => rows[0] ?? null);
-
-      if (existing) {
-        const prevIds = Array.isArray(existing.payload.promptMessageIds)
-          ? (existing.payload.promptMessageIds as string[])
-          : [];
-        await tx
-          .update(chatActions)
-          .set({
-            payload: {
-              ...existing.payload,
-              promptMessageIds: [...new Set([...prevIds, sent.id])],
-            },
-            updatedAt: new Date(),
-          })
-          .where(eq(chatActions.id, existing.id));
-      } else {
-        await tx
-          .insert(chatActions)
-          .values({
-            companyId: record.endpoint.companyId,
-            endpointId: record.endpoint.id,
-            conversationId: conversation.id,
-            kind: "telegram_reply_question",
-            providerActionId: `telegram_reply:${publication.id}`,
-            payload: {
-              version: 1,
-              publicationId: publication.id,
-              interactionId: interaction.id,
-              questionId: question.id,
-              mode: "other",
-              promptMessageIds: [sent.id],
-              expiresAt: tokenPayload.expiresAt,
-            },
-            status: "issued",
-          })
-          .onConflictDoNothing();
-      }
+      await input.bind?.(tx, sent.id);
       await tx
         .insert(chatActions)
         .values({
@@ -211,12 +257,7 @@ export async function handleTelegramCustomAnswerPrompt(
           conversationId: conversation.id,
           kind: "telegram_reply_prompt",
           providerActionId: `telegram_reply_prompt:${sent.id}`,
-          payload: {
-            version: 1,
-            publicationId: publication.id,
-            interactionId: interaction.id,
-            expiresAt: tokenPayload.expiresAt,
-          },
+          payload: input.promptPayload,
           status: "issued",
         })
         .onConflictDoNothing();
