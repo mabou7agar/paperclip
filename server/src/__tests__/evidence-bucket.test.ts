@@ -103,6 +103,7 @@ describe("evidence bucket", () => {
       // The attachment is deleted while the upload is in flight.
       isStillAttached: async () => { attached = false; return attached; },
       onRemovalFailed: async () => { throw new Error("should not be needed"); },
+      onLookupFailed: async () => { throw new Error("should not be needed"); },
     });
     expect(fake.entries).toEqual([]);
   });
@@ -112,6 +113,7 @@ describe("evidence bucket", () => {
     await mirrorEvidenceCopy(make(kept), {
       objectKey: "co/kept", body: Buffer.from("x"), contentType: "text/plain",
       isStillAttached: async () => true, onRemovalFailed: async () => { throw new Error("no"); },
+      onLookupFailed: async () => { throw new Error("no"); },
     });
     expect(kept.entries).toHaveLength(1);
 
@@ -120,7 +122,57 @@ describe("evidence bucket", () => {
     await mirrorEvidenceCopy(make(denied), {
       objectKey: "co/denied", body: Buffer.from("x"), contentType: "text/plain",
       isStillAttached: async () => false, onRemovalFailed: async (e) => { retries.push(e); },
+      onLookupFailed: async () => { throw new Error("no"); },
     });
     expect(retries).toHaveLength(1);
+  });
+
+  it("keeps the copy and records a durable check when the attachment lookup fails", async () => {
+    const fake = fakeVersionedBucket();
+    const checks: unknown[] = [];
+    await mirrorEvidenceCopy(make(fake), {
+      objectKey: "co/unknown", body: Buffer.from("x"), contentType: "text/plain",
+      isStillAttached: async () => { throw new Error("db down"); },
+      onRemovalFailed: async () => { throw new Error("no"); },
+      onLookupFailed: async (e) => { checks.push(e); },
+    });
+    expect(checks).toHaveLength(1);
+    expect(fake.entries).toHaveLength(1); // not deleted blindly: it may belong to a live attachment
+  });
+
+  it("deletes at the destination the copy was made in after the config prefix changes", async () => {
+    const fake = fakeVersionedBucket();
+    const bucket = make(fake);
+    await bucket.put("co/file", Buffer.from("x"), "text/plain");
+    const original = bucket.deletionTarget();
+    expect(original.kind).toBe("known");
+    fs.writeFileSync(configPath, JSON.stringify({
+      endpoint: "https://fake.invalid", bucket: "test-bucket", prefix: "moved", accessKeyId: "a", secretAccessKey: "b",
+    }));
+    fs.utimesSync(configPath, new Date(), new Date(Date.now() + 5000));
+    await bucket.deleteAllVersions("co/file", undefined, (original as { destination: never }).destination);
+    expect(fake.entries).toEqual([]);
+  });
+
+  it("waits for the original config instead of deleting at a different endpoint", async () => {
+    const fake = fakeVersionedBucket();
+    const bucket = make(fake);
+    await bucket.put("co/file", Buffer.from("x"), "text/plain");
+    await expect(bucket.deleteAllVersions("co/file", undefined, { endpoint: "https://other.invalid", bucket: "test-bucket", prefix: "ev/" }))
+      .rejects.toThrow("evidence_bucket_destination_unavailable");
+    expect(fake.entries).toHaveLength(1);
+  });
+
+  it("remembers the destination through a config loss, and flags an unreadable config as unknown", () => {
+    const bucket = make(fakeVersionedBucket());
+    expect(bucket.deletionTarget().kind).toBe("known");
+    fs.rmSync(configPath);
+    expect(bucket.deletionTarget()).toMatchObject({ kind: "known", destination: { bucket: "test-bucket", prefix: "ev/" } });
+    fs.writeFileSync(configPath, "{not json");
+    expect(bucket.deletionTarget().kind).toBe("known");
+    const fresh = make(fakeVersionedBucket());
+    expect(fresh.deletionTarget().kind).toBe("unknown");
+    fs.rmSync(configPath);
+    expect(make(fakeVersionedBucket()).deletionTarget().kind).toBe("none");
   });
 });

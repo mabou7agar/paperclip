@@ -9,6 +9,7 @@ const mockIssueService = vi.hoisted(() => ({
   getByIdentifier: vi.fn(),
   createAttachment: vi.fn(),
   getAttachmentById: vi.fn(),
+  removeAttachment: vi.fn(),
 }));
 const mockCompanyService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -316,6 +317,37 @@ describe("issue attachment routes", () => {
       expect.objectContaining({ issueCommentId: null, issueLevel: false }),
     );
     expect((await upload().field("issueLevel", "yes")).status).toBe(400);
+  });
+
+  it("reports pending cleanup, and queues a retry, when Paperclip's own copy cannot be deleted", async () => {
+    const storage = createStorageService();
+    (storage.deleteObject as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("storage unavailable"));
+    mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment("text/plain", "secret.txt"));
+    mockIssueService.removeAttachment.mockResolvedValue({ id: "attachment-1", companyId: "company-1", issueId: "11111111-1111-4111-8111-111111111111" });
+
+    const app = await createApp(storage);
+    const res = await request(app).delete("/api/attachments/attachment-1");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, storageCleanup: "pending" });
+    expect(mockIssueService.removeAttachment).toHaveBeenCalledWith(
+      "attachment-1",
+      expect.objectContaining({ primaryDeleteFailed: true }),
+    );
+  });
+
+  it("reports verified storage cleanup when Paperclip's own copy is deleted", async () => {
+    const storage = createStorageService();
+    mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment("text/plain", "ok.txt"));
+    mockIssueService.removeAttachment.mockResolvedValue({ id: "attachment-1", companyId: "company-1", issueId: "11111111-1111-4111-8111-111111111111" });
+
+    const res = await request(await createApp(storage)).delete("/api/attachments/attachment-1");
+
+    expect(res.body).toMatchObject({ ok: true, storageCleanup: "verified" });
+    expect(mockIssueService.removeAttachment).toHaveBeenCalledWith(
+      "attachment-1",
+      expect.objectContaining({ primaryDeleteFailed: false }),
+    );
   });
 
   it("removes a newly stored object when attachment registration is rejected", async () => {

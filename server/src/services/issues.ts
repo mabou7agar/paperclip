@@ -1,5 +1,5 @@
 import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
-import { queueEvidenceMirrorDeletion } from "./tool-access/connections/stored-object-deletion.js";
+import { queueEvidenceMirrorDeletion, queuePrimaryObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
 import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
@@ -16570,7 +16570,7 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
+    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; primaryDeleteFailed?: boolean; actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
         const existing = await tx
           .select({
@@ -16605,6 +16605,8 @@ export function issueService(db: Db) {
         // The evidence-bucket copy goes through the retry queue in the same transaction:
         // the attachment is gone only if its bucket delete is guaranteed to be attempted.
         await queueEvidenceMirrorDeletion(tx, existing.companyId, [existing.objectKey]);
+        // Paperclip's own copy could not be deleted inline: keep retrying it instead of orphaning it.
+        if (options?.primaryDeleteFailed) await queuePrimaryObjectDeletion(tx, existing.companyId, existing.objectKey);
         if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
           && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
           && options.mcpCleanup.objectKey === existing.objectKey) {

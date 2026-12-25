@@ -19,17 +19,25 @@ import { logger } from "../middleware/logger.js";
 // server secrets and is re-read when it changes.
 //
 // This module owns every call to that bucket: copy, read and delete.
-type Target = { client: EvidenceBucketClient; bucket: string; prefix: string };
+type Target = { client: EvidenceBucketClient; endpoint: string; bucket: string; prefix: string };
+/** Where a copy was made. Holds no credentials; stored with queued deletions. */
+export type EvidenceDestination = { endpoint: string; bucket: string; prefix: string };
 export type EvidenceBucketClient = Pick<S3Client, "send">;
 
 export type EvidenceBucket = {
   isConfigured(): boolean;
+  /**
+   * What a deletion must queue now: the current destination, else the last one this
+   * process saw, else "unknown" when the config file exists but cannot be read, else
+   * "none" (never configured, so no copy was ever made).
+   */
+  deletionTarget(): { kind: "none" } | { kind: "unknown" } | { kind: "known"; destination: EvidenceDestination };
   put(objectKey: string, body: Buffer, contentType: string): Promise<boolean>;
   open(objectKey: string, range?: { start: number; end: number }): Promise<
     { stream: Readable; contentType?: string; contentLength?: number } | null
   >;
   /** Removes the copy and every older version. Throws if the copy cannot be proven gone. */
-  deleteAllVersions(objectKey: string, signal?: AbortSignal): Promise<void>;
+  deleteAllVersions(objectKey: string, signal?: AbortSignal, destination?: EvidenceDestination | null): Promise<void>;
 };
 
 export function evidenceBucketConfigPath(): string {
@@ -50,6 +58,8 @@ export function createEvidenceBucket(options: {
     credentials: { accessKeyId: c.accessKeyId, secretAccessKey: c.secretAccessKey },
     requestChecksumCalculation: "WHEN_REQUIRED",
   }));
+  let lastKnown: EvidenceDestination | null = null;
+  let configFileExists = false;
   let cache: { file: string; mtimeMs: number; target: Target | null } | null = null;
 
   function target() {
@@ -57,7 +67,9 @@ export function createEvidenceBucket(options: {
     let mtimeMs: number;
     try {
       mtimeMs = statSync(file).mtimeMs;
+      configFileExists = true;
     } catch {
+      configFileExists = false;
       cache = null;
       return null;
     }
@@ -73,6 +85,7 @@ export function createEvidenceBucket(options: {
       if (endpoint && name && accessKeyId && secretAccessKey) {
         const prefix = text("prefix").replace(/^\/+/, "");
         result = {
+          endpoint,
           bucket: name,
           prefix: prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix,
           client: makeClient({
@@ -93,11 +106,19 @@ export function createEvidenceBucket(options: {
       );
     }
     cache = { file, mtimeMs, target: result };
+    if (result) lastKnown = { endpoint: result.endpoint, bucket: result.bucket, prefix: result.prefix };
     return result;
   }
 
   return {
     isConfigured: () => target() !== null,
+
+    deletionTarget() {
+      const t = target();
+      if (t) return { kind: "known", destination: { endpoint: t.endpoint, bucket: t.bucket, prefix: t.prefix } };
+      if (lastKnown) return { kind: "known", destination: lastKnown };
+      return configFileExists ? { kind: "unknown" } : { kind: "none" };
+    },
 
     async put(objectKey, body, contentType) {
       const t = target();
@@ -146,10 +167,14 @@ export function createEvidenceBucket(options: {
       }
     },
 
-    async deleteAllVersions(objectKey, signal) {
+    async deleteAllVersions(objectKey, signal, destination) {
       const t = target();
       if (!t) throw new Error("evidence_bucket_not_configured");
-      const Key = `${t.prefix}${objectKey}`;
+      // Delete where the copy was made, not where the config points now. A different
+      // endpoint is a different service: wait for the original config instead of guessing.
+      if (destination && destination.endpoint !== t.endpoint) throw new Error("evidence_bucket_destination_unavailable");
+      const bucketName = destination?.bucket ?? t.bucket;
+      const Key = `${destination?.prefix ?? t.prefix}${objectKey}`;
       const abortSignal = signal;
       // Versions and delete markers of exactly this key (the prefix listing also returns longer keys).
       const listExact = async () => {
@@ -159,7 +184,7 @@ export function createEvidenceBucket(options: {
         for (;;) {
           signal?.throwIfAborted();
           const page = await t.client.send(new ListObjectVersionsCommand({
-            Bucket: t.bucket,
+            Bucket: bucketName,
             Prefix: Key,
             KeyMarker: keyMarker,
             VersionIdMarker: versionMarker,
@@ -174,7 +199,7 @@ export function createEvidenceBucket(options: {
       };
       for (const VersionId of await listExact()) {
         signal?.throwIfAborted();
-        await t.client.send(new DeleteObjectCommand({ Bucket: t.bucket, Key, VersionId }), { abortSignal });
+        await t.client.send(new DeleteObjectCommand({ Bucket: bucketName, Key, VersionId }), { abortSignal });
       }
       // Unversioned buckets list their object as version "null", so no plain delete is
       // needed; on a versioned bucket a plain delete would only add a new delete marker.
@@ -200,8 +225,18 @@ export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   isStillAttached: () => Promise<boolean>;
   /** The copy could not be removed; the caller queues it for retry. */
   onRemovalFailed: (error: unknown) => Promise<void>;
+  /** The attachment lookup failed; the caller records a durable check that removes the copy only if no attachment owns it. */
+  onLookupFailed: (error: unknown) => Promise<void>;
 }): Promise<void> {
   if (!(await bucket.put(input.objectKey, input.body, input.contentType))) return;
-  if (await input.isStillAttached()) return;
+  let attached: boolean;
+  try {
+    attached = await input.isStillAttached();
+  } catch (error) {
+    // Cannot tell whether it was deleted: hand it to the durable reconciliation.
+    await input.onLookupFailed(error);
+    return;
+  }
+  if (attached) return;
   await bucket.deleteAllVersions(input.objectKey).catch(input.onRemovalFailed);
 }

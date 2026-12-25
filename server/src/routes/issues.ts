@@ -5126,6 +5126,11 @@ export function issueRoutes(
           "attachment was deleted during upload and its evidence-bucket copy could not be removed; queued for retry");
         await queueEvidenceMirrorDeletion(db, attachment.companyId, [objectKey]);
       },
+      onLookupFailed: async (err) => {
+        logger.error({ objectKey, reason: err instanceof Error ? err.message : String(err) },
+          "could not tell whether an attachment was deleted during upload; queued a check of its evidence-bucket copy");
+        await queueEvidenceMirrorDeletion(db, attachment.companyId, [objectKey], { kind: "evidence_mirror_check" });
+      },
     }).catch((err: unknown) => {
       logger.warn({ objectKey, reason: err instanceof Error ? err.message : String(err) }, "evidence mirror upload failed");
     });
@@ -23288,8 +23293,14 @@ export function issueRoutes(
       return;
 
     let mcpCleanup: McpAttachmentCleanup | null = null;
+    let primaryDeleteFailed = false;
     try {
-      await storage.deleteObject(attachment.companyId, attachment.objectKey);
+      try {
+        await storage.deleteObject(attachment.companyId, attachment.objectKey);
+      } catch (err) {
+        primaryDeleteFailed = true;
+        throw err;
+      }
       mcpCleanup = await confirmMcpAttachmentCleanup(db, storage, attachment);
     } catch (err) {
       logger.warn(
@@ -23298,7 +23309,7 @@ export function issueRoutes(
       );
     }
 
-    const removed = await svc.removeAttachment(attachmentId, { mcpCleanup, actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const removed = await svc.removeAttachment(attachmentId, { mcpCleanup, primaryDeleteFailed, actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
     if (!removed) {
       res.status(404).json({ error: "Attachment not found" });
       return;
@@ -23320,7 +23331,13 @@ export function issueRoutes(
       },
     });
 
-    res.json({ ok: true });
+    // "ok" means the attachment is removed from Paperclip. Storage cleanup is reported
+    // separately: "pending" means a copy is still queued for deletion and may remain.
+    res.json({
+      ok: true,
+      storageCleanup: primaryDeleteFailed ? "pending" : "verified",
+      evidenceBucketCleanup: evidenceBucket.deletionTarget().kind === "none" ? "not_applicable" : "pending",
+    });
   });
 
   return router;

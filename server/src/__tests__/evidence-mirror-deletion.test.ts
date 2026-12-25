@@ -4,17 +4,22 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, assets, companies, createDb, issueAttachments, issues, storedObjectDeletions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueService } from "../services/issues.js";
-import { createStoredObjectDeletion } from "../services/tool-access/connections/stored-object-deletion.js";
+import { createStoredObjectDeletion, queueEvidenceMirrorDeletion, requestCompanyStoredObjectDeletion, requestIssueAttachmentObjectDeletion } from "../services/tool-access/connections/stored-object-deletion.js";
 import type { EvidenceBucket } from "../services/evidence-bucket.js";
 
 const embedded = await getEmbeddedPostgresTestSupport();
 const describeDb = embedded.supported ? describe : describe.skip;
 
 // The service reads the shared bucket singleton; tests replace it with a fake. Never the live bucket.
-const bucket = vi.hoisted(() => ({ configured: true }));
+const bucket = vi.hoisted(() => ({ configured: true, unknown: false }));
 vi.mock("../services/evidence-bucket.js", async (orig) => ({
   ...(await orig<typeof import("../services/evidence-bucket.js")>()),
-  getEvidenceBucket: () => ({ isConfigured: () => bucket.configured }),
+  getEvidenceBucket: () => ({
+    isConfigured: () => bucket.configured,
+    deletionTarget: () => bucket.unknown
+      ? { kind: "unknown" }
+      : bucket.configured ? { kind: "known", destination: { endpoint: "https://fake.invalid", bucket: "b", prefix: "ev/" } } : { kind: "none" },
+  }),
 }));
 
 describeDb("evidence-bucket copy deletion", () => {
@@ -43,7 +48,7 @@ describeDb("evidence-bucket copy deletion", () => {
   function fakeBucket(failWith?: string) {
     const deleted: string[] = [];
     const impl: Pick<EvidenceBucket, "deleteAllVersions"> = {
-      async deleteAllVersions(key) { if (failWith) throw new Error(failWith); deleted.push(key); },
+      async deleteAllVersions(key, _signal, destination) { if (failWith) throw new Error(failWith); deleted.push(destination ? `${destination.prefix}${key}` : key); },
     };
     return { deleted, impl };
   }
@@ -57,7 +62,7 @@ describeDb("evidence-bucket copy deletion", () => {
     expect(rows.map((r) => [r.kind, r.objectKey])).toEqual([["evidence_mirror", removed!.objectKey]]);
     const fake = fakeBucket();
     await createStoredObjectDeletion(db, { runLogStore: () => { throw new Error("n/a"); }, storage: () => { throw new Error("n/a"); }, evidenceBucket: () => fake.impl }).drain(new AbortController().signal);
-    expect(fake.deleted).toEqual([removed!.objectKey]);
+    expect(fake.deleted).toEqual([`ev/${removed!.objectKey}`]);
     expect(await queue(companyId)).toEqual([]);
   });
 
@@ -98,5 +103,67 @@ describeDb("evidence-bucket copy deletion", () => {
     const removed = await issueService(db).removeAttachment(ids[0]!);
     expect((await queue(companyId)).map((r) => r.objectKey)).toEqual([removed!.objectKey]);
     expect(await issueService(db).getAttachmentById(ids[1]!)).not.toBeNull();
+  });
+
+  const newDeletion = (impl: Pick<EvidenceBucket, "deleteAllVersions">) => createStoredObjectDeletion(db, {
+    runLogStore: () => { throw new Error("n/a"); }, storage: () => ({ deleteObject: async () => undefined }) as never, evidenceBucket: () => impl, retryMs: 0,
+  });
+
+  it("a late copy whose attachment lookup failed is checked later: removed when no asset owns it, kept when one does", async () => {
+    bucket.configured = true;
+    const orphanKey = `${randomUUID()}/orphan`;
+    const { companyId, ids } = await seed([`${randomUUID()}/live`]);
+    const [att] = await db.select().from(issueAttachments).where(eq(issueAttachments.id, ids[0]!));
+    const [live] = await db.select().from(assets).where(eq(assets.id, att!.assetId));
+    await db.transaction(async (tx) => {
+      await queueEvidenceMirrorDeletion(tx as never, companyId, [orphanKey], { kind: "evidence_mirror_check" });
+      await queueEvidenceMirrorDeletion(tx as never, companyId, [live!.objectKey], { kind: "evidence_mirror_check" });
+    });
+    const fake = fakeBucket();
+    await newDeletion(fake.impl).drain(new AbortController().signal);
+    expect(fake.deleted).toContain(`ev/${orphanKey}`);
+    expect(fake.deleted).not.toContain(`ev/${live!.objectKey}`);
+    expect((await queue(companyId)).filter((r) => r.kind === "evidence_mirror_check")).toEqual([]);
+  });
+
+  it("config loss at delete time still queues cleanup for attachment, issue and company deletion, and it completes once config returns", async () => {
+    bucket.configured = true;
+    bucket.unknown = true; // config file exists but cannot be read
+    const a = await seed([`${randomUUID()}/att`]);
+    await issueService(db).removeAttachment(a.ids[0]!);
+    const i = await seed([`${randomUUID()}/iss`]);
+    await db.transaction((tx) => requestIssueAttachmentObjectDeletion(tx as never, { companyId: i.companyId, issueId: i.issueId }));
+    const c = await seed([`${randomUUID()}/co`]);
+    await db.transaction((tx) => requestCompanyStoredObjectDeletion(tx as never, c.companyId));
+    for (const co of [a, i, c]) {
+      const rows = (await queue(co.companyId)).filter((r) => r.kind === "evidence_mirror");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.logStore).toBeNull();
+    }
+    // Still unreadable: the drain keeps the rows and records the error.
+    const down = fakeBucket("evidence_bucket_not_configured");
+    await expect(newDeletion(down.impl).drain(new AbortController().signal)).rejects.toThrow("evidence_bucket_not_configured");
+    expect((await queue(a.companyId))[0]).toMatchObject({ attempts: 1, lastError: "evidence_bucket_not_configured" });
+    // Restored: completes.
+    bucket.unknown = false;
+    const up = fakeBucket();
+    await newDeletion(up.impl).drain(new AbortController().signal);
+    for (const key of ["att", "iss", "co"]) expect(up.deleted.some((d) => d.endsWith(`/${key}`))).toBe(true);
+    for (const co of [a, i, c]) expect((await queue(co.companyId)).filter((r) => r.kind === "evidence_mirror")).toEqual([]);
+  });
+
+  it("stores the original destination (no credentials) with each queued copy for issue and company deletion", async () => {
+    bucket.configured = true;
+    const i = await seed([`${randomUUID()}/iss2`]);
+    await db.transaction((tx) => requestIssueAttachmentObjectDeletion(tx as never, { companyId: i.companyId, issueId: i.issueId }));
+    const [row] = (await queue(i.companyId)).filter((r) => r.kind === "evidence_mirror");
+    expect(JSON.parse(row!.logStore!)).toEqual({ endpoint: "https://fake.invalid", bucket: "b", prefix: "ev/" });
+  });
+
+  it("a failed primary delete is queued for retry with the attachment removal", async () => {
+    bucket.configured = false;
+    const { companyId, ids } = await seed([`${randomUUID()}/primary`]);
+    const removed = await issueService(db).removeAttachment(ids[0]!, { primaryDeleteFailed: true });
+    expect((await queue(companyId)).map((r) => [r.kind, r.objectKey])).toEqual([["asset", removed!.objectKey]]);
   });
 });
