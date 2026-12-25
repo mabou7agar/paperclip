@@ -2,7 +2,22 @@
 
 Set `PAPERCLIP_ADAPTIVE_ADMISSION=true` on a Linux controller with cgroup v2 and readable procfs. Leave it unset for the existing queue behavior. Use a single controller resource pool per database. Run the same setting on every dispatcher. Drain active work before changing the policy.
 
-Paperclip counts running rows across the pool under a transaction lock. A start needs one CPU and 1 GiB of estimated available memory after reserving two host CPUs, 2 GiB of host memory and 2 GiB within the controller memory limit. Keep existing container limits and per-agent caps. These estimates control starts and cannot cap memory growth after launch. A controller with less than one usable CPU or 1 GiB after reserves cannot admit work.
+Paperclip counts running rows across the pool under a transaction lock and checks two bounds before each start.
+
+- **Memory always applies.** A start needs 1 GiB of estimated available memory after reserving 2 GiB of host memory and 2 GiB within the controller memory limit.
+- **Processor load applies above a minimum.** Up to four runs may be active whatever the load. Beyond that, a start needs one idle CPU after reserving two host CPUs, averaged over up to 15 seconds.
+
+Keep existing container limits and per-agent caps. These estimates control starts and cannot cap memory growth after launch. A controller with less than one usable CPU or 1 GiB after reserves cannot admit work.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PAPERCLIP_ADMISSION_MIN_RUNNING` | `4` | Runs that may be active whatever the processor load. `0` lets load hold every start. |
+| `PAPERCLIP_ADMISSION_CPU_RESERVE` | `2` | Host CPUs kept free before more than the minimum start. |
+| `PAPERCLIP_ADMISSION_MAX_RUNNING` | unset | Replaces the most runs derived from the CPU count and limit. |
+
+Invalid values use the default.
+
+When a queue pass offers capacity to several agents, the agent with the most urgent queued task goes first, then the one waiting longest. A run that has waited an hour counts as at least high priority. A new request, or an agent finishing a run, can still take a free slot directly, without waiting for such a pass.
 
 Missing metrics or unavailable capacity leave the original row queued. A coalesced deadline rechecks outstanding demand without creating a retry run. No new deadline is required after the queue drains. Provider quotas and authorization remain independent.
 

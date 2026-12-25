@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { availableParallelism, cpus } from "node:os";
 
+import { adaptiveAdmissionPolicy, type AdaptiveAdmissionPolicy } from "../../config.js";
+
 export { adaptiveAdmissionEnabled } from "../../config.js";
 
 const GiB = 1024 ** 3;
@@ -15,13 +17,20 @@ export interface Resources {
   memoryUsed: number;
 }
 
-export function admissionCeiling(r: Resources, running: number, starting = 0) {
-  // Reserve two CPUs and 2 GiB on the host, and retain 2 GiB inside the
-  // application cgroup for the controller. Budget one CPU and 1 GiB per start.
-  const total = Math.min(r.hostTotal / GiB - 2, r.hostCpus - 2, r.cpuLimit, r.memoryLimit / GiB - 2);
-  const free = Math.min(r.idleCpus - 2, r.cpuLimit - r.cpuUsed,
-    r.hostAvailable / GiB - 2, (r.memoryLimit - r.memoryUsed) / GiB - 2);
-  const ceiling = Math.floor(Math.min(total, running + Math.max(0, free - starting)));
+export function admissionCeiling(r: Resources, running: number, starting = 0,
+  policy: AdaptiveAdmissionPolicy = adaptiveAdmissionPolicy()) {
+  // Memory is a hard bound: keep 2 GiB on the host and 2 GiB inside the
+  // application cgroup for the controller, and budget 1 GiB per start.
+  const memoryTotal = Math.min(r.hostTotal, r.memoryLimit) / GiB - 2;
+  const memoryFree = Math.min(r.hostAvailable, r.memoryLimit - r.memoryUsed) / GiB - 2;
+  // Processor load is a soft bound. Runs mostly wait on a provider, so load
+  // from other work on the host may slow starts but must not stop them all.
+  const cpuTotal = policy.maxRunning ?? Math.min(r.hostCpus - policy.cpuReserve, r.cpuLimit);
+  const cpuFree = Math.min(r.idleCpus - policy.cpuReserve, r.cpuLimit - r.cpuUsed);
+  const fits = (free: number) => running + Math.max(0, free - starting);
+  const ceiling = Math.floor(Math.min(memoryTotal, fits(memoryFree), cpuTotal,
+    Math.max(policy.minRunning, fits(cpuFree))));
+  // A missing metric is NaN and holds every start.
   return Number.isFinite(ceiling) ? Math.max(0, ceiling) : 0;
 }
 
@@ -63,28 +72,38 @@ export async function controllerResources(info: string, readGroup = group) {
     memoryUsed: Math.max(0, Number(current) - field(stats, "inactive_file")) };
 }
 
-async function counters() {
+export interface CpuCounters { idle: number; total: number; usage: number; at: number }
+async function counters(): Promise<CpuCounters> {
   const [stat, cpu] = await Promise.all([read("/proc/stat"), group("cpu.stat")]);
   const times = stat.split("\n")[0]!.trim().split(/\s+/).slice(1, 9).map(Number);
   return { idle: times[3]!, total: times.reduce((a, b) => a + b, 0),
     usage: field(cpu, "usage_usec"), at: performance.now() };
 }
-let previous: Awaited<ReturnType<typeof counters>> | undefined;
-async function sample() {
-  const start = previous ?? await counters();
-  if (performance.now() - start.at < 100 || performance.now() - start.at > 5000) {
-    previous = await counters();
-    await new Promise(resolve => setTimeout(resolve, 125));
-  }
-  const first = previous ?? start;
-  const [last, info] = await Promise.all([counters(), read("/proc/meminfo")]);
-  previous = last;
-  const hostCpus = cpus().length;
-  return {
-    hostCpus, idleCpus: hostCpus * (last.idle - first.idle) / (last.total - first.total),
-    cpuUsed: (last.usage - first.usage) / (last.at - first.at) / 1000,
-    ...await controllerResources(info),
+
+const CPU_WINDOW_MS = 15_000;
+const CPU_MIN_SPAN_MS = 100;
+/** Averages processor use over up to 15 seconds, so one busy moment does not decide. */
+export function cpuUsageWindow(measure: () => Promise<CpuCounters>, clock = () => performance.now(),
+  wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))) {
+  let history: CpuCounters[] = [];
+  return async () => {
+    history = history.filter(entry => clock() - entry.at <= CPU_WINDOW_MS);
+    if (!history.length || clock() - history[0]!.at < CPU_MIN_SPAN_MS) {
+      if (!history.length) history = [await measure()];
+      await wait(CPU_MIN_SPAN_MS + 25);
+    }
+    const first = history[0]!;
+    const last = await measure();
+    history.push(last);
+    return { idleShare: (last.idle - first.idle) / (last.total - first.total),
+      cpuUsed: (last.usage - first.usage) / (last.at - first.at) / 1000 };
   };
+}
+const cpuUsage = cpuUsageWindow(counters);
+async function sample() {
+  const [{ idleShare, cpuUsed }, info] = await Promise.all([cpuUsage(), read("/proc/meminfo")]);
+  const hostCpus = cpus().length;
+  return { hostCpus, idleCpus: hostCpus * idleShare, cpuUsed, ...await controllerResources(info) };
 }
 
 // Coalesce bursts. The first claim pins the absolute ceiling for this sample.
