@@ -1060,6 +1060,25 @@ describeEmbeddedPostgres(
       `);
     });
 
+    it("makes a long single question a link in Telegram only", async () => {
+      const others = ["slack", "whatsapp", "discord", "microsoft-teams", "imessage-photon"] as ChatProvider[];
+      const fixture = await seedBoundIssue(["telegram", ...others]);
+      const helpText = "Read all of this. ".repeat(200);
+      const send = (question: object) => publishRaw(fixture, { kind: "ask_user_questions", payload: { version: 1, title: "One", questions: [{
+        id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }], ...question,
+      }] } });
+      const [short, long] = [await send({}), await send({ helpText })];
+      const labels = (sent: typeof short, provider: string) => sent.get(provider)!.payload.card?.actions?.map((action) => action.label);
+      expect(labels(short, "telegram")).toEqual(["A", "B", "Open in Paperclip"]);
+      expect(labels(long, "telegram")).toEqual(["Open in Paperclip"]);
+      expect(long.get("telegram")!.kinds).toEqual([]);
+      for (const provider of others) {
+        expect(labels(long, provider), provider).toEqual(labels(short, provider));
+        expect(long.get(provider)!.kinds, provider).toEqual(short.get(provider)!.kinds);
+        expect(long.get(provider)!.payload.card?.body, provider).toContain(helpText.trim());
+      }
+    });
+
     it("keeps every Paperclip-only card a link in Telegram", async () => {
       const fixture = await seedBoundIssue(["telegram"]);
       for (const [name, card] of Object.entries(crossProviderCards().paperclipOnly)) {

@@ -24,7 +24,7 @@ import {
 } from "../../services/chat-interaction-publications.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { createChatChannelHarness } from "./harness.js";
-import { describeEmbeddedPostgres, makeMessage, type TestDb } from "./providers.js";
+import { describeEmbeddedPostgres, makeMessage, makeThread, type TestDb } from "./providers.js";
 import { createTelegramChaosHarness, type TelegramChaosDm } from "./telegram-chaos-harness.js";
 
 type Drawn = {
@@ -83,6 +83,9 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
   });
 
   type NewCard = Parameters<ReturnType<typeof issueThreadInteractionService>["create"]>[1];
+
+  // Shared by all cards: Telegram never repeats a message id within one chat.
+  let nextMessage = 5_000;
 
   /** Sends a card and returns the ways a person can act on it. */
   async function sendCard(ctx: TelegramChaosDm, input: NewCard, options: { ownerCard?: boolean } = {}) {
@@ -143,22 +146,24 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
       await ctx.service.processPendingPublications();
     };
     const tap = (label: string, input?: Parameters<typeof tapId>[1]) => tapId(buttonId(label), input);
-    let nextMessage = 5_000;
-    const reply = async (text: string, input: { to?: string; id?: number; userId?: string; date?: number; attachments?: unknown[] } = {}) => {
+    const reply = async (text: string, input: { to?: string; id?: number; userId?: string; date?: number; attachments?: unknown[]; chat?: { threadId: string; chatId: string; direct: boolean } } = {}) => {
       const id = input.id ?? (nextMessage += 1);
       const userId = input.userId ?? ctx.chatId;
+      const chatId = input.chat?.chatId ?? ctx.chatId;
+      const direct = input.chat?.direct ?? true;
       await h.deliverMessage({
-        callbacks: ctx.callbacks, endpointId: ctx.endpoint.id, provider: "telegram", thread: ctx.thread.thread,
+        callbacks: ctx.callbacks, endpointId: ctx.endpoint.id, provider: "telegram",
+        thread: input.chat ? makeThread({ id: input.chat.threadId, channelId: chatId, isDM: direct, name: "Another chat" }).thread : ctx.thread.thread,
         message: makeMessage({
-          id: `${ctx.chatId}:${id}`, text, userId,
+          id: `${chatId}:${id}`, text, userId,
           ...(input.attachments ? { attachments: input.attachments as never } : {}),
           raw: {
-            message_id: id, chat: { id: Number(ctx.chatId), type: "private" },
+            message_id: id, chat: { id: Number(chatId), type: direct ? "private" : "supergroup" },
             ...(input.date ? { date: input.date } : {}),
             reply_to_message: { message_id: Number((input.to ?? messageId).split(":").at(-1)), from: { id: 1, is_bot: true } },
           },
         }),
-        trigger: "direct_message",
+        trigger: direct ? "direct_message" : "mention",
       });
       await ctx.service.processPendingProviderEffects();
       await ctx.service.processPendingPublications();
@@ -184,7 +189,7 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
     const [principal] = await db.insert(chatExternalPrincipals).values({
       companyId: ctx.fixture.companyId, provider: "telegram", providerAccountId: first!.providerAccountId, externalId, kind: "user",
     }).returning();
-    if (!linked) return;
+    if (!linked) return null;
     await db.insert(authUsers).values({
       id: userId, name: "Second", email: `${userId}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date(),
     });
@@ -195,6 +200,7 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
       companyId: ctx.fixture.companyId, endpointId: ctx.endpoint.id, principalId: principal!.id,
       paperclipUserId: userId, status: "linked", confirmedAt: new Date(),
     });
+    return userId;
   }
 
   it("steps an owner through three questions and submits every answer once", async () => {
@@ -671,4 +677,202 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
       }
     },
   );
+
+  const long = "All of this matters. ".repeat(185);
+  const option = (index: number, label = `Region ${index}`) => ({ id: `r${index}`, label });
+  const textOnly: AskUserQuestionsPayload = {
+    version: 1, title: "Name it",
+    questions: [{ id: "n", prompt: "What is the name?", selectionMode: "single", options: [{ id: "t", label: "Type it", freeText: true }] }],
+  };
+  const withOther = (helpText?: string) => ({
+    version: 1, title: "Target", questionSet: { schema: "paperclip.question_set.v1", questions: [{
+      id: "target", prompt: "Which target?", ...(helpText ? { helpText } : {}), required: true, answerMode: "single_select",
+      options: [{ id: "staging", label: "Staging" }], customAnswer: { enabled: true, label: "Other…" },
+    }] },
+  }) as unknown as AskUserQuestionsPayload;
+  const oneQuestion = (question: Partial<AskUserQuestionsPayload["questions"][number]>): AskUserQuestionsPayload => ({
+    version: 1, title: "One question",
+    questions: [{ id: "one", prompt: "Which region?", selectionMode: "single", allowOther: false, options: [option(1), option(2)], ...question }],
+  });
+
+  it.each([
+    ["buttons", oneQuestion({ helpText: long })],
+    ["a paged list", oneQuestion({ helpText: long, options: Array.from({ length: 12 }, (_, index) => option(index)) })],
+    ["long choices", oneQuestion({ options: Array.from({ length: 10 }, (_, index) => ({ ...option(index), description: `${"Detail. ".repeat(50)}${index}` })) })],
+    ["choices whose buttons would read the same", oneQuestion({ options: [option(1, `${"Same start ".repeat(9)}one`), option(2, `${"Same start ".repeat(9)}two`)] })],
+    ["several choices", oneQuestion({ helpText: long, selectionMode: "multi" })],
+    ["an own answer", withOther(long)],
+    ["text only", { ...textOnly, questions: [{ ...textOnly.questions[0]!, helpText: long }] }],
+  ] as const)("sends one question with %s as a link when it cannot be shown whole", async (kind, payload) => {
+    const ctx = await seedActiveTelegramDm();
+    for (const ownerCard of [true, false]) {
+      const card = await sendCard(ctx, ask(payload), { ownerCard });
+      expect(card.labels()).toEqual(["Open in Paperclip"]);
+      if (kind !== "choices whose buttons would read the same") {
+        expect(card.screen().text).toContain("This text is shortened here. Read all of it in Paperclip before you decide.");
+      }
+      expect(card.screen().text).not.toContain("Reply directly to this message");
+      expect(await db.select().from(chatActions).where(eq(sql`${chatActions.payload}->>'interactionId'`, card.interaction.id))).toEqual([]);
+    }
+  });
+
+  it("shows the description of every choice, which buttons cannot show", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await sendCard(ctx, ask(oneQuestion({ selectionMode: "multi", options: [{ ...option(1), description: "Deletes the old one" }, option(2)] })));
+    expect(card.screen().text).toContain("Region 1: Deletes the old one");
+    expect(card.labels()).toEqual(["☐ Region 1", "☐ Region 2", "Submit answer", "Open in Paperclip"]);
+  });
+
+  it("refuses the buttons and replies of a too long question card that an older release sent", async () => {
+    const ctx = await seedActiveTelegramDm();
+    // What the older release left behind: a live card whose text was cut.
+    const makeOld = async (card: Awaited<ReturnType<typeof sendCard>>) => {
+      await db.update(chatPublications).set({
+        payload: { ...card.publication.payload, card: { ...card.publication.payload.card!, body: long } },
+      }).where(eq(chatPublications.id, card.publication.id));
+    };
+    const refused = async (card: Awaited<ReturnType<typeof sendCard>>, act: () => Promise<unknown>) => {
+      const before = card.notices().length;
+      const edits = ctx.providerRuntime.edits.length;
+      await act();
+      expect(card.notices().slice(before)).toEqual([expect.stringContaining("can only be answered in Paperclip")]);
+      expect(ctx.providerRuntime.edits).toHaveLength(edits);
+      expect(await card.stored()).toMatchObject({ status: "pending", result: null });
+    };
+    const single = await sendCard(ctx, ask(oneQuestion({})));
+    const paged = await sendCard(ctx, ask({ ...oneQuestion({ options: Array.from({ length: 12 }, (_, index) => option(index)) }), title: "Paged" }));
+    const multi = await sendCard(ctx, ask({ ...oneQuestion({ selectionMode: "multi" }), title: "Multi" }));
+    const other = await sendCard(ctx, ask(withOther()));
+    const text = await sendCard(ctx, ask(textOnly));
+    await multi.tap("Region 1");
+    const before = ctx.thread.post.mock.results.length;
+    await other.tap("Other…");
+    const prompt = (await ctx.thread.post.mock.results[before]!.value as { id: string }).id;
+    for (const card of [single, paged, multi, other, text]) await makeOld(card);
+
+    await refused(single, () => single.tap("Region 1"));
+    await refused(paged, () => paged.tap("Next (2/2) →"));
+    await refused(paged, () => paged.tap("Region 3"));
+    await refused(multi, () => multi.tap("Region 2"));
+    await refused(multi, () => multi.tap("Submit answer"));
+    await refused(other, () => other.tap("Staging"));
+    await refused(other, () => other.tap("Other…"));
+    await refused(other, () => other.reply("Canary", { to: prompt }));
+    await refused(text, () => text.reply("Falcon"));
+  });
+
+  const principalOf = async (ctx: TelegramChaosDm, externalId: string) => (await db.select().from(chatExternalPrincipals).where(and(
+    eq(chatExternalPrincipals.companyId, ctx.fixture.companyId), eq(chatExternalPrincipals.externalId, externalId),
+  )))[0]!;
+
+  /** One card per step, so that every way to act on a card is tried once. */
+  async function cardsAtEveryStep(ctx: TelegramChaosDm) {
+    const two = { ...threeQuestions, questions: [threeQuestions.questions[0]!, threeQuestions.questions[2]!] };
+    const send = (title: string) => sendCard(ctx, ask({ ...two, title }));
+    const tapping = await send("Tapping");
+    await tapping.tap("1. Staging");
+    const writing = await send("Writing");
+    await writing.tap("1. Staging");
+    await writing.tap("Write my own answer");
+    const summary = await send("Summary");
+    await summary.tap("1. Staging");
+    await summary.tap("Now");
+    const text = await sendCard(ctx, ask(textOnly));
+    const rejecting = await sendCard(ctx, confirm({ prompt: "Delete the first export?" }));
+    const reasoning = await sendCard(ctx, confirm({ prompt: "Delete the second export?" }));
+    const before = ctx.thread.post.mock.results.length;
+    await reasoning.tap("Reject");
+    const prompt = (await ctx.thread.post.mock.results[before]!.value as { id: string }).id;
+    const all = [tapping, writing, summary, text, rejecting, reasoning];
+    for (const card of all) expect(await card.stored()).toMatchObject({ status: "pending", result: null });
+    return { tapping, writing, summary, text, rejecting, reasoning, prompt, all };
+  }
+
+  /** Everything an answer or a draft would change. */
+  async function recorded(ctx: TelegramChaosDm, cards: Awaited<ReturnType<typeof cardsAtEveryStep>>) {
+    const rows = [];
+    for (const card of cards.all) {
+      const { status, result } = await card.stored();
+      const states = await db.select({ value: chatSdkState.value }).from(chatSdkState).where(and(
+        eq(chatSdkState.endpointId, ctx.endpoint.id), eq(chatSdkState.stateKey, cardStateStorageKey(card.publication.id)),
+      ));
+      const actions = await db.select({ kind: chatActions.kind, status: chatActions.status }).from(chatActions)
+        .where(eq(sql`${chatActions.payload}->>'interactionId'`, card.interaction.id)).orderBy(chatActions.id);
+      rows.push({ status, result, states, actions });
+    }
+    return { rows, tasks: await cards.tapping.taskCount(), edits: ctx.providerRuntime.edits.length };
+  }
+
+  it.each(["no linked person", "a revoked link", "a suspended membership", "a viewer role", "a card addressed to someone else"] as const)(
+    "records nothing from a Telegram user with %s",
+    async (who) => {
+      const ctx = await seedActiveTelegramDm();
+      const secondUserId = await linkSecondPerson(ctx, "77010");
+      await linkSecondPerson(ctx, "77011", false);
+      const cards = await cardsAtEveryStep(ctx);
+      const owner = await principalOf(ctx, ctx.chatId);
+      const [link] = await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.principalId, owner.id));
+      const membership = and(eq(companyMemberships.companyId, ctx.fixture.companyId), eq(companyMemberships.principalId, link!.paperclipUserId!));
+      // The draft and the reason prompt belong to this same person, so only the lost right can stop them.
+      const userId = who === "no linked person" ? "77011" : ctx.chatId;
+      if (who === "a revoked link") await ctx.service.revokeLink(ctx.endpoint.id, owner.id);
+      if (who === "a suspended membership") await db.update(companyMemberships).set({ status: "suspended" }).where(membership);
+      if (who === "a viewer role") await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(membership);
+      if (who === "a card addressed to someone else") {
+        for (const card of cards.all) {
+          await db.update(issueThreadInteractions).set({ addresseeUserId: secondUserId }).where(eq(issueThreadInteractions.id, card.interaction.id));
+        }
+      }
+      const before = await recorded(ctx, cards);
+      const notices = cards.text.notices().length;
+
+      await cards.tapping.tap("Now", { userId });
+      await cards.tapping.tap("Write my own answer", { userId });
+      await cards.writing.reply("Friday", { userId });
+      await cards.summary.tap("Submit", { userId });
+      await cards.text.reply("Falcon", { userId });
+      await cards.rejecting.tap("Reject", { userId });
+      await cards.reasoning.reply("Not needed", { to: cards.prompt, userId });
+      expect(await recorded(ctx, cards)).toEqual(before);
+      // Each reply was read as one for its card, and refused with a reason.
+      const refusals = cards.text.notices().slice(notices).filter((text) => /Link your Telegram account|You cannot (answer|decide)/.test(text));
+      expect(refusals).toHaveLength(3);
+    },
+  );
+
+  it("records nothing when another linked person acts on someone's draft or reason prompt", async () => {
+    const ctx = await seedActiveTelegramDm();
+    await linkSecondPerson(ctx, "77012");
+    const cards = await cardsAtEveryStep(ctx);
+    const before = await recorded(ctx, cards);
+    await cards.tapping.tap("Now", { userId: "77012" });
+    await cards.tapping.tap("Back", { userId: "77012" });
+    await cards.writing.reply("Friday", { userId: "77012" });
+    await cards.summary.tap("Submit", { userId: "77012" });
+    await cards.reasoning.reply("Not needed", { to: cards.prompt, userId: "77012" });
+    expect(await recorded(ctx, cards)).toEqual(before);
+  });
+
+  it.each([
+    ["to an unrelated message", {}],
+    ["in another private chat", { threadId: "telegram:88009999", chatId: "88009999", direct: true }],
+    ["in a group", { threadId: "telegram:-100777", chatId: "-100777", direct: false }],
+    ["in another topic of the same chat", { threadId: "telegram:88001122:7", chatId: "88001122", direct: false }],
+  ] as const)("does not use a reply %s as an answer or a reason", async (_where, chat) => {
+    const ctx = await seedActiveTelegramDm();
+    const cards = await cardsAtEveryStep(ctx);
+    const before = await recorded(ctx, cards);
+    const elsewhere = "threadId" in chat ? { chat } : { to: `${ctx.chatId}:9999` };
+    await cards.writing.reply("Friday", elsewhere);
+    await cards.text.reply("Falcon", elsewhere);
+    await cards.reasoning.reply("Not needed", { to: cards.prompt, ...elsewhere });
+    // Such a message may reach the agent as an ordinary one; it decides nothing.
+    expect((await recorded(ctx, cards)).rows).toEqual(before.rows);
+
+    // The same words as a reply to the right message do count.
+    await cards.text.reply("Falcon");
+    await cards.reasoning.reply("Not needed", { to: cards.prompt });
+    expect((await cards.text.stored()).status).toBe("answered");
+    expect((await cards.reasoning.stored()).status).toBe("rejected");
+  });
 });

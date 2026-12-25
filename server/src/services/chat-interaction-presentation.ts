@@ -1,6 +1,6 @@
 import type { AskUserQuestionsInteraction, IssueThreadInteraction } from "@paperclipai/shared";
 
-export function chatInteractionPresentation(interaction: IssueThreadInteraction, options: { compactChoices?: boolean; nativeCustomAnswer?: boolean } = {}) {
+export function chatInteractionPresentation(interaction: IssueThreadInteraction, options: { compactChoices?: boolean; nativeCustomAnswer?: boolean; describeChoices?: boolean } = {}) {
   const context = [interaction.summary].filter((value): value is string => Boolean(value?.trim()));
   switch (interaction.kind) {
     case "ask_user_questions": {
@@ -14,7 +14,7 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
         for (const option of question.options.filter(item => !item.freeText || question.options.length > 1)) {
           if (options.nativeCustomAnswer && option.freeText) continue;
           const recommended = source?.options?.find(item => item.id === option.id)?.recommended;
-          if (options.compactChoices && option.label.length <= 60 && (option.description?.length ?? 0) <= 75) continue;
+          if (options.compactChoices && option.label.length <= 60 && (option.description?.length ?? 0) <= (options.describeChoices ? 0 : 75)) continue;
           context.push(`- ${option.label}${recommended ? " (recommended)" : ""}${option.description ? `: ${option.description}` : ""}`);
         }
         if (!options.compactChoices && !options.nativeCustomAnswer && (source?.customAnswer?.enabled || (question.allowOther && question.options.some(item => !item.freeText)))) {

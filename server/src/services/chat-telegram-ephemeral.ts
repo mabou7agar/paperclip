@@ -21,6 +21,8 @@ export const TELEGRAM_ANSWERS_NOT_ACCEPTED_NOTICE =
   "Paperclip did not accept these answers. Change them, or answer in Paperclip.";
 export const TELEGRAM_CONFIRMATION_IN_PAPERCLIP_NOTICE =
   "This request can only be decided in Paperclip. Nothing was changed. Open the task in Paperclip to review it.";
+export const TELEGRAM_QUESTION_IN_PAPERCLIP_NOTICE =
+  "This question is too long to show whole here, so it can only be answered in Paperclip. Nothing was saved. Open the task in Paperclip to answer it.";
 const TELEGRAM_PRIVATE_NOTICE_TEXTS: ReadonlySet<string> = new Set([
   TELEGRAM_PRIVATE_ACTION_UNAVAILABLE,
   TELEGRAM_CARD_BUSY_NOTICE,
@@ -30,6 +32,7 @@ const TELEGRAM_PRIVATE_NOTICE_TEXTS: ReadonlySet<string> = new Set([
   TELEGRAM_CARD_ANSWER_REQUIRED_NOTICE,
   TELEGRAM_ANSWERS_NOT_ACCEPTED_NOTICE,
   TELEGRAM_CONFIRMATION_IN_PAPERCLIP_NOTICE,
+  TELEGRAM_QUESTION_IN_PAPERCLIP_NOTICE,
   CHAT_SELECTION_REQUIRED_NOTICE,
   CHAT_NO_TASKS_SELECTED_NOTICE,
 ]);

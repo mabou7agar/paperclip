@@ -16,6 +16,7 @@ import { createDiscordQuestionForms } from "../discord/question-forms.js";
 import { createProviderEffects, type ProviderEffectPayload } from "../provider-effects.js";
 import { createTelegramCallbackNoticeAuthority } from "../telegram/callback-notices.js";
 import type { createTelegramInteractions } from "../telegram/interactions.js";
+import { telegramQuestionNeedsPaperclip } from "../telegram/interaction-cards.js";
 import { isTelegramWizardControl } from "../telegram/question-wizard.js";
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
@@ -60,6 +61,7 @@ import {
   readTelegramCallbackProvenance,
   telegramCallbackThreadId,
   TELEGRAM_PRIVATE_ACTION_UNAVAILABLE,
+  TELEGRAM_QUESTION_IN_PAPERCLIP_NOTICE,
 } from "../../chat-telegram-ephemeral.js";
 
 import {
@@ -985,6 +987,14 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         return;
       }
       return deny(safelyKnown);
+    }
+    if (
+      event.provider === "telegram" &&
+      !isTelegramWizardControl(actionBinding) &&
+      telegramQuestionNeedsPaperclip(interaction, payload.card)
+    ) {
+      if (!options.telegramInteractions) return deny(safelyKnown);
+      return options.telegramInteractions.sendTelegramCallbackAlert(record.endpoint, event, TELEGRAM_QUESTION_IN_PAPERCLIP_NOTICE);
     }
     if (
       event.provider === "telegram" &&

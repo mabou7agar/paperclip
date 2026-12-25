@@ -411,16 +411,17 @@ export async function enqueueIssueInteractionChatPublications(
     const suggestedOptions = suggestions?.payload.tasks.filter(task => !task.hiddenInPreview).map(task => ({ actionId: createChatQuestionOptionActionToken(), option: { id: task.clientKey, label: task.title, description: task.description } })) ?? [];
     let checklist = isRichActionProvider && endpoint.capabilities.actions ? nativeChatCheckbox(interaction) : null;
     const checklistOptions = checklist?.payload.options.map(option => ({ actionId: createChatQuestionOptionActionToken(), option })) ?? [];
-    const customQuestion =
+    let customQuestion =
       interaction.kind === "ask_user_questions" &&
       ((endpoint.provider === "slack" && endpoint.capabilities.modals === true) ||
         (endpoint.provider === "telegram" && endpoint.capabilities.actions === true))
         ? nativeChatCustomQuestion(interaction)
         : null;
-    const multipleQuestion = isRichActionProvider && interaction.kind === "ask_user_questions" ? nativeChatMultiQuestion(interaction) : null;
-    const telegramPlan =
+    let multipleQuestion = isRichActionProvider && interaction.kind === "ask_user_questions" ? nativeChatMultiQuestion(interaction) : null;
+    const planTelegram = (linkOnly: boolean) =>
       endpoint.provider === "telegram"
         ? planTelegramInteractionPublication({
+            linkOnly,
             interaction,
             supportsActions: endpoint.capabilities.actions === true,
             customQuestion,
@@ -431,22 +432,36 @@ export async function enqueueIssueInteractionChatPublications(
             createActionToken: createChatQuestionOptionActionToken,
           })
         : null;
-    const question = interaction.kind === "ask_user_questions"
+    let telegramPlan = planTelegram(false);
+    let question = interaction.kind === "ask_user_questions"
       ? multipleQuestion ?? customQuestion ?? nativeChatQuestion(interaction, isRichActionProvider ? 100 : MAX_NATIVE_QUESTION_OPTIONS) : null;
-    const inlineSelection =
+    let inlineSelection =
       (endpoint.provider === "slack" && Boolean(question && (multipleQuestion !== null || question.options.length > 5))) ||
       (telegramPlan !== null && Boolean(question && (multipleQuestion !== null || question.options.length > telegramPlan.inlineSelectionThreshold)));
+    const questionTitle = (question ?? telegramPlan?.textQuestion)?.prompt;
     const multipleActionId = multipleQuestion ? createChatQuestionOptionActionToken() : null;
-    const presentation = chatInteractionPresentation(interaction, { compactChoices: Boolean(inlineSelection || checklist || suggestedOptions.length > 1), nativeCustomAnswer: Boolean(customQuestion) });
-    const presentationBody = telegramPlan ? telegramPlan.formatBody(presentation.body) : presentation.body;
+    const presentation = chatInteractionPresentation(interaction, {
+      compactChoices: Boolean(inlineSelection || checklist || suggestedOptions.length > 1),
+      nativeCustomAnswer: Boolean(customQuestion),
+      // Telegram buttons show only the label, so the text carries the descriptions.
+      describeChoices: endpoint.provider === "telegram",
+    });
+    let presentationBody = telegramPlan ? telegramPlan.formatBody(presentation.body) : presentation.body;
     const requiresBoard = endpoint.provider === "slack" && slackInteractionRequiresBoard(presentationBody);
     if (requiresBoard) {
       connectionDecline = null;
       suggestions = null;
       checklist = null;
     }
-    const needsPaperclip = telegramPlan?.confirmationNeedsPaperclip(presentation.title, presentationBody) ?? null;
+    const needsPaperclip = telegramPlan?.needsPaperclip(questionTitle ?? presentation.title, presentationBody) ?? null;
     if (needsPaperclip) checklist = null;
+    if (needsPaperclip && interaction.kind === "ask_user_questions") {
+      question = customQuestion = multipleQuestion = null;
+      inlineSelection = false;
+      telegramPlan = planTelegram(true);
+      // Without buttons, the text has to list every choice.
+      presentationBody = chatInteractionPresentation(interaction).body;
+    }
     const formInteraction = chatInteractionForm(interaction, endpoint.provider);
     const formDraft =
       !requiresBoard && (!inlineSelection || customQuestion) && formInteraction &&
@@ -582,7 +597,7 @@ export async function enqueueIssueInteractionChatPublications(
               : interaction.kind === "request_confirmation"
                 ? "confirmation"
                 : "status",
-          title: ownerFallback ? ownerFallback.title : interaction.kind === "ask_user_questions" && (question ?? telegramPlan?.textQuestion) ? (question ?? telegramPlan?.textQuestion)!.prompt : presentation.title,
+          title: ownerFallback ? ownerFallback.title : questionTitle ?? presentation.title,
           body: ownerFallback ? ownerFallback.body : presentationBody,
           actions,
           ...(suggestions && suggestedOptions.length > 1 ? { selection: {

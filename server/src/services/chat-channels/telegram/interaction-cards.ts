@@ -289,6 +289,27 @@ export function telegramConfirmationNeedsPaperclip(
   return card && telegramCardTextFits(card.title, card.body ?? "") ? null : "too_long";
 }
 
+const TELEGRAM_BUTTON_LABEL_MAX_CHARS = 80;
+
+/**
+ * Whether a card with one question must be answered in Paperclip, because the
+ * question or its choices cannot be read in full. Checked when the card is
+ * made and again on every tap and reply, so a card sent by an older release is
+ * refused. Question wizard cards check each of their own steps instead.
+ */
+export function telegramQuestionNeedsPaperclip(
+  interaction: IssueThreadInteraction,
+  card: { title: string; body?: string } | null | undefined,
+): boolean {
+  if (interaction.kind !== "ask_user_questions" || interaction.payload.questions.length !== 1) return false;
+  if (!card || !telegramCardTextFits(card.title, card.body ?? "")) return true;
+  // The text lists long choices whole, but their buttons are cut. Two buttons
+  // that read the same after the cut cannot be told apart.
+  const labels = new Set(interaction.payload.questions[0]!.options.map((option) => option.label));
+  const visible = TELEGRAM_BUTTON_LABEL_MAX_CHARS - "☐ ".length - 1;
+  return new Set([...labels].map((label) => label.slice(0, visible))).size < labels.size;
+}
+
 /** Never cuts silently: a shortened card says so and points to Paperclip. */
 function clampTelegramCardBody(title: string, body: string): string {
   if (telegramCardTextFits(title, body)) return body;
@@ -362,7 +383,7 @@ export function telegramPublicationCard(
         Actions([
           Button({
             id: option.actionId,
-            label: `${prefix}${option.label}`.slice(0, 80),
+            label: `${prefix}${option.label}`.slice(0, TELEGRAM_BUTTON_LABEL_MAX_CHARS),
             style: "default",
             value: undefined,
           }),

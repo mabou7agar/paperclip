@@ -19,6 +19,7 @@ import type { ChatSdkCallbackEvent, ChatSdkMessageCallbackEvent } from "../../ch
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
+import { evaluateIssueThreadInteractionResolverAudience } from "../../issue-thread-interaction-resolution.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import { isOwnerCardConversation } from "../../owner-card-push.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
@@ -27,6 +28,7 @@ import {
   readTelegramCallbackProvenance,
   TELEGRAM_CARD_BUSY_NOTICE,
   TELEGRAM_CARD_EDIT_FAILED_NOTICE,
+  TELEGRAM_QUESTION_IN_PAPERCLIP_NOTICE,
 } from "../../chat-telegram-ephemeral.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import type { createProviderEffects, ProviderEffectTarget } from "../provider-effects.js";
@@ -50,6 +52,7 @@ import {
   TELEGRAM_UNPAGINATED_MAX_OPTIONS,
   telegramCardStateKey,
   telegramPublicationCard,
+  telegramQuestionNeedsPaperclip,
   telegramReplyToMessageId,
   validateTelegramQuestionTextAnswer,
   type TelegramCardState,
@@ -730,19 +733,19 @@ export function createTelegramInteractions(
       );
       return true;
     }
+    const publication = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.companyId, endpoint.companyId),
+          eq(chatPublications.endpointId, endpoint.id),
+          eq(chatPublications.conversationId, conversation.id),
+          eq(chatPublications.id, targetPublicationId),
+        ),
+      )
+      .then((rows) => rows[0] ?? null);
     if (wizard) {
-      const publication = await db
-        .select()
-        .from(chatPublications)
-        .where(
-          and(
-            eq(chatPublications.companyId, endpoint.companyId),
-            eq(chatPublications.endpointId, endpoint.id),
-            eq(chatPublications.conversationId, conversation.id),
-            eq(chatPublications.id, targetPublicationId),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
       if (!publication || typeof matched.payload.seed !== "string") return false;
       await wizardActions.handleWizardReply({
         endpoint,
@@ -762,6 +765,15 @@ export function createTelegramInteractions(
       return true;
     }
     if (!question) return false;
+    // A person who may not decide this card gets an answer, not a failed webhook.
+    if (!evaluateIssueThreadInteractionResolverAudience({ actor: { type: "user", userId: principal.userId }, interaction }).allowed) {
+      await postReplyNotice("You cannot answer this card here. Open it in Paperclip.", "not_allowed");
+      return true;
+    }
+    if (telegramQuestionNeedsPaperclip(interaction, publication?.payload.card)) {
+      await postReplyNotice(TELEGRAM_QUESTION_IN_PAPERCLIP_NOTICE, "in_paperclip");
+      return true;
+    }
 
     const validation = await validateTelegramQuestionTextAnswer(
       interaction,

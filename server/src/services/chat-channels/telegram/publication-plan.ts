@@ -10,6 +10,7 @@ import {
   buildTelegramInteractionActionRows,
   nativeTelegramTextQuestion,
   telegramConfirmationNeedsPaperclip,
+  telegramQuestionNeedsPaperclip,
   telegramTextQuestionInstructions,
 } from "./interaction-cards.js";
 import { planTelegramQuestionWizard, type TelegramQuestionWizardPlan } from "./question-wizard.js";
@@ -45,8 +46,8 @@ export interface TelegramInteractionPublicationPlan {
   /** The visible Reject button of a confirmation that needs a reason. */
   readonly rejectReasonActionId: string | null;
   formatBody: (baseBody: string) => string;
-  /** Non-null when a confirmation with this text must be a link, and why. */
-  confirmationNeedsPaperclip: (title: string, body: string) => "access_approval" | "too_long" | null;
+  /** Non-null when a card with this text must be a link, and why. */
+  needsPaperclip: (title: string, body: string) => "access_approval" | "too_long" | null;
   planPaginationTokens: (
     selectionOptionCount: number,
   ) => { prevActionId: string; nextActionId: string } | null;
@@ -84,10 +85,13 @@ export function planTelegramInteractionPublication(input: {
   needsRejectReason: boolean;
   taskUrl: string | null;
   createActionToken: () => string;
+  /** The card cannot be answered in Telegram: plan no buttons and no replies. */
+  linkOnly?: boolean;
 }): TelegramInteractionPublicationPlan {
-  const { interaction, supportsActions, customQuestion, createActionToken } = input;
+  const { interaction, customQuestion, createActionToken } = input;
+  const supportsActions = input.supportsActions && !input.linkOnly;
   const textQuestion =
-    interaction.kind === "ask_user_questions"
+    interaction.kind === "ask_user_questions" && !input.linkOnly
       ? nativeTelegramTextQuestion(interaction)
       : null;
   const customAnswerActionId =
@@ -110,13 +114,18 @@ export function planTelegramInteractionPublication(input: {
             .join("\n\n")
         : baseBody,
     // Judge the text people are sent, which sanitizing may lengthen.
-    confirmationNeedsPaperclip: (title, body) =>
-      telegramConfirmationNeedsPaperclip(interaction, projectSafeChatPublication({
+    needsPaperclip: (title, body) => {
+      const { card } = projectSafeChatPublication({
         classification: "external",
         source: "issue_interaction",
         text: title,
         interaction: { id: interaction.id, card: { kind: "confirmation", title, body } },
-      }).card),
+      });
+      if (input.hasNativeQuestion || textQuestion) {
+        return telegramQuestionNeedsPaperclip(interaction, card) ? "too_long" : null;
+      }
+      return telegramConfirmationNeedsPaperclip(interaction, card);
+    },
     planPaginationTokens: (selectionOptionCount) =>
       selectionOptionCount > TELEGRAM_UNPAGINATED_MAX_OPTIONS
         ? {
