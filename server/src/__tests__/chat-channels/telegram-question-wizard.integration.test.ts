@@ -703,7 +703,7 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
     ["several choices", oneQuestion({ helpText: long, selectionMode: "multi" })],
     ["an own answer", withOther(long)],
     ["text only", { ...textOnly, questions: [{ ...textOnly.questions[0]!, helpText: long }] }],
-  ] as const)("sends one question with %s as a link when it cannot be shown whole", async (kind, payload) => {
+  ] satisfies Array<[string, AskUserQuestionsPayload]>)("sends one question with %s as a link when it cannot be shown whole", async (kind, payload) => {
     const ctx = await seedActiveTelegramDm();
     for (const ownerCard of [true, false]) {
       const card = await sendCard(ctx, ask(payload), { ownerCard });

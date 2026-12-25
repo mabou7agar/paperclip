@@ -433,12 +433,12 @@ export async function enqueueIssueInteractionChatPublications(
           })
         : null;
     let telegramPlan = planTelegram(false);
-    let question = interaction.kind === "ask_user_questions"
+    const askedQuestion = interaction.kind === "ask_user_questions"
       ? multipleQuestion ?? customQuestion ?? nativeChatQuestion(interaction, isRichActionProvider ? 100 : MAX_NATIVE_QUESTION_OPTIONS) : null;
     let inlineSelection =
-      (endpoint.provider === "slack" && Boolean(question && (multipleQuestion !== null || question.options.length > 5))) ||
-      (telegramPlan !== null && Boolean(question && (multipleQuestion !== null || question.options.length > telegramPlan.inlineSelectionThreshold)));
-    const questionTitle = (question ?? telegramPlan?.textQuestion)?.prompt;
+      (endpoint.provider === "slack" && Boolean(askedQuestion && (multipleQuestion !== null || askedQuestion.options.length > 5))) ||
+      (telegramPlan !== null && Boolean(askedQuestion && (multipleQuestion !== null || askedQuestion.options.length > telegramPlan.inlineSelectionThreshold)));
+    const questionTitle = (askedQuestion ?? telegramPlan?.textQuestion)?.prompt;
     const multipleActionId = multipleQuestion ? createChatQuestionOptionActionToken() : null;
     const presentation = chatInteractionPresentation(interaction, {
       compactChoices: Boolean(inlineSelection || checklist || suggestedOptions.length > 1),
@@ -455,8 +455,9 @@ export async function enqueueIssueInteractionChatPublications(
     }
     const needsPaperclip = telegramPlan?.needsPaperclip(questionTitle ?? presentation.title, presentationBody) ?? null;
     if (needsPaperclip) checklist = null;
+    const question = needsPaperclip ? null : askedQuestion;
     if (needsPaperclip && interaction.kind === "ask_user_questions") {
-      question = customQuestion = multipleQuestion = null;
+      customQuestion = multipleQuestion = null;
       inlineSelection = false;
       telegramPlan = planTelegram(true);
       // Without buttons, the text has to list every choice.
