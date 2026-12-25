@@ -1322,6 +1322,8 @@ export type {
   IssueExecutionStageParticipant,
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
+  IssueExecutionDecisionCandidate,
+  IssueExecutionDecisionRecord,
   IssueComment,
   IssueRecentComments,
   IssueChatBootstrap,

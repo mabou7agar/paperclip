@@ -972,6 +972,40 @@ export interface IssueExecutionDecision {
   updatedAt: Date;
 }
 
+/**
+ * The candidate a review decision covered (OSA-1431). Copied by the server
+ * from the candidate the transition validated; no request field sets it.
+ */
+export interface IssueExecutionDecisionCandidate {
+  kind: IssueReviewCandidateKind;
+  sha: string | null;
+  repositoryId: string | null;
+  documentRevisionId: string | null;
+  generation: number | null;
+  trust: IssueReviewCoverageTrust | null;
+  scope: { type: "whole" | "delta"; baseSha: string | null } | null;
+}
+
+/**
+ * One saved review decision as `GET /issues/:id/execution-decisions` returns it.
+ * No comment body. `candidate` is null on a row that predates recording or was
+ * saved on a state without a candidate: such a row is "no evidence".
+ */
+export interface IssueExecutionDecisionRecord {
+  id: string;
+  stageId: string;
+  stageType: IssueExecutionStageType;
+  outcome: IssueExecutionDecisionOutcome;
+  actorAgentId: string | null;
+  actorUserId: string | null;
+  createdByRunId: string | null;
+  createdAt: Date;
+  reviewRound: number | null;
+  reviewAttemptId: string | null;
+  stageAttemptId: string | null;
+  candidate: IssueExecutionDecisionCandidate | null;
+}
+
 export type IssueWatchdogStatus = "active" | "disabled";
 
 export interface IssueWatchdogSummary {

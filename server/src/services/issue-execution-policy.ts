@@ -22,6 +22,8 @@ import {
   buildApprovalCoverage,
   coverageReceiptLine,
   coveredStageIds,
+  decisionEvidenceFromCoverage,
+  decisionEvidenceFromState,
   coverageCountsInCycle,
   executionFence,
   firstUncoveredStage,
@@ -30,6 +32,7 @@ import {
   stageCovered,
   submissionIdentity,
   type CandidateSubmission,
+  type DecisionEvidence,
   type ExecutionFence,
 } from "./review-candidate.js";
 
@@ -108,7 +111,10 @@ type TransitionInput = {
 
 type TransitionResult = {
   patch: Record<string, unknown>;
-  decision?: Pick<IssueExecutionDecision, "id" | "stageId" | "stageType" | "outcome" | "body">;
+  decision?: Pick<IssueExecutionDecision, "id" | "stageId" | "stageType" | "outcome" | "body"> & {
+    /** Copied to the saved row by the one insert helper. Built here from the validated state, never from a request. */
+    evidence: DecisionEvidence;
+  };
   workflowControlledAssignment?: boolean;
   expectedReviewSnapshot?: ReviewProgressSnapshot;
   /** Recompared against the locked row before the write; a mismatch is a 409 with no side effects. */
@@ -1027,6 +1033,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
               stageType: activeStage.type,
               outcome: "approved",
               body: decisionBody,
+              evidence: decisionEvidenceFromCoverage(coverage, existingState),
             },
           };
         }
@@ -1060,6 +1067,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             stageType: activeStage.type,
             outcome: "approved",
             body: decisionBody,
+            evidence: decisionEvidenceFromCoverage(coverage, existingState),
           },
           workflowControlledAssignment: true,
           ...(nextFallback ? { reviewerFallback: { stageId: nextStage.id, agentId: nextFallback.agentId! } } : {}),
@@ -1089,6 +1097,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           stageType: activeStage.type,
           outcome: "changes_requested" as const,
           body: input.commentBody.trim(),
+          evidence: decisionEvidenceFromState(existingState),
         };
         // Human decisions reset the round counter: the cap exists to stop
         // unattended agent↔agent ping-pong, not to limit human review.

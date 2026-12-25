@@ -435,3 +435,66 @@ export function assertExecutionFence(expected: ExecutionFence, current: Executio
 export function isFullSha(value: string | null | undefined): value is string {
   return typeof value === "string" && FULL_SHA.test(value);
 }
+
+/**
+ * What a saved review decision records about its review (OSA-1431). Built by
+ * the transition from the state it validated, never from request input.
+ */
+export interface DecisionEvidence {
+  /** Null when the state had no candidate (written before R-1): the row then counts as "no evidence". */
+  candidate: {
+    kind: IssueReviewCandidate["kind"];
+    sha: string | null;
+    repositoryId: string | null;
+    documentRevisionId: string | null;
+    generation: number;
+    trust: IssueReviewCoverageTrust;
+    scopeType: "whole" | "delta";
+    scopeBaseSha: string | null;
+  } | null;
+  reviewAttemptId: string | null;
+  stageAttemptId: string | null;
+}
+
+function attemptEvidence(state: IssueExecutionState | null | undefined) {
+  return { reviewAttemptId: state?.reviewAttemptId ?? null, stageAttemptId: state?.currentStageAttemptId ?? null };
+}
+
+/** An approve: the row is a copy of the coverage the same transition writes. */
+export function decisionEvidenceFromCoverage(coverage: IssueStageCoverage, state: IssueExecutionState | null | undefined): DecisionEvidence {
+  return {
+    candidate: {
+      kind: coverage.candidateKind,
+      sha: coverage.sha,
+      repositoryId: coverage.repositoryId,
+      documentRevisionId: coverage.documentRevisionId,
+      generation: coverage.candidateGeneration,
+      trust: coverage.trust,
+      scopeType: coverage.scope.type,
+      scopeBaseSha: coverage.scope.type === "delta" ? coverage.scope.baseSha : null,
+    },
+    ...attemptEvidence(state),
+  };
+}
+
+/** A changes-requested decision covers nothing; it records the candidate that was under review. */
+export function decisionEvidenceFromState(state: IssueExecutionState | null | undefined): DecisionEvidence {
+  const candidate = state?.candidate ?? null;
+  // A candidate the row's CHECK would refuse is recorded as none rather than blocking a rejection.
+  const usable = candidate && (candidate.kind === "document_revision"
+    ? Boolean(candidate.documentRevisionId) && !candidate.sha
+    : isFullSha(candidate.sha) && !candidate.documentRevisionId);
+  return {
+    candidate: candidate && usable ? {
+      kind: candidate.kind,
+      sha: candidate.sha,
+      repositoryId: candidate.repositoryId,
+      documentRevisionId: candidate.documentRevisionId,
+      generation: candidate.generation,
+      trust: candidateTrust(candidate),
+      scopeType: "whole",
+      scopeBaseSha: null,
+    } : null,
+    ...attemptEvidence(state),
+  };
+}

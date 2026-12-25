@@ -834,6 +834,8 @@ export type {
   IssueExecutionStagePrincipal,
   IssueReviewRequest,
   IssueExecutionDecision,
+  IssueExecutionDecisionCandidate,
+  IssueExecutionDecisionRecord,
   IssueComment,
   IssueRecentComments,
   IssueChatBootstrap,

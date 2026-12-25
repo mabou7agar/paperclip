@@ -147,7 +147,6 @@ import {
   issueAccessGrants,
   issueComments,
   issueDocuments,
-  issueExecutionDecisions,
   issueRelations,
   issueRecoveryActions,
   issueThreadInteractions,
@@ -438,6 +437,8 @@ import {
 import { sourceReviewCaptureConfigured, type ReviewSubmitRebind } from "../services/source-review-handoff.js";
 import { resolveReviewCandidateSubmission } from "../services/review-candidate-resolution.js";
 import { CANDIDATE_REFUSAL_CODES, REVIEW_CANDIDATE_CODES } from "../services/review-candidate.js";
+import { insertExecutionDecision, listExecutionDecisions } from "../services/execution-decision-record.js";
+import type { IssueExecutionState } from "@paperclipai/shared";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import {
   executionWorkspaceService as executionWorkspaceServiceDirect,
@@ -12179,7 +12180,7 @@ export function issueRoutes(
                 ...nextExecutionState,
                 lastDecisionId: decisionId,
               };
-              await tx.insert(issueExecutionDecisions).values({
+              await insertExecutionDecision(tx, {
                 id: decisionId,
                 companyId: lockedIssue.companyId,
                 issueId: lockedIssue.id,
@@ -12189,8 +12190,9 @@ export function issueRoutes(
                 actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
+                evidence: transition.decision.evidence,
                 createdByRunId: actor.runId ?? null,
-              });
+              }, updateFields.executionState as IssueExecutionState);
             }
           }
 
@@ -14294,6 +14296,26 @@ export function issueRoutes(
     if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     res.json(await issueApprovalsSvc.listApprovalsForIssue(issue.id));
+  });
+
+  // Saved review decisions with the commit and round each covered (OSA-1431). Read only; no comment body.
+  router.get("/issues/:id/execution-decisions", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue) return;
+    if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const uuidShape = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const one = (value: unknown) => (typeof value === "string" && value !== "" ? value : undefined);
+    const stageId = one(req.query.stageId);
+    const reviewAttemptId = one(req.query.reviewAttemptId);
+    const limitText = one(req.query.limit);
+    if ((stageId && !uuidShape.test(stageId)) || (reviewAttemptId && !uuidShape.test(reviewAttemptId)) ||
+        (limitText && !/^\d{1,4}$/.test(limitText)) || [req.query.stageId, req.query.reviewAttemptId, req.query.limit].some(Array.isArray)) {
+      throw badRequest("stageId and reviewAttemptId must be UUIDs and limit a whole number");
+    }
+    res.json(await listExecutionDecisions(db, {
+      companyId: issue.companyId, issueId: issue.id, stageId, reviewAttemptId, limit: limitText ? Number(limitText) : undefined,
+    }));
   });
 
   router.post(
@@ -17862,7 +17884,7 @@ export function issueRoutes(
             }
 
             if (decision && decisionId) {
-              await tx.insert(issueExecutionDecisions).values({
+              await insertExecutionDecision(tx, {
                 id: decisionId,
                 companyId: updated.companyId,
                 issueId: updated.id,
@@ -17872,8 +17894,9 @@ export function issueRoutes(
                 actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 outcome: decision.outcome,
                 body: decision.body,
+                evidence: decision.evidence,
                 createdByRunId: actor.runId ?? null,
-              });
+              }, transition.patch.executionState as IssueExecutionState);
             }
 
             if (shouldRelayStop) {
@@ -22263,7 +22286,7 @@ export function issueRoutes(
             if (!updated) throw new AutoApprovalIssueMissingError();
 
             if (transition.decision && decisionId) {
-              await tx.insert(issueExecutionDecisions).values({
+              await insertExecutionDecision(tx, {
                 id: decisionId,
                 companyId: updated.companyId,
                 issueId: updated.id,
@@ -22273,8 +22296,9 @@ export function issueRoutes(
                 actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
+                evidence: transition.decision.evidence,
                 createdByRunId: actor.runId ?? null,
-              });
+              }, transition.patch.executionState as IssueExecutionState);
             }
 
             return { comment: insertedComment, issue: updated };

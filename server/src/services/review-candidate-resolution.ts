@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { documentRevisions, executionWorkspaceRepositories, executionWorkspaces, issueDocuments, projectWorkspaces } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { canonicalRepositoryId, REVIEW_CANDIDATE_CODES, type CandidateSubmission } from "./review-candidate.js";
 
@@ -70,7 +71,9 @@ export async function resolveReviewCandidateSubmission(db: Db, task: CandidateTa
       .innerJoin(issueDocuments, and(eq(issueDocuments.documentId, documentRevisions.documentId),
         eq(issueDocuments.companyId, documentRevisions.companyId)))
       .where(and(eq(documentRevisions.id, documentRevisionId), eq(documentRevisions.companyId, task.companyId),
-        eq(issueDocuments.issueId, task.id)))
+        eq(issueDocuments.issueId, task.id),
+        // The continuation summary is rewritten by the server on every run; it is never what a reviewer approves.
+        ne(issueDocuments.key, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY)))
       .limit(1);
     if (!owned) {
       throw unprocessable("documentRevisionId must be a revision of a document on this task.", { code: REVIEW_CANDIDATE_CODES.documentInvalid });
