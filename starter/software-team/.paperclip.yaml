@@ -1,0 +1,28 @@
+schema: paperclip/v1
+agents:
+  cto:
+    adapter:
+      type: claude_local
+    permissions:
+      canCreateSkills: true
+  delivery-lead:
+    adapter:
+      type: claude_local
+  engineer-a:
+    adapter:
+      type: claude_local
+  engineer-b:
+    adapter:
+      type: codex_local
+  tech-lead:
+    adapter:
+      type: claude_local
+  security-reviewer:
+    adapter:
+      type: codex_local
+  qa-engineer:
+    adapter:
+      type: claude_local
+  designer:
+    adapter:
+      type: claude_local
