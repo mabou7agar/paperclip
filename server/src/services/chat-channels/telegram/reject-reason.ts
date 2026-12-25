@@ -16,7 +16,9 @@ import type { ChatSdkCallbackEvent, ChatSdkMessageCallbackEvent } from "../../ch
 import { evaluateIssueThreadInteractionResolverAudience } from "../../issue-thread-interaction-resolution.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import type { DbTransaction, EndpointRecord, EndpointRow, RuntimeContext } from "../runtime-types.js";
+import { TELEGRAM_CONFIRMATION_IN_PAPERCLIP_NOTICE } from "../../chat-telegram-ephemeral.js";
 import { clampTelegramPromptExcerpt } from "./callback-dedupe.js";
+import { telegramConfirmationNeedsPaperclip } from "./interaction-cards.js";
 import {
   postTelegramReplyPrompt,
   telegramReplyTextProblem,
@@ -53,6 +55,10 @@ export async function handleTelegramRejectReasonPrompt(
   },
 ): Promise<{ committed: boolean }> {
   const { interaction, principal, publication, tokenPayload } = input;
+  if (telegramConfirmationNeedsPaperclip(interaction, publication.payload.card)) {
+    await deps.sendCallbackAlert(input.record.endpoint, input.event, TELEGRAM_CONFIRMATION_IN_PAPERCLIP_NOTICE);
+    return { committed: true };
+  }
   const confirmation = reasonConfirmation(interaction, principal.userId);
   if (!confirmation || typeof tokenPayload.rejectActionId !== "string") {
     await input.deny();

@@ -605,10 +605,70 @@ describeEmbeddedPostgres("chat channels: Telegram question wizard", () => {
     expect((await card.stored()).status).toBe("accepted");
   });
 
-  it("says when a confirmation is too long to show whole", async () => {
+  it.each([
+    ["cancelled", "Cancelled in Paperclip"],
+    ["replaced", "Expired: replaced by a newer request"],
+  ] as const)("shows that a card was %s midway and stops its buttons and replies", async (how, outcome) => {
     const ctx = await seedActiveTelegramDm();
-    const card = await sendCard(ctx, confirm({ detailsMarkdown: "All of this matters. ".repeat(250) }));
-    expect(card.screen().text).toContain("This text is shortened here. Read all of it in Paperclip before you decide.");
-    expect(card.labels()).toContain("Open in Paperclip");
+    const card = await sendCard(ctx, ask(threeQuestions));
+    await card.tap("2. Production");
+    await card.tap("Unit tests");
+    await card.tap("Next");
+    await card.tap("Write my own answer");
+    await card.tap("Back to the choices");
+    const now = card.buttonId("Now");
+    const write = card.buttonId("Write my own answer");
+    const service = issueThreadInteractionService(db);
+    if (how === "cancelled") await service.cancelQuestions(card.issue, card.interaction.id, {}, { userId: "owner-user" });
+    else await service.create(card.issue, ask(threeQuestions), { agentId: ctx.fixture.assignedAgentId });
+    await ctx.service.processPendingPublications();
+    const settled = await card.stored();
+    expect(settled.status).toBe(how === "cancelled" ? "cancelled" : "expired");
+    expect(card.screen().text).toContain(outcome);
+    expect(card.labels()).toEqual([]);
+
+    const edits = ctx.providerRuntime.edits.length;
+    await card.tapId(now);
+    await card.tapId(write);
+    const tasks = await card.taskCount();
+    await card.reply("Sunday");
+    expect(card.notices().at(-1)).toContain("already answered or closed");
+    expect(await card.taskCount()).toBe(tasks);
+    expect(ctx.providerRuntime.edits).toHaveLength(edits);
+    expect(await card.stored()).toMatchObject({ status: settled.status, result: settled.result });
   });
+
+  it("gives no decision buttons for a confirmation that is too long to show whole", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const detailsMarkdown = "All of this matters. ".repeat(250);
+    for (const payload of [{ detailsMarkdown }, { detailsMarkdown, rejectRequiresReason: false }]) {
+      const card = await sendCard(ctx, confirm(payload));
+      expect(card.screen().text).toContain("This text is shortened here. Read all of it in Paperclip before you decide.");
+      expect(card.labels()).toEqual(["Open in Paperclip"]);
+    }
+  });
+
+  it.each(["project Git access", "a text too long to read"] as const)(
+    "refuses a button that an older release sent for %s",
+    async (kind) => {
+      const ctx = await seedActiveTelegramDm();
+      const card = await sendCard(ctx, confirm({ prompt: `Decide on ${kind}?`, rejectRequiresReason: false }));
+      const buttons = [card.buttonId("Accept"), card.buttonId("Reject")];
+      // What the older release left behind: live buttons on a card that must be a link now.
+      if (kind === "project Git access") {
+        await db.update(issueThreadInteractions).set({
+          payload: { ...(card.interaction.payload as RequestConfirmationPayload), projectGitAuthorization: { version: 1, projectId: randomUUID() } } as never,
+        }).where(eq(issueThreadInteractions.id, card.interaction.id));
+      } else {
+        await db.update(chatPublications).set({
+          payload: { ...card.publication.payload, card: { ...card.publication.payload.card!, body: "All of this matters. ".repeat(250) } },
+        }).where(eq(chatPublications.id, card.publication.id));
+      }
+      for (const button of buttons) {
+        await card.tapId(button);
+        expect(card.notices().at(-1)).toContain("can only be decided in Paperclip");
+        expect((await card.stored()).status).toBe("pending");
+      }
+    },
+  );
 });

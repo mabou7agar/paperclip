@@ -51,6 +51,8 @@ import { projectSafeChatPublication } from "../../chat-publication-projection.js
 
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 
+import { TELEGRAM_CONFIRMATION_IN_PAPERCLIP_NOTICE } from "../../chat-telegram-ephemeral.js";
+import { telegramConfirmationNeedsPaperclip } from "../telegram/interaction-cards.js";
 import type { EndpointRecord, EndpointRow } from "../runtime-types.js";
 import type { ActionEvent } from "chat";
 import { nativeChatConfirmation, nativeChatCheckbox, nativeChatSuggestions, publicChatInteractionTaskUrl } from "../../chat-interaction-publications.js";
@@ -84,6 +86,10 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       !(nativeChatConfirmation(interaction, { allowRequiredReason: event.provider === "telegram" }) || (event.provider === "slack" || event.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
     ) {
       return deny(safelyKnown);
+    }
+    if (event.provider === "telegram" && telegramConfirmationNeedsPaperclip(interaction, issued.publication.payload.card)) {
+      if (!options.sendTelegramCallbackAlert) return deny(safelyKnown);
+      return options.sendTelegramCallbackAlert(record.endpoint, event, TELEGRAM_CONFIRMATION_IN_PAPERCLIP_NOTICE);
     }
     const action = await db
       .select()

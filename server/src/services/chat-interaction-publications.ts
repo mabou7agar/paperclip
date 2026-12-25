@@ -445,6 +445,8 @@ export async function enqueueIssueInteractionChatPublications(
       suggestions = null;
       checklist = null;
     }
+    const needsPaperclip = telegramPlan?.confirmationNeedsPaperclip(presentation.title, presentationBody) ?? null;
+    if (needsPaperclip) checklist = null;
     const formInteraction = chatInteractionForm(interaction, endpoint.provider);
     const formDraft =
       !requiresBoard && (!inlineSelection || customQuestion) && formInteraction &&
@@ -472,7 +474,7 @@ export async function enqueueIssueInteractionChatPublications(
         }))
       : [];
     const confirmation =
-      !requiresBoard && (endpoint.provider === "telegram" || endpoint.provider === "slack" || endpoint.provider === "whatsapp") && endpoint.capabilities.actions === true
+      !requiresBoard && !needsPaperclip && (endpoint.provider === "telegram" || endpoint.provider === "slack" || endpoint.provider === "whatsapp") && endpoint.capabilities.actions === true
         ? nativeChatConfirmation(interaction, { allowRequiredReason: endpoint.provider === "telegram" }) ?? checklist
         : null;
     const confirmationActionTokens = confirmation || suggestions || connectionDecline
@@ -548,7 +550,7 @@ export async function enqueueIssueInteractionChatPublications(
                       ? "Open interactive review in Paperclip"
                       : interaction.kind === "request_item_verdicts"
                         ? "Review decisions in Paperclip"
-                        : interaction.kind === "request_confirmation"
+                        : interaction.kind === "request_confirmation" && needsPaperclip !== "too_long"
                           ? "Review in Paperclip"
                           : "Open in Paperclip",
                   url: taskUrl,
@@ -560,7 +562,7 @@ export async function enqueueIssueInteractionChatPublications(
     if (telegramPlan && confirmation && taskUrl) actions.push({ type: "link", label: "Open in Paperclip", url: taskUrl });
     // Owner push cards Telegram cannot answer with one tap are sent as one
     // message listing every question and option, with the task link.
-    const ownerFallback = ownerPush && !supportsCallbacks && !confirmation && !formDraft && !telegramPlan?.textQuestion
+    const ownerFallback = ownerPush && !supportsCallbacks && !confirmation && !formDraft && !telegramPlan?.textQuestion && needsPaperclip !== "too_long"
       ? ownerCardFallbackText(interaction, taskUrl)
       : null;
     const text = ownerFallback

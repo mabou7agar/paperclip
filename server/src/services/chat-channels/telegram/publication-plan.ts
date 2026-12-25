@@ -4,10 +4,12 @@ import type {
   IssueThreadInteraction,
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
+import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import {
   TELEGRAM_UNPAGINATED_MAX_OPTIONS,
   buildTelegramInteractionActionRows,
   nativeTelegramTextQuestion,
+  telegramConfirmationNeedsPaperclip,
   telegramTextQuestionInstructions,
 } from "./interaction-cards.js";
 import { planTelegramQuestionWizard, type TelegramQuestionWizardPlan } from "./question-wizard.js";
@@ -43,6 +45,8 @@ export interface TelegramInteractionPublicationPlan {
   /** The visible Reject button of a confirmation that needs a reason. */
   readonly rejectReasonActionId: string | null;
   formatBody: (baseBody: string) => string;
+  /** Non-null when a confirmation with this text must be a link, and why. */
+  confirmationNeedsPaperclip: (title: string, body: string) => "access_approval" | "too_long" | null;
   planPaginationTokens: (
     selectionOptionCount: number,
   ) => { prevActionId: string; nextActionId: string } | null;
@@ -105,6 +109,14 @@ export function planTelegramInteractionPublication(input: {
             .filter(Boolean)
             .join("\n\n")
         : baseBody,
+    // Judge the text people are sent, which sanitizing may lengthen.
+    confirmationNeedsPaperclip: (title, body) =>
+      telegramConfirmationNeedsPaperclip(interaction, projectSafeChatPublication({
+        classification: "external",
+        source: "issue_interaction",
+        text: title,
+        interaction: { id: interaction.id, card: { kind: "confirmation", title, body } },
+      }).card),
     planPaginationTokens: (selectionOptionCount) =>
       selectionOptionCount > TELEGRAM_UNPAGINATED_MAX_OPTIONS
         ? {

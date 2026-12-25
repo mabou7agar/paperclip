@@ -273,6 +273,22 @@ export function telegramCardTextFits(title: string, body: string, reserve = 0): 
     telegramRenderedLength(title) + telegramRenderedLength(body) + reserve <= TELEGRAM_CARD_RENDERED_MAX_CHARS;
 }
 
+/**
+ * Why a confirmation must be decided in Paperclip. Checked when the card is
+ * made and again on every tap, so a button sent by an older release is refused.
+ */
+export function telegramConfirmationNeedsPaperclip(
+  interaction: IssueThreadInteraction,
+  card: { title: string; body?: string } | null | undefined,
+): "access_approval" | "too_long" | null {
+  if (interaction.kind !== "request_confirmation" && interaction.kind !== "request_checkbox_confirmation") return null;
+  if (interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization !== undefined) {
+    return "access_approval";
+  }
+  // Nobody may decide on text they could not read.
+  return card && telegramCardTextFits(card.title, card.body ?? "") ? null : "too_long";
+}
+
 /** Never cuts silently: a shortened card says so and points to Paperclip. */
 function clampTelegramCardBody(title: string, body: string): string {
   if (telegramCardTextFits(title, body)) return body;

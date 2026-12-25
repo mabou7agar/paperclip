@@ -68,8 +68,9 @@ Cards arrive in the agent's chat, or in the owner's direct message with the bot.
 
 Every question and approval card also has **Open in Paperclip**. These cards can only be answered there:
 
-- approvals for a tool action, a secret or a connection;
-- approvals for project Git access or a required quality review, when a rejection needs a reason;
+- approvals for a tool action, a secret, a connection or project Git access;
+- approvals for a required quality review, when a rejection needs a reason;
+- approvals and checklists too long to show whole in one message. The message says it is shortened and has no decision buttons;
 - approvals of a document, such as a plan;
 - item reviews, interactive decision views, and suggested routines, bars, automations and dashboard changes;
 - question cards that do not fit: more than 20 questions, more than 100 choices in one question or 300 in all, or a question too long to read in one message.
