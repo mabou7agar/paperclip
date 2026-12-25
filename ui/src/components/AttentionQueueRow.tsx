@@ -7,6 +7,7 @@ import {
   ChevronUp,
   ExternalLink,
   Loader2,
+  MessageCircle,
   UserRound,
 } from "lucide-react";
 import { type Agent, type AttentionDetailImage, type AttentionItem } from "@paperclipai/shared";
@@ -100,6 +101,10 @@ interface AttentionQueueRowProps {
    * as one line each. Pass a stable array; the row is memoized.
    */
   evidence?: readonly AttentionItem[];
+  /** One sentence: what is stuck and what to do (the For you screen). */
+  guidance?: string;
+  /** Adds "Ask about this". Pass one stable callback for every row. */
+  onAskAbout?: (item: AttentionItem) => void;
 }
 
 /**
@@ -130,6 +135,8 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   claiming = false,
   selected = false,
   evidence,
+  guidance,
+  onAskAbout,
 }: AttentionQueueRowProps) {
   const meta = sourceMeta(item.sourceKind);
   // Colour + glyph are borrowed wholesale from the task status system, so a
@@ -345,6 +352,8 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
         <p className={cn("mt-0.5 line-clamp-2 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>{detailLine}</p>
       </div>
 
+      {guidance && <p className="-mt-2 text-sm text-foreground" data-attention-guidance>{guidance}</p>}
+
       {/* Why this card is here (PAP-749 plan §1, Rule 4): "Why me?", "For
           @name", or why an ownerless card is yours to answer, with Claim. */}
       <AttentionAudienceLine
@@ -414,6 +423,19 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
           button and its toggle are the same control either way, so it stays
           put rather than crossfading with itself. */}
       {!inline && renderFooter({ compact: false })}
+
+      {onAskAbout && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="-mx-2 -mb-2 self-start text-muted-foreground"
+          onClick={() => onAskAbout(item)}
+        >
+          <MessageCircle className="size-4" />
+          Ask about this
+        </Button>
+      )}
     </div>
   );
 });

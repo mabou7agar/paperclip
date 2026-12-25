@@ -21,7 +21,7 @@ import {
   TaskRenewSchema,
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
-import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
+import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema, createWebPushDeviceSchema, renewWebPushDeviceSchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -1629,6 +1629,11 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/bootstrap/claim",
   "GET /api/companies/{companyId}/resource-memberships/me",
   "GET /api/workspace-preferences/me",
+  "GET /api/web-push",
+  "POST /api/web-push/renew",
+  "POST /api/companies/{companyId}/web-push/devices",
+  "DELETE /api/companies/{companyId}/web-push/devices/{deviceId}",
+  "POST /api/companies/{companyId}/web-push/devices/{deviceId}/test",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/primary-agent/me",
@@ -8051,6 +8056,48 @@ registerCurrentRoute({
   summary: "Update your personal workspace or time zone; active company membership provides audit context",
   body: updateWorkspacePreferenceSchema,
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/web-push",
+  tags: ["web-push"],
+  summary: "Whether phone notifications are set up, and your own devices (never their addresses or keys)",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/web-push/renew",
+  tags: ["web-push"],
+  summary: "Replace the address of one of your devices after its browser renewed it",
+  body: renewWebPushDeviceSchema,
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/companies/{companyId}/web-push/devices",
+  tags: ["web-push"],
+  summary: "Turn on notifications for this device; active company membership provides audit context",
+  body: createWebPushDeviceSchema,
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/companies/{companyId}/web-push/devices/{deviceId}",
+  tags: ["web-push"],
+  summary: "Remove one of your devices",
+  responses: { 204: r.noContent, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/companies/{companyId}/web-push/devices/{deviceId}/test",
+  tags: ["web-push"],
+  summary: "Send a test notification to one of your devices",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable, 429: r.tooManyRequests },
 });
 
 registry.registerPath({

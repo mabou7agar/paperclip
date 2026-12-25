@@ -482,3 +482,19 @@ including setup milestones, recovery, disabled cleanup, and the exact stop bound
 The [Storybook catalog](../../maps/storybook-map/INDEX.md) registers these under
 agent hiring and lifecycle. The examples remain unreviewed for Vault/provider parity
 and do not establish provider connectivity or remote stopping.
+
+## For you and notifications — 2026-12-26
+
+| Component | Responsibility | Storybook |
+| --- | --- | --- |
+| `for-you/ForYouSection`, `ForYouNote` | Titled part of the screen and its one-line empty state | Inbox, decisions, and search / Pages / For you |
+| `for-you/ForYouList`, `ForYouTaskRow` | Bordered list whose whole rows open a task | same, Parts |
+| `for-you/HappeningNow` | Working agents, stuck tasks with who must act, finished tasks | needs the running app |
+| `for-you/AskAgent` | Question field and agent choice; sends through `useStartAgentChat` | needs the running app |
+| `for-you/NotificationsPrompt` | Offer and plain-word obstacles for notifications | same, Notification States |
+| `NotificationDevices` | Profile settings: a person's devices, test and remove | needs the running app |
+| `NotificationLinks` | Opens a tapped notification inside the running app; renders nothing | none |
+| `SignInAgainLink`, `SignInAgainMessage` | Full page load through the site's login, in the connection banner | same, Signed Out |
+
+`AttentionQueueRow` gained two optional props, `guidance` and `onAskAbout`. Other
+callers are unchanged.

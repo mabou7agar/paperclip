@@ -59,9 +59,11 @@ export function isInboxMineLocation(pathname: string, search: string = ""): bool
   }
 }
 
-/** Whether the route renders the shared `/decisions` attention feed query. */
+/** Whether the route renders the shared attention feed query: `/decisions`, or the phone screen `/for-you`. */
 export function isAttentionFeedLocation(pathname: string, search: string = ""): boolean {
-  if (toCompanyRelativePath(pathname) !== "/decisions") return false;
+  const relative = toCompanyRelativePath(pathname);
+  if (relative === "/for-you") return true;
+  if (relative !== "/decisions") return false;
   if (!search) return true;
   try {
     return new URLSearchParams(search).get("folder") !== "history";

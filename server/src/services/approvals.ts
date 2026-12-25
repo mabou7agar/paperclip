@@ -1,5 +1,6 @@
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
+import { enqueueApprovalWebPush } from "./web-push/enqueue.js";
 import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses } from "../lib/approval-records.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
@@ -59,11 +60,11 @@ export function approvalRecords(db: Db) {
     },
 
     create: (companyId: string, data: Omit<typeof approvals.$inferInsert, "companyId">) =>
-      writeApprovalChange(db, companyId, tx => tx
-        .insert(approvals)
-        .values({ ...data, companyId })
-        .returning()
-        .then((rows) => rows[0])),
+      writeApprovalChange(db, companyId, async tx => {
+        const [created] = await tx.insert(approvals).values({ ...data, companyId }).returning();
+        await enqueueApprovalWebPush(tx, created);
+        return created;
+      }),
 
     // Cancel an open (pending/revision_requested) approval without a board
     // decision — e.g. when its paired agent is terminated during duplicate
@@ -135,19 +136,22 @@ export function approvalRecords(db: Db) {
       }
 
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
-        .update(approvals)
-        .set({
-          status: "pending",
-          payload: payload ?? existing.payload,
-          decisionNote: null,
-          decidedByUserId: null,
-          decidedAt: null,
-          updatedAt: now,
-        })
-        .where(eq(approvals.id, id))
-        .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+      return writeApprovalChange(db, existing.companyId, async tx => {
+        const [resubmitted] = await tx
+          .update(approvals)
+          .set({
+            status: "pending",
+            payload: payload ?? existing.payload,
+            decisionNote: null,
+            decidedByUserId: null,
+            decidedAt: null,
+            updatedAt: now,
+          })
+          .where(eq(approvals.id, id))
+          .returning();
+        if (resubmitted) await enqueueApprovalWebPush(tx, resubmitted, { reopened: true });
+        return resubmitted;
+      }, { approvalId: id });
     },
 
     listComments: async (approvalId: string, options?: { companyId?: string }) => {

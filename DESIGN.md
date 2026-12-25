@@ -245,6 +245,25 @@ attachment-preparation marker and links to the image, author, and originating ru
 independent of receipt wording or image title. Older receipts use their exact
 historical preparation sentence as a fallback. Authored progress text stays visible.
 
+### For you, the phone home
+
+`pages/ForYou.tsx` (`/for-you`) answers one question for a person who is not a
+developer: what needs me? It is one column, `max-w-3xl`, in a fixed order:
+Waiting for you, Waiting for anyone, Ask, Happening now, Stuck, Finished recently.
+Waiting cards are the Decisions cards (`AttentionQueueRow`), with one added sentence
+that says what is stuck and what to do, and **Ask about this**. Do not build a second
+card or resolver for this screen. An empty Waiting part says "Nothing is waiting for
+you."; Stuck and Waiting for anyone are left out when empty.
+
+It leads the bottom navigation in every mix, with the shared waiting count. The bar
+has five items at most and always keeps New Task; the menu holds the rest. The app
+installed on a phone opens here. Browsers and wide windows keep the company home.
+
+Controls are at least 44px tall below the `md` breakpoint. Ask for notification
+permission only after a tap, and say in plain words what to do when the device, the
+browser or the server cannot send them. When the site's login ended, the connection
+banner shows at once, with **Sign in again** as a full page load.
+
 ## Contextual feedback
 
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**

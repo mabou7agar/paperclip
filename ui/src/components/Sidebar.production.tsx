@@ -1,5 +1,6 @@
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import {
+  Bell,
   Inbox,
   ListChecks,
   CircleDot,
@@ -34,6 +35,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
+import { FOR_YOU_PATH } from "../lib/for-you";
 import { queryKeys } from "../lib/queryKeys";
 import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
 import { useInboxBadge } from "../hooks/useInboxBadge";
@@ -87,7 +89,7 @@ export function Sidebar() {
   const showDecisions = experimentalSettings?.enableDecisions === true;
   // The shared "For you" badge: reuses cached feed counts on Decisions /
   // Needs Attention and uses the lightweight summary endpoint off-surface.
-  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, showDecisions, {
+  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, true, {
     refetchInterval: 60_000,
   });
   // Streamlined left navigation (top-level Projects link + starred children) is
@@ -136,6 +138,13 @@ export function Sidebar() {
             <span className="truncate">New Task</span>
           </button>
           <SidebarNavItem to="/search" label="Search" icon={Search} />
+          <SidebarNavItem
+            to={FOR_YOU_PATH}
+            label="For you"
+            icon={Bell}
+            badge={showDecisions ? undefined : attentionCount}
+            badgeLabel="waiting"
+          />
           {responsibilitiesHome ? (
             <>
               <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} />

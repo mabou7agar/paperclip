@@ -2,6 +2,7 @@ import { CoordinatorSidebar } from "./CoordinatorSidebar";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import {
+  Bell,
   Inbox,
   ListChecks,
   CircleCheck,
@@ -44,6 +45,7 @@ import {
   experimentalSettingsQueryOptions,
   liveRunsQueryOptions,
 } from "../api/companies-query";
+import { FOR_YOU_PATH } from "../lib/for-you";
 import { queryKeys } from "../lib/queryKeys";
 import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
 import { useInboxBadge } from "../hooks/useInboxBadge";
@@ -111,7 +113,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const showDecisions = experimentalSettings?.enableDecisions === true;
   // The shared "For you" badge: reuses cached feed counts on Decisions /
   // Needs Attention and uses the lightweight summary endpoint off-surface.
-  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, showDecisions, {
+  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, true, {
     refetchInterval: 60_000,
   });
   // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item
@@ -192,6 +194,13 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             <span className="truncate">New Task</span>
           </button>
           <SidebarNavItem to="/search" label="Search" icon={Search} />
+          <SidebarNavItem
+            to={FOR_YOU_PATH}
+            label="For you"
+            icon={Bell}
+            badge={showDecisions ? undefined : attentionCount}
+            badgeLabel="waiting"
+          />
           {responsibilitiesHome ? (
             <>
               <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} />

@@ -173,6 +173,7 @@ import {
   type IssueAudienceContext,
 } from "./attention-item-model.js";
 import { loadTaskQuestions } from "./attention-task-questions.js";
+import { enqueueInteractionWebPush } from "./web-push/enqueue.js";
 import {
   ATTENTION_READ_CONCURRENCY,
   createStatementLimitedDb,
@@ -2991,6 +2992,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           });
           throw closed ?? conflict("Someone else routed this card first");
         }
+        await enqueueInteractionWebPush(db, { id: row.id, companyId });
         return { ...result, alreadyTransferred: false, previousAddresseeAgentId: row.addresseeAgentId };
       }).then((transferResult) => {
         invalidateAttentionSummaryCache(rootDb, companyId);

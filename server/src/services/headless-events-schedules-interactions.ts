@@ -40,6 +40,7 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../err
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { enqueueInteractionWebPush } from "./web-push/enqueue.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
@@ -359,6 +360,7 @@ export async function askOnIssue(
         payload: payload as IssueThreadInteractionPayload,
       })
       .returning();
+    await enqueueInteractionWebPush(tx, interaction!);
 
     const now = new Date();
     if (isClaimedPoolTask) {
@@ -586,6 +588,7 @@ export async function confirmOnIssue(
         payload: payload as IssueThreadInteractionPayload,
       })
       .returning();
+    await enqueueInteractionWebPush(tx, interaction!);
 
     const now = new Date();
     if (isClaimedPoolTask) {

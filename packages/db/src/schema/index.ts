@@ -402,3 +402,5 @@ export {
   type RoutineTriggerEventBufferRow,
   type NewRoutineTriggerEventBufferRow,
 } from "./coordination.js";
+
+export { webPushDeliveries, webPushSubscriptions } from "./web_push.js";

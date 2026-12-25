@@ -6,6 +6,7 @@ import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
+import { enqueueApprovalWebPush } from "./web-push/enqueue.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
 import { and, desc, eq, inArray, sql, or, isNull, type SQL } from "drizzle-orm";
@@ -767,6 +768,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         .returning()
         .then((rows) => rows[0] ?? null)
       : null;
+    if (approval) await enqueueApprovalWebPush(db, approval);
 
     const incident = await db
       .insert(budgetIncidents)

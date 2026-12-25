@@ -37,9 +37,14 @@ export interface ConnectivitySnapshot {
   recoveredAt: number | null;
   /** Writes waiting for the connection, as reported by `usePendingWritesReporter`. */
   pendingWrites: number;
+  /**
+   * The site's access proxy (Cloudflare Access, for example) answers with its
+   * login page: the person has to sign in again before anything loads.
+   */
+  signInRequired: boolean;
 }
 
-export type ProbeResult = { reachable: true } | { reachable: false; retryAfterMs: number | null };
+export type ProbeResult = { reachable: true } | { reachable: false; retryAfterMs: number | null; signInRequired?: true };
 
 export interface ConnectivityStoreOptions {
   /** Checks whether the server is reachable. Defaults to probing `/api/health`. */
@@ -101,6 +106,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
     troubleSince: browserOnline ? null : now(),
     recoveredAt: null,
     pendingWrites: 0,
+    signInRequired: false,
   };
   let probeTimer: ReturnType<typeof setTimeout> | null = null;
   let probing = false;
@@ -126,6 +132,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
       && merged.troubleSince === snapshot.troubleSince
       && merged.recoveredAt === snapshot.recoveredAt
       && merged.pendingWrites === snapshot.pendingWrites
+      && merged.signInRequired === snapshot.signInRequired
     ) return;
     snapshot = merged;
     emit();
@@ -144,7 +151,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
     suspectedSince = null;
     probeAttempt = 0;
     if (snapshot.status === "online") return;
-    update({ status: "online", troubleSince: null, recoveredAt: now() });
+    update({ status: "online", troubleSince: null, recoveredAt: now(), signInRequired: false });
     for (const listener of [...recoverListeners]) listener();
   };
 
@@ -195,6 +202,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
         }
         enterReconnecting(suspectedSince ?? now());
         suspectedSince = null;
+        update({ signInRequired: result.signInRequired === true });
         scheduleProbe(result.retryAfterMs);
       });
   };
@@ -231,7 +239,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
     if (!online) {
       clearProbeTimer();
       suspectedSince = null;
-      update({ status: "offline", troubleSince: snapshot.troubleSince ?? now() });
+      update({ status: "offline", troubleSince: snapshot.troubleSince ?? now(), signInRequired: false });
       return;
     }
     // The browser has a network again; confirm the server before trusting it.
@@ -311,8 +319,12 @@ export async function probeServerHealth(): Promise<ProbeResult> {
       credentials: "include",
       headers: { Accept: "application/json" },
       cache: "no-store",
+      // Health never redirects. An access proxy in front of the site does, to
+      // its login page, once its own session ends.
+      redirect: "manual",
       signal: controller.signal,
     });
+    if (res.type === "opaqueredirect") return { reachable: false, retryAfterMs: null, signInRequired: true };
     const retryAfterMs = parseRetryAfter(res.headers.get("Retry-After"));
     let body: unknown = null;
     try {

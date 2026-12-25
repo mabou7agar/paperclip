@@ -26,6 +26,8 @@ import { useHiddenSettings } from "./hooks/useHiddenSettings";
 import { OnboardingWizardVariant } from "./components/OnboardingWizardVariant";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { ConnectionStatusBanner } from "./components/ConnectionStatusBanner";
+import { NotificationLinks } from "./components/NotificationLinks";
+import { FOR_YOU_PATH, opensOnForYou } from "./lib/for-you";
 import { ShellConfigurationGate } from "./components/ShellConfigurationGate";
 import { PaperclipLoading } from "./components/AnimatedPaperclipIcon";
 import { QueryErrorState } from "./components/QueryView";
@@ -110,6 +112,7 @@ const ApprovalDetail = lazy(() => import("./pages/ApprovalDetail").then((module)
 const CompanyActivity = lazy(() => import("./pages/audit/CompanyActivity").then((module) => ({ default: module.CompanyActivity })));
 const AuditHub = lazy(() => import("./pages/audit/AuditHub").then((module) => ({ default: module.AuditHub })));
 const Costs = lazy(() => import("./pages/Costs").then((module) => ({ default: module.Costs })));
+const ForYou = lazy(() => import("./pages/ForYou").then((module) => ({ default: module.ForYou })));
 const WhatNeedsMe = lazy(() => import("./pages/WhatNeedsMe").then((module) => ({ default: module.WhatNeedsMe })));
 const DecisionQueuePage = lazy(() => import("./pages/DecisionQueuePage").then((module) => ({ default: module.DecisionQueuePage })));
 const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ default: module.BoardChat })));
@@ -167,6 +170,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
+      <Route path="for-you" element={<ForYou />} />
       <Route path="dashboard" element={<Dashboard />} />
       {/* Areas of responsibility (experimental): home when the flag is on. */}
       <Route element={<ResponsibilitiesGate />}>
@@ -702,7 +706,9 @@ function CompanyRootRedirect() {
     return <NoCompaniesStartPage />;
   }
 
-  return <Navigate to={`/${targetCompany.issuePrefix}${home.path}`} replace />;
+  // The app installed on a phone opens on what waits for the person.
+  const path = opensOnForYou() ? FOR_YOU_PATH : home.path;
+  return <Navigate to={`/${targetCompany.issuePrefix}${path}`} replace />;
 }
 
 function StatusCardsLegacyRedirect() {
@@ -926,6 +932,7 @@ export function App() {
               <Route path="budgets" element={<UnprefixedBoardRedirect />} />
             </>
           ) : null}
+          <Route path="for-you" element={<UnprefixedBoardRedirect />} />
           <Route path="decisions" element={<UnprefixedBoardRedirect />} />
           <Route path="u/:userSlug" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio" element={<UnprefixedBoardRedirect />} />
@@ -975,6 +982,7 @@ export function App() {
   return (
     <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
+      <NotificationLinks />
       <TranscriptEntryFocusProvider pathname={pathname} openedWithShortcut={transcriptKeyboardOpen}>
         <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
       </TranscriptEntryFocusProvider>
