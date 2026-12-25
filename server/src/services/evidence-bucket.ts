@@ -1,0 +1,207 @@
+import { readFileSync, statSync } from "node:fs";
+import nodePath from "node:path";
+import type { Readable } from "node:stream";
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  ListObjectVersionsCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
+import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
+import { logger } from "../middleware/logger.js";
+
+// Evidence bucket mirror: when <instance>/secrets/evidence-bucket.json (or
+// PAPERCLIP_EVIDENCE_BUCKET_CONFIG) names an S3-compatible bucket such as
+// DigitalOcean Spaces, every new issue attachment is also copied there, and
+// evidence links serve from the bucket first. Paperclip's own storage is
+// unchanged. The file holds the credentials, so it lives with the other
+// server secrets and is re-read when it changes.
+//
+// This module owns every call to that bucket: copy, read and delete.
+type Target = { client: EvidenceBucketClient; bucket: string; prefix: string };
+export type EvidenceBucketClient = Pick<S3Client, "send">;
+
+export type EvidenceBucket = {
+  isConfigured(): boolean;
+  put(objectKey: string, body: Buffer, contentType: string): Promise<boolean>;
+  open(objectKey: string, range?: { start: number; end: number }): Promise<
+    { stream: Readable; contentType?: string; contentLength?: number } | null
+  >;
+  /** Removes the copy and every older version. Throws if the copy cannot be proven gone. */
+  deleteAllVersions(objectKey: string, signal?: AbortSignal): Promise<void>;
+};
+
+export function evidenceBucketConfigPath(): string {
+  return process.env.PAPERCLIP_EVIDENCE_BUCKET_CONFIG?.trim()
+    || nodePath.join(nodePath.dirname(resolveDefaultSecretsKeyFilePath()), "evidence-bucket.json");
+}
+
+export function createEvidenceBucket(options: {
+  configPath?: () => string;
+  /** Tests inject a fake client; production builds one from the config file. */
+  clientFactory?: (config: { endpoint: string; region: string; forcePathStyle: boolean; accessKeyId: string; secretAccessKey: string }) => EvidenceBucketClient;
+} = {}): EvidenceBucket {
+  const configPath = options.configPath ?? evidenceBucketConfigPath;
+  const makeClient = options.clientFactory ?? ((c) => new S3Client({
+    endpoint: c.endpoint,
+    region: c.region,
+    forcePathStyle: c.forcePathStyle,
+    credentials: { accessKeyId: c.accessKeyId, secretAccessKey: c.secretAccessKey },
+    requestChecksumCalculation: "WHEN_REQUIRED",
+  }));
+  let cache: { file: string; mtimeMs: number; target: Target | null } | null = null;
+
+  function target() {
+    const file = configPath();
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(file).mtimeMs;
+    } catch {
+      cache = null;
+      return null;
+    }
+    if (cache && cache.file === file && cache.mtimeMs === mtimeMs) return cache.target;
+    let result: NonNullable<typeof cache>["target"] = null;
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      const text = (key: string) => (typeof raw[key] === "string" ? (raw[key] as string).trim() : "");
+      const endpoint = text("endpoint");
+      const name = text("bucket");
+      const accessKeyId = text("accessKeyId");
+      const secretAccessKey = text("secretAccessKey");
+      if (endpoint && name && accessKeyId && secretAccessKey) {
+        const prefix = text("prefix").replace(/^\/+/, "");
+        result = {
+          bucket: name,
+          prefix: prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix,
+          client: makeClient({
+            endpoint,
+            region: text("region") || "us-east-1",
+            forcePathStyle: raw.forcePathStyle === true,
+            accessKeyId,
+            secretAccessKey,
+          }),
+        };
+      } else {
+        logger.warn({ file }, "evidence bucket config is incomplete; evidence is not mirrored");
+      }
+    } catch (err) {
+      logger.warn(
+        { file, reason: err instanceof Error ? err.message : String(err) },
+        "evidence bucket config is unreadable; evidence is not mirrored",
+      );
+    }
+    cache = { file, mtimeMs, target: result };
+    return result;
+  }
+
+  return {
+    isConfigured: () => target() !== null,
+
+    async put(objectKey, body, contentType) {
+      const t = target();
+      if (!t) return false;
+      try {
+        await t.client.send(new PutObjectCommand({
+          Bucket: t.bucket,
+          Key: `${t.prefix}${objectKey}`,
+          Body: body,
+          ContentType: contentType,
+        }));
+        return true;
+      } catch (err) {
+        logger.warn(
+          { objectKey, reason: err instanceof Error ? err.message : String(err) },
+          "failed to mirror evidence to the bucket",
+        );
+        return false;
+      }
+    },
+
+    async open(objectKey, range) {
+      const source = target();
+      if (!source) return null;
+      try {
+        const result = await source.client.send(new GetObjectCommand({
+          Bucket: source.bucket,
+          Key: `${source.prefix}${objectKey}`,
+          ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}),
+        }));
+        if (!result.Body) return null;
+        return {
+          stream: result.Body as Readable,
+          contentType: result.ContentType,
+          contentLength: result.ContentLength,
+        };
+      } catch (err) {
+        const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+        if (status !== 404) {
+          logger.warn(
+            { objectKey, reason: err instanceof Error ? err.message : String(err) },
+            "evidence bucket read failed; serving from Paperclip storage",
+          );
+        }
+        return null;
+      }
+    },
+
+    async deleteAllVersions(objectKey, signal) {
+      const t = target();
+      if (!t) throw new Error("evidence_bucket_not_configured");
+      const Key = `${t.prefix}${objectKey}`;
+      const abortSignal = signal;
+      // Versions and delete markers of exactly this key (the prefix listing also returns longer keys).
+      const listExact = async () => {
+        const found: string[] = [];
+        let keyMarker: string | undefined;
+        let versionMarker: string | undefined;
+        for (;;) {
+          signal?.throwIfAborted();
+          const page = await t.client.send(new ListObjectVersionsCommand({
+            Bucket: t.bucket,
+            Prefix: Key,
+            KeyMarker: keyMarker,
+            VersionIdMarker: versionMarker,
+          }), { abortSignal });
+          for (const v of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
+            if (v.Key === Key && v.VersionId) found.push(v.VersionId);
+          }
+          if (!page.IsTruncated) return found;
+          keyMarker = page.NextKeyMarker;
+          versionMarker = page.NextVersionIdMarker;
+        }
+      };
+      for (const VersionId of await listExact()) {
+        signal?.throwIfAborted();
+        await t.client.send(new DeleteObjectCommand({ Bucket: t.bucket, Key, VersionId }), { abortSignal });
+      }
+      // Unversioned buckets list their object as version "null", so no plain delete is
+      // needed; on a versioned bucket a plain delete would only add a new delete marker.
+      if ((await listExact()).length > 0) throw new Error("evidence_bucket_versions_still_present");
+    },
+  };
+}
+
+let shared: EvidenceBucket | null = null;
+export function getEvidenceBucket(): EvidenceBucket {
+  return (shared ??= createEvidenceBucket());
+}
+
+/**
+ * Copies an attachment to the bucket, then checks that the attachment still exists.
+ * A delete that finished while the copy was uploading ran its bucket step before the
+ * copy landed, so the copy that just arrived is removed here instead of being left behind.
+ */
+export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
+  objectKey: string;
+  body: Buffer;
+  contentType: string;
+  isStillAttached: () => Promise<boolean>;
+  /** The copy could not be removed; the caller queues it for retry. */
+  onRemovalFailed: (error: unknown) => Promise<void>;
+}): Promise<void> {
+  if (!(await bucket.put(input.objectKey, input.body, input.contentType))) return;
+  if (await input.isStillAttached()) return;
+  await bucket.deleteAllVersions(input.objectKey).catch(input.onRemovalFailed);
+}

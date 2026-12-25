@@ -1,4 +1,5 @@
 import { chatEndpointServesAgentSql } from "./chat-channels/customer-agent.js";
+import { queueEvidenceMirrorDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { ordinaryChatConversation } from "./owner-card-push.js";
 import { prepareSourceReviewHandoff } from "./source-review-handoff.js";
 import type { NativeSourceReviewOwner } from "./workspace-source-inspection.js";
@@ -16601,6 +16602,9 @@ export function issueService(db: Db) {
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         await tx.delete(issueAttachments).where(eq(issueAttachments.id, id));
         await tx.delete(assets).where(eq(assets.id, existing.assetId));
+        // The evidence-bucket copy goes through the retry queue in the same transaction:
+        // the attachment is gone only if its bucket delete is guaranteed to be attempted.
+        await queueEvidenceMirrorDeletion(tx, existing.companyId, [existing.objectKey]);
         if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
           && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
           && options.mcpCleanup.objectKey === existing.objectKey) {
