@@ -32,7 +32,10 @@ export type EvidenceBucket = {
    * "none" (never configured, so no copy was ever made).
    */
   deletionTarget(): { kind: "none" } | { kind: "unknown" } | { kind: "known"; destination: EvidenceDestination };
-  put(objectKey: string, body: Buffer, contentType: string): Promise<boolean>;
+  /** The destination a new copy would be written to, or null when no bucket is configured. */
+  destination(): EvidenceDestination | null;
+  /** Fails (false) if the config no longer points at `expected`, so a recorded destination is always the real one. */
+  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination): Promise<boolean>;
   open(objectKey: string, range?: { start: number; end: number }): Promise<
     { stream: Readable; contentType?: string; contentLength?: number } | null
   >;
@@ -120,9 +123,15 @@ export function createEvidenceBucket(options: {
       return configFileExists ? { kind: "unknown" } : { kind: "none" };
     },
 
-    async put(objectKey, body, contentType) {
+    destination() {
+      const t = target();
+      return t ? { endpoint: t.endpoint, bucket: t.bucket, prefix: t.prefix } : null;
+    },
+
+    async put(objectKey, body, contentType, expected) {
       const t = target();
       if (!t) return false;
+      if (expected && (expected.endpoint !== t.endpoint || expected.bucket !== t.bucket || expected.prefix !== t.prefix)) return false;
       try {
         await t.client.send(new PutObjectCommand({
           Bucket: t.bucket,
@@ -214,29 +223,25 @@ export function getEvidenceBucket(): EvidenceBucket {
 }
 
 /**
- * Copies an attachment to the bucket, then checks that the attachment still exists.
- * A delete that finished while the copy was uploading ran its bucket step before the
- * copy landed, so the copy that just arrived is removed here instead of being left behind.
+ * Copies an attachment to the bucket. A durable record of the copy and its destination is
+ * written BEFORE the upload, so a delete that races the upload (or a crash, or a database
+ * outage afterwards) can always find the copy and remove it where it was made. If the
+ * record cannot be written, nothing is uploaded.
  */
 export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   objectKey: string;
   body: Buffer;
   contentType: string;
-  isStillAttached: () => Promise<boolean>;
-  /** The copy could not be removed; the caller queues it for retry. */
-  onRemovalFailed: (error: unknown) => Promise<void>;
-  /** The attachment lookup failed; the caller records a durable check that removes the copy only if no attachment owns it. */
-  onLookupFailed: (error: unknown) => Promise<void>;
+  registerCopy: (destination: EvidenceDestination) => Promise<void>;
+  /** Best effort: settles the record as a live copy. The reconciler does it otherwise. */
+  markPresent: () => Promise<void>;
 }): Promise<void> {
-  if (!(await bucket.put(input.objectKey, input.body, input.contentType))) return;
-  let attached: boolean;
-  try {
-    attached = await input.isStillAttached();
-  } catch (error) {
-    // Cannot tell whether it was deleted: hand it to the durable reconciliation.
-    await input.onLookupFailed(error);
-    return;
-  }
-  if (attached) return;
-  await bucket.deleteAllVersions(input.objectKey).catch(input.onRemovalFailed);
+  const destination = bucket.destination();
+  if (!destination) return;
+  await input.registerCopy(destination);
+  if (!(await bucket.put(input.objectKey, input.body, input.contentType, destination))) return;
+  await input.markPresent().catch((err: unknown) => {
+    logger.warn({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
+      "could not mark the evidence copy present; the reconciler will");
+  });
 }

@@ -11,6 +11,7 @@ const mockIssueService = vi.hoisted(() => ({
   getAttachmentById: vi.fn(),
   removeAttachment: vi.fn(),
 }));
+const mockMcpCleanup = vi.hoisted(() => ({ confirm: vi.fn(async () => null) }));
 const mockCompanyService = vi.hoisted(() => ({
   getById: vi.fn(),
 }));
@@ -31,6 +32,11 @@ const mockAccessService = vi.hoisted(() => ({
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 
 function registerRouteMocks() {
+  vi.doMock("../services/public-mcp/upload-cleanup.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../services/public-mcp/upload-cleanup.js")>()),
+    confirmMcpAttachmentCleanup: mockMcpCleanup.confirm,
+  }));
+
   vi.doMock("@paperclipai/shared/telemetry", () => ({
     trackAgentTaskCompleted: vi.fn(),
     trackErrorHandlerCrash: vi.fn(),
@@ -231,6 +237,7 @@ describe("issue attachment routes", () => {
     vi.doUnmock("../services/index.js");
     vi.doUnmock("../services/activity-log.js");
     vi.doUnmock("../routes/issues.js");
+    vi.doUnmock("../services/public-mcp/upload-cleanup.js");
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerRouteMocks();
@@ -239,6 +246,7 @@ describe("issue attachment routes", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockMcpCleanup.confirm.mockResolvedValue(null);
     mockAccessService.decide.mockResolvedValue({
       allowed: true,
       explanation: "Allowed by test mock",
@@ -334,6 +342,19 @@ describe("issue attachment routes", () => {
       "attachment-1",
       expect.objectContaining({ primaryDeleteFailed: true }),
     );
+  });
+
+  it("keeps cleanup pending when delete resolves but the MCP confirmation says the object is still there", async () => {
+    const storage = createStorageService();
+    mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment("text/plain", "mcp.txt"));
+    mockIssueService.removeAttachment.mockResolvedValue({ id: "attachment-1", companyId: "company-1", issueId: "11111111-1111-4111-8111-111111111111" });
+    mockMcpCleanup.confirm.mockRejectedValue(new Error("MCP attachment storage cleanup could not be confirmed"));
+
+    const res = await request(await createApp(storage)).delete("/api/attachments/attachment-1");
+
+    expect(storage.deleteObject).toHaveBeenCalledWith("company-1", expect.any(String), { allVersions: true });
+    expect(res.body).toMatchObject({ ok: true, storageCleanup: "pending" });
+    expect(mockIssueService.removeAttachment).toHaveBeenCalledWith("attachment-1", expect.objectContaining({ primaryDeleteFailed: true }));
   });
 
   it("reports verified storage cleanup when Paperclip's own copy is deleted", async () => {

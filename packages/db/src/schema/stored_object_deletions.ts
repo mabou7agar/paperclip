@@ -5,7 +5,7 @@ export const storedObjectDeletions = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull(),
-    kind: text("kind").$type<"run_log" | "asset" | "evidence_mirror" | "evidence_mirror_check">().notNull(),
+    kind: text("kind").$type<"run_log" | "asset" | "evidence_mirror">().notNull(),
     logStore: text("log_store"),
     objectKey: text("object_key").notNull(),
     attempts: integer("attempts").notNull().default(0),

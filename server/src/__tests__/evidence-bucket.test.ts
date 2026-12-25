@@ -94,50 +94,47 @@ describe("evidence bucket", () => {
     await expect(bucket.deleteAllVersions("co/file")).rejects.toThrow("evidence_bucket_not_configured");
   });
 
-  it("removes a copy that lands after its attachment was deleted (upload race)", async () => {
+  it("records the copy and its destination before uploading, and settles it afterwards", async () => {
     const fake = fakeVersionedBucket();
-    const bucket = make(fake);
-    let attached = true;
-    await mirrorEvidenceCopy(bucket, {
-      objectKey: "co/raced", body: Buffer.from("x"), contentType: "text/plain",
-      // The attachment is deleted while the upload is in flight.
-      isStillAttached: async () => { attached = false; return attached; },
-      onRemovalFailed: async () => { throw new Error("should not be needed"); },
-      onLookupFailed: async () => { throw new Error("should not be needed"); },
+    const order: string[] = [];
+    await mirrorEvidenceCopy(make(fake), {
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      registerCopy: async (d) => { order.push(`register:${d.prefix}:${fake.entries.length}`); },
+      markPresent: async () => { order.push(`present:${fake.entries.length}`); },
     });
+    expect(order).toEqual(["register:ev/:0", "present:1"]);
+  });
+
+  it("uploads nothing when the record cannot be written (database down)", async () => {
+    const fake = fakeVersionedBucket();
+    await expect(mirrorEvidenceCopy(make(fake), {
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      registerCopy: async () => { throw new Error("db down"); },
+      markPresent: async () => undefined,
+    })).rejects.toThrow("db down");
     expect(fake.entries).toEqual([]);
   });
 
-  it("keeps the copy when the attachment still exists, and queues a retry if removal fails", async () => {
-    const kept = fakeVersionedBucket();
-    await mirrorEvidenceCopy(make(kept), {
-      objectKey: "co/kept", body: Buffer.from("x"), contentType: "text/plain",
-      isStillAttached: async () => true, onRemovalFailed: async () => { throw new Error("no"); },
-      onLookupFailed: async () => { throw new Error("no"); },
-    });
-    expect(kept.entries).toHaveLength(1);
-
-    const denied = fakeVersionedBucket({ failDeletes: true });
-    const retries: unknown[] = [];
-    await mirrorEvidenceCopy(make(denied), {
-      objectKey: "co/denied", body: Buffer.from("x"), contentType: "text/plain",
-      isStillAttached: async () => false, onRemovalFailed: async (e) => { retries.push(e); },
-      onLookupFailed: async () => { throw new Error("no"); },
-    });
-    expect(retries).toHaveLength(1);
+  it("does not upload to a destination other than the one recorded", async () => {
+    const fake = fakeVersionedBucket();
+    const bucket = make(fake);
+    const recorded = bucket.destination()!;
+    fs.writeFileSync(configPath, JSON.stringify({
+      endpoint: "https://fake.invalid", bucket: "test-bucket", prefix: "changed", accessKeyId: "a", secretAccessKey: "b",
+    }));
+    fs.utimesSync(configPath, new Date(), new Date(Date.now() + 5000));
+    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain", recorded)).toBe(false);
+    expect(fake.entries).toEqual([]);
   });
 
-  it("keeps the copy and records a durable check when the attachment lookup fails", async () => {
+  it("tolerates a failed settle: the reconciler closes the record later", async () => {
     const fake = fakeVersionedBucket();
-    const checks: unknown[] = [];
     await mirrorEvidenceCopy(make(fake), {
-      objectKey: "co/unknown", body: Buffer.from("x"), contentType: "text/plain",
-      isStillAttached: async () => { throw new Error("db down"); },
-      onRemovalFailed: async () => { throw new Error("no"); },
-      onLookupFailed: async (e) => { checks.push(e); },
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      registerCopy: async () => undefined,
+      markPresent: async () => { throw new Error("db down"); },
     });
-    expect(checks).toHaveLength(1);
-    expect(fake.entries).toHaveLength(1); // not deleted blindly: it may belong to a live attachment
+    expect(fake.entries).toHaveLength(1);
   });
 
   it("deletes at the destination the copy was made in after the config prefix changes", async () => {

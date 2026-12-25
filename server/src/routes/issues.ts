@@ -368,7 +368,7 @@ import type {
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
 import { getEvidenceBucket, mirrorEvidenceCopy } from "../services/evidence-bucket.js";
-import { queueEvidenceMirrorDeletion } from "../services/tool-access/connections/stored-object-deletion.js";
+import { markEvidenceMirrorPresent, registerEvidenceMirrorCopy } from "../services/tool-access/connections/stored-object-deletion.js";
 import {
   badRequest,
   conflict,
@@ -5120,17 +5120,8 @@ export function issueRoutes(
       objectKey,
       body,
       contentType,
-      isStillAttached: async () => (await svc.getAttachmentById(attachment.id)) !== null,
-      onRemovalFailed: async (err) => {
-        logger.error({ objectKey, reason: err instanceof Error ? err.message : String(err) },
-          "attachment was deleted during upload and its evidence-bucket copy could not be removed; queued for retry");
-        await queueEvidenceMirrorDeletion(db, attachment.companyId, [objectKey]);
-      },
-      onLookupFailed: async (err) => {
-        logger.error({ objectKey, reason: err instanceof Error ? err.message : String(err) },
-          "could not tell whether an attachment was deleted during upload; queued a check of its evidence-bucket copy");
-        await queueEvidenceMirrorDeletion(db, attachment.companyId, [objectKey], { kind: "evidence_mirror_check" });
-      },
+      registerCopy: (destination) => registerEvidenceMirrorCopy(db, attachment.companyId, objectKey, destination),
+      markPresent: () => markEvidenceMirrorPresent(db, attachment.companyId, objectKey),
     }).catch((err: unknown) => {
       logger.warn({ objectKey, reason: err instanceof Error ? err.message : String(err) }, "evidence mirror upload failed");
     });
@@ -23293,16 +23284,14 @@ export function issueRoutes(
       return;
 
     let mcpCleanup: McpAttachmentCleanup | null = null;
+    // Any doubt keeps the cleanup pending: a failed delete, a failed confirmation, or an
+    // MCP object that is still there all queue Paperclip's own copy for retry.
     let primaryDeleteFailed = false;
     try {
-      try {
-        await storage.deleteObject(attachment.companyId, attachment.objectKey);
-      } catch (err) {
-        primaryDeleteFailed = true;
-        throw err;
-      }
+      await storage.deleteObject(attachment.companyId, attachment.objectKey, { allVersions: true });
       mcpCleanup = await confirmMcpAttachmentCleanup(db, storage, attachment);
     } catch (err) {
+      primaryDeleteFailed = true;
       logger.warn(
         { err, attachmentId },
         "storage delete failed while removing attachment",
