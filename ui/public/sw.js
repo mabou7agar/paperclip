@@ -204,13 +204,15 @@ async function showPushMessage(message) {
   const text = (value) => (typeof value === "string" && value ? value : undefined);
   // iOS stops delivering to an app that receives a push without showing
   // something, so every push shows a notification, even one that cannot be read.
+  // Close answered cards first: reading the list right after showing one makes
+  // Chromium drop the new notification.
+  await closeNotifications(message.close).catch(() => {});
   await self.registration.showNotification(text(message.title) ?? "Paperclip needs you", {
     body: text(message.body) ?? "Open Paperclip to see what is waiting.",
     tag: text(message.tag),
     icon: "/android-chrome-192x192.png",
     data: { path: notificationPath(message.url), receivedAt: Date.now() },
   });
-  await closeNotifications(message.close).catch(() => {});
   if (Number.isInteger(message.badge) && message.badge >= 0) {
     await self.navigator?.setAppBadge?.(message.badge)?.catch(() => {});
   }

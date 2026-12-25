@@ -16,9 +16,9 @@ export function opensOnForYou(
 // --- Waiting cards ---------------------------------------------------------
 
 /** One short sentence: what is stuck and what the person should do about it. */
-export function waitingGuidance(item: AttentionItem): string {
+export function waitingGuidance(item: AttentionItem, owned = true): string {
   const task = attentionTaskRef(item)?.identifier;
-  const stopped = task ? `${task} is waiting for you.` : "An agent is waiting for you.";
+  const stopped = `${task ?? "An agent"} is waiting for ${owned ? "you" : "an answer"}.`;
   switch (item.sourceKind) {
     case "issue_thread_interaction":
       switch (item.subject.metadata?.kind) {

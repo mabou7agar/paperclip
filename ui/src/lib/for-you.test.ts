@@ -26,6 +26,7 @@ describe("For you", () => {
   it("says what is stuck and what to do", () => {
     expect(waitingGuidance(item({}))).toBe("PAP-7 is waiting for you. Answer the question to let it continue.");
     expect(waitingGuidance(item({ sourceKind: "approval", relatedIssue: null }))).toBe("An agent is waiting for you. Approve it, or reject it.");
+    expect(waitingGuidance(item({}), false)).toBe("PAP-7 is waiting for an answer. Answer the question to let it continue.");
   });
   it("reads links from notifications strictly", () => {
     expect(parseCardParam("approval:1:2")).toEqual({ sourceKind: "approval", sourceId: "1:2" });

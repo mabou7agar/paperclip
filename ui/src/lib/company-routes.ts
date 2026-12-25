@@ -8,6 +8,7 @@ const BOARD_ROUTE_ROOTS = new Set([
   "org",
   "agents",
   "chats",
+  "channel-chats",
   "apps",
   "projects",
   "workspaces",

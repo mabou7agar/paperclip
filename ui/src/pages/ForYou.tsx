@@ -116,7 +116,8 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
   const toggle = useCallback((item: AttentionItem) => {
     setExpandedId((previous) => previous === item.id ? null : item.id);
   }, []);
-  const firstInlineId = waiting.find(isInlineResolvable)?.id ?? null;
+  // Your own cards come first, so wait for them before opening one.
+  const firstInlineId = mineFeed ? waiting.find(isInlineResolvable)?.id ?? null : null;
   useEffect(() => {
     const target = cardParam ?? "first";
     if (openedFor === target) return;
@@ -199,14 +200,13 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
       onClaim={owned ? undefined : handleClaim}
       claiming={claimingId === item.id}
       evidence={attentionObligationEvidence(group.folded, item)}
-      guidance={waitingGuidance(item)}
+      guidance={waitingGuidance(item, owned)}
       onAskAbout={askAbout}
     />
   );
 
   return (
-    // Large touch targets for the shared card controls, which are denser elsewhere.
-    <div className="mx-auto w-full max-w-3xl space-y-8 pb-8 max-md:[&_[data-attention-row]_[data-slot=button]]:min-h-11">
+    <div data-touch-cards className="mx-auto w-full max-w-3xl space-y-8 pb-8">
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold text-foreground">For you</h1>
         <NotificationSettingsLink />

@@ -71,14 +71,15 @@ describe("service worker push", () => {
     expect(w.setAppBadge).not.toHaveBeenCalled();
   });
 
-  it("closes the notices of answered cards, only after showing the new one", async () => {
+  it("closes the notices of answered cards before showing the new one", async () => {
     const answered = { tag: "card:a:old", close: vi.fn() };
     const other = { tag: "card:a:other", close: vi.fn() };
     const w = worker({ shown: [answered, other] });
     await w.push({ title: "New", close: ["card:a:old", 4, ""] });
     expect(answered.close).toHaveBeenCalledOnce();
     expect(other.close).not.toHaveBeenCalled();
-    expect(w.showNotification.mock.invocationCallOrder[0]).toBeLessThan(answered.close.mock.invocationCallOrder[0]!);
+    // Chromium drops a notification when the list is read right after showing it.
+    expect(answered.close.mock.invocationCallOrder[0]).toBeLessThan(w.showNotification.mock.invocationCallOrder[0]!);
   });
 });
 

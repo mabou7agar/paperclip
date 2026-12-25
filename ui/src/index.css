@@ -1205,6 +1205,13 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   textarea[data-autosize-title] {
     min-height: 0;
   }
+
+  /* For you is answered with a thumb: its cards keep full-size targets, the
+     small buttons above included. */
+  [data-touch-cards] :is([data-slot="button"], [data-attention-menu] button) {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 /* Keep the nav on the compositor; the composer follows the same easing and

@@ -181,6 +181,8 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   // travels with the feed item; null for every non-interaction source and for a
   // feed built before the metadata existed (PAP-17287).
   const audience = describeAttentionResolverAudience(item);
+  // "Sent to you" adds nothing beside a sentence that says it waits for you.
+  const sentToViewer = item.audience?.kind === "user" && item.audience.userId === currentUserId && !item.audience.transferredByUserId;
   const audienceLineNamesResponders = attentionAudienceLineNamesResponders(item, currentUserId);
   const showOpen = !inline && !!href;
   // An expanded inline row hands its footer to the resolver, which owns the
@@ -356,14 +358,16 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
 
       {/* Why this card is here (PAP-749 plan §1, Rule 4): "Why me?", "For
           @name", or why an ownerless card is yours to answer, with Claim. */}
-      <AttentionAudienceLine
-        item={item}
-        currentUserId={currentUserId}
-        userLabelMap={userLabelMap}
-        onClaim={onClaim}
-        claiming={claiming}
-        className="-mt-2"
-      />
+      {!(guidance && sentToViewer) && (
+        <AttentionAudienceLine
+          item={item}
+          currentUserId={currentUserId}
+          userLabelMap={userLabelMap}
+          onClaim={onClaim}
+          claiming={claiming}
+          className="-mt-2"
+        />
+      )}
 
       {/* One card for each obligation (PAP-749 Rule 11): the task waiting on
           this approval, or the work this failed run blocks. */}

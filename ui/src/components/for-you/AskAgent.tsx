@@ -90,7 +90,7 @@ export function AskAgent({ companyId, userId, agents, subject, focusRequest, onC
             placeholder={agent ? `Ask ${agent.name} anything` : "Ask an agent"}
             enterKeyHint="enter"
           />
-          {send.isError && (
+          {send.error && (
             <p role="alert" className="text-sm text-destructive">Your question was not sent. {describeError(send.error).body}</p>
           )}
           <div className="flex items-center gap-2">

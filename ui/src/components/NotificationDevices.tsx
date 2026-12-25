@@ -33,7 +33,7 @@ export function NotificationDevices({ companyId }: { companyId: string | null })
 
   const explanation = state === "loading" || state === "on" ? null : NOTIFICATION_STATE_TEXT[state];
   const turnOnError = turnOnErrorText(turnOn.error);
-  const testError = test.isError ? describeError(test.error).body
+  const testError = test.error ? describeError(test.error).body
     : test.data?.delivered === false ? TEST_FAILURE_TEXT[test.data.reason] : null;
 
   return (
@@ -98,7 +98,7 @@ export function NotificationDevices({ companyId }: { companyId: string | null })
       <div aria-live="polite" className="text-sm">
         {test.data?.delivered && <p className="text-foreground">Test sent to {test.variables?.deviceLabel}. It should appear in a few seconds.</p>}
         {testError && <p className="text-destructive">{testError}</p>}
-        {remove.isError && <p className="text-destructive">Could not remove the device. {describeError(remove.error).body}</p>}
+        {remove.error && <p className="text-destructive">Could not remove the device. {describeError(remove.error).body}</p>}
       </div>
     </section>
   );

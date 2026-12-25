@@ -453,7 +453,7 @@ function OrganizationIssues({
           <div className="flex min-w-0 items-center gap-2">
             {toolbarContext}
             <Button size="sm" variant="outline" asChild>
-              <Link to="/chats" aria-label="Chats">
+              <Link to="/channel-chats" aria-label="Chats">
                 <MessagesSquare className="h-4 w-4 sm:mr-1" />
                 <span className="hidden sm:inline">Chats</span>
               </Link>
