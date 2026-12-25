@@ -59,11 +59,12 @@ All Telegram inline-keyboard callback payloads use compact opaque `pcq:` tokens 
 
 Cards arrive in the agent's chat, or in the owner's direct message with the bot. Only a linked Paperclip member who may answer the card in Paperclip can answer it in Telegram.
 
+- **One question** with buttons is answered directly: your tap is the answer. For "choose one or more", tick the choices and tap **Submit answer**. With **Other…**, or for a text-only question, your reply is the answer. There is no summary step.
 - **Several questions** stay in one message. Tap an answer to move on. For "choose one or more", tick the choices and tap **Next**. **Back** returns to the question before, and optional questions have **Skip**.
-- **Your own answer:** tap **Write my own answer**, then reply to the card's message. A text-only question needs only the reply. If the answer does not fit the question, the bot says why and you can reply again. Files and text that fills a whole Telegram message (4,096 characters) are not accepted.
-- **Summary:** check all answers and tap **Change** to correct one. Nothing is saved as an answer until you tap the submit button, and then all answers are sent together.
+- **Your own answer** on a step-by-step card: tap **Write my own answer**, then reply to the card's message. If the answer does not fit the question, the bot says why and you can reply again. Files and text that fills a whole Telegram message (4,096 characters) are not accepted.
+- **Summary:** a step-by-step card ends with all your answers. Tap **Change** to correct one. On these cards nothing is saved as an answer until you tap the submit button, and then all answers are sent together.
 - **Reject with a reason:** tap **Reject**, then reply to the bot's message with the reason. Nothing is decided until you send it.
-- **In a group,** the first person to tap answers the card. Others can answer it in Paperclip.
+- **In a group,** the first person to tap a step-by-step card answers it. Others can answer it in Paperclip.
 - **Settled elsewhere:** if the card is answered, cancelled or replaced in Paperclip, the message shows that and its buttons are removed. Buttons also stop working after 7 days.
 
 Every question and approval card also has **Open in Paperclip**. These cards can only be answered there:
@@ -73,7 +74,7 @@ Every question and approval card also has **Open in Paperclip**. These cards can
 - approvals and checklists too long to show whole in one message. The message says it is shortened and has no decision buttons;
 - approvals of a document, such as a plan;
 - item reviews, interactive decision views, and suggested routines, bars, automations and dashboard changes;
-- question cards that do not fit: more than 20 questions, more than 100 choices in one question or 300 in all, or a question too long to read in one message.
+- question cards that do not fit: more than 20 questions, more than 100 choices in one question or 300 in all, or a question or choices too long to show whole in one message. The message says when its text is shortened, and buttons or replies on an older card like this are refused.
 
 ## Code locations
 
