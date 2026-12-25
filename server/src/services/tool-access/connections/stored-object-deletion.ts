@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, lte, sql, type SQL } from "drizzle-orm";
 import { assets, evidenceMirrorCopies, heartbeatRuns, issueAttachments, runnerApiResponseReservations, storedObjectDeletions, type Db } from "@paperclipai/db";
 import { isRunLogStoreType, type RunLogStore } from "../../run-log-store.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
@@ -33,30 +33,75 @@ function parseDestination(raw: unknown): EvidenceDestination | null {
   }
 }
 
-/** Record a copy and its destination before it is uploaded. Throws if it cannot be recorded. */
-export async function registerEvidenceMirrorCopy(db: Pick<Db, "insert">, companyId: string, objectKey: string, destination: EvidenceDestination) {
-  await db.insert(evidenceMirrorCopies).values({ companyId, objectKey, destination })
-    .onConflictDoUpdate({ target: [evidenceMirrorCopies.companyId, evidenceMirrorCopies.objectKey], set: { destination, updatedAt: new Date() } });
+/**
+ * Record a copy and its destination before it is uploaded, under a lock on the attachment's
+ * asset row. Every removal path takes the same lock before it reads the records, so either the
+ * removal sees this record, or this sees the attachment already gone. Returns false (record
+ * nothing, upload nothing) when the attachment no longer exists. Throws if it cannot be recorded.
+ */
+export async function registerEvidenceMirrorCopy(db: Pick<Db, "transaction">, companyId: string, objectKey: string, destination: EvidenceDestination): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [asset] = await tx.select({ id: assets.id }).from(assets)
+      .where(and(eq(assets.companyId, companyId), eq(assets.objectKey, objectKey))).for("update");
+    if (!asset) return false;
+    await tx.insert(evidenceMirrorCopies).values({ companyId, objectKey, destination })
+      .onConflictDoUpdate({
+        target: [evidenceMirrorCopies.companyId, evidenceMirrorCopies.objectKey],
+        set: { destination, state: "uploading", settledAt: null, putOutcome: null, updatedAt: new Date() },
+      });
+    return true;
+  });
 }
 
-/** Settle an uploaded copy as live, unless its attachment was deleted meanwhile (state "deleting"). */
-export async function markEvidenceMirrorPresent(db: Pick<Db, "update">, companyId: string, objectKey: string) {
-  await db.update(evidenceMirrorCopies).set({ state: "present", updatedAt: new Date() })
-    .where(and(eq(evidenceMirrorCopies.companyId, companyId), eq(evidenceMirrorCopies.objectKey, objectKey), eq(evidenceMirrorCopies.state, "uploading")));
+/**
+ * Record how an upload ended, whatever state the record is in (a removal may be waiting on it).
+ * A live record becomes "present". Returns false when the record no longer exists.
+ */
+export async function settleEvidenceMirrorCopy(db: Pick<Db, "update">, companyId: string, objectKey: string, outcome: "landed" | "failed"): Promise<boolean> {
+  const rows = await db.update(evidenceMirrorCopies).set({
+    settledAt: new Date(),
+    putOutcome: outcome,
+    state: sql`case when ${evidenceMirrorCopies.state} = 'uploading' then 'present' else ${evidenceMirrorCopies.state} end`,
+    updatedAt: new Date(),
+  }).where(and(eq(evidenceMirrorCopies.companyId, companyId), eq(evidenceMirrorCopies.objectKey, objectKey)))
+    .returning({ id: evidenceMirrorCopies.id });
+  return rows.length > 0;
+}
+
+/**
+ * An upload settled after its record was dropped: queue a delete at the destination it was made
+ * in, unless an asset owns the key (a live attachment keeps its copy).
+ */
+export async function queueOutlivedEvidenceCopyDeletion(db: Pick<Db, "transaction">, companyId: string, objectKey: string, destination: EvidenceDestination) {
+  await db.transaction(async (tx) => {
+    const [owner] = await tx.select({ id: assets.id }).from(assets)
+      .where(and(eq(assets.companyId, companyId), eq(assets.objectKey, objectKey))).for("update");
+    if (owner) return;
+    await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.toolConnectionContentDeletion);
+    await tx.insert(storedObjectDeletions).values({ companyId, kind: "evidence_mirror", objectKey, logStore: JSON.stringify(destination) });
+  });
+}
+
+/** Lock these companies' asset rows in id order, so every removal path serializes with registration. */
+async function lockAssetKeys(tx: Pick<Db, "select">, where: SQL | undefined): Promise<string[]> {
+  const rows = await tx.select({ key: assets.objectKey }).from(assets).where(where).orderBy(asc(assets.id)).for("update");
+  return rows.map((r) => r.key);
 }
 
 /**
  * Queue removal of the evidence-bucket copies of these attachments (all versions), at the
  * destination recorded when each was uploaded. Attachments mirrored before records existed
  * fall back to the current config; nothing is queued only when no bucket was ever configured.
+ * Callers hold the asset row lock (or have deleted the row) before calling. Returns how many
+ * deletions were queued.
  */
 export async function queueEvidenceMirrorDeletion(
   tx: Pick<Db, "insert" | "select" | "update">,
   companyId: string,
   objectKeys: string[],
   options: { bucket?: Pick<EvidenceBucket, "deletionTarget"> } = {},
-) {
-  if (objectKeys.length === 0) return;
+): Promise<number> {
+  if (objectKeys.length === 0) return 0;
   const records = await tx.select().from(evidenceMirrorCopies)
     .where(and(eq(evidenceMirrorCopies.companyId, companyId), inArray(evidenceMirrorCopies.objectKey, objectKeys)));
   const recorded = new Map(records.map((r) => [r.objectKey, r.destination]));
@@ -66,13 +111,14 @@ export async function queueEvidenceMirrorDeletion(
     if (destination) return [{ companyId, kind: "evidence_mirror" as const, objectKey, logStore: JSON.stringify(destination) }];
     return fallback.skip ? [] : [{ companyId, kind: "evidence_mirror" as const, objectKey, logStore: fallback.logStore }];
   });
-  if (rows.length === 0) return;
+  if (rows.length === 0) return 0;
   await notifyDeliveryWork(tx as Db, DELIVERY_QUEUES.toolConnectionContentDeletion);
   await tx.insert(storedObjectDeletions).values(rows);
   if (records.length > 0) {
     await tx.update(evidenceMirrorCopies).set({ state: "deleting", updatedAt: new Date() })
       .where(and(eq(evidenceMirrorCopies.companyId, companyId), inArray(evidenceMirrorCopies.objectKey, records.map((r) => r.objectKey))));
   }
+  return rows.length;
 }
 
 /** Queue Paperclip's own storage copy again after an inline delete failed. */
@@ -81,18 +127,23 @@ export async function queuePrimaryObjectDeletion(tx: Pick<Db, "insert">, company
 }
 
 export async function requestIssueAttachmentObjectDeletion(tx: Db, input: { companyId: string; issueId: string }) {
+  // Lock the issue's asset rows (id order) before reading any mirror record.
+  const keys = await lockAssetKeys(tx, and(
+    eq(assets.companyId, input.companyId),
+    inArray(assets.id, tx.select({ id: issueAttachments.assetId }).from(issueAttachments)
+      .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, input.issueId)))),
+  ));
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key)
     select asset.company_id, 'asset', asset.object_key from ${assets} asset
       join issue_attachments link on link.asset_id = asset.id
       where link.company_id = ${input.companyId} and link.issue_id = ${input.issueId} and asset.company_id = ${input.companyId}`);
-  const keys = await tx.select({ key: assets.objectKey }).from(assets)
-    .innerJoin(issueAttachments, eq(issueAttachments.assetId, assets.id))
-    .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, input.issueId), eq(assets.companyId, input.companyId)));
-  await queueEvidenceMirrorDeletion(tx, input.companyId, keys.map((k) => k.key));
+  await queueEvidenceMirrorDeletion(tx, input.companyId, keys);
 }
 
 export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: string) {
+  // Lock every asset row of the company (id order) before reading any mirror record.
+  const keys = await lockAssetKeys(tx, eq(assets.companyId, companyId));
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, log_store, object_key)
     select company_id, 'run_log', log_store, log_ref from ${heartbeatRuns}
@@ -102,8 +153,7 @@ export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: stri
     union all
     select company_id, 'asset', null, pending_delete_object_key from ${runnerApiResponseReservations}
       where company_id = ${companyId} and pending_delete_object_key is not null`);
-  const keys = await tx.select({ key: assets.objectKey }).from(assets).where(eq(assets.companyId, companyId));
-  await queueEvidenceMirrorDeletion(tx, companyId, keys.map((k) => k.key));
+  await queueEvidenceMirrorDeletion(tx, companyId, keys);
   // Copies with a record but no asset (an upload that raced the deletion).
   const orphans = await tx.select({ key: evidenceMirrorCopies.objectKey }).from(evidenceMirrorCopies)
     .where(and(eq(evidenceMirrorCopies.companyId, companyId), eq(evidenceMirrorCopies.state, "uploading")));
@@ -145,7 +195,8 @@ export function createStoredObjectDeletion(db: Db, deps: {
       const [owner] = await db.select({ id: assets.id }).from(assets)
         .where(and(eq(assets.companyId, record.companyId), eq(assets.objectKey, record.objectKey))).limit(1);
       if (owner) {
-        await markEvidenceMirrorPresent(db, record.companyId, record.objectKey);
+        await db.update(evidenceMirrorCopies).set({ state: "present", updatedAt: new Date() })
+          .where(and(eq(evidenceMirrorCopies.id, record.id), eq(evidenceMirrorCopies.state, "uploading")));
       } else {
         await db.transaction((tx) => queueEvidenceMirrorDeletion(tx as never, record.companyId, [record.objectKey]));
       }
@@ -170,15 +221,20 @@ export function createStoredObjectDeletion(db: Db, deps: {
           if (!store.remove) throw new Error("run_log_removal_unavailable");
           await store.remove({ store: row.logStore, logRef: row.objectKey }, signal);
         } else if (row.kind === "evidence_mirror") {
+          const passStart = new Date();
           await (deps.evidenceBucket ?? getEvidenceBucket)().deleteAllVersions(row.objectKey, signal, parseDestination(row.logStore));
-          // An upload that started before the delete may still land. Repeat the delete once the
-          // upload grace has passed, then drop the record.
+          // A delete only counts once it started after the upload could no longer land:
+          //  - the upload landed: any pass that started after it settled;
+          //  - it failed or was aborted (it may still have landed): a pass a full grace period after;
+          //  - never settled (crash): a pass after the grace period; the upload deadline is below it.
           const [record] = await db.select().from(evidenceMirrorCopies)
             .where(and(eq(evidenceMirrorCopies.companyId, row.companyId), eq(evidenceMirrorCopies.objectKey, row.objectKey))).limit(1);
           if (record) {
-            const settleAt = record.createdAt.getTime() + graceMs;
-            if (Date.now() < settleAt) {
-              await db.update(storedObjectDeletions).set({ notBefore: new Date(settleAt) }).where(eq(storedObjectDeletions.id, row.id));
+            const needsPassAfter = record.settledAt && record.putOutcome === "landed"
+              ? new Date(record.settledAt.getTime() + 1)
+              : new Date((record.settledAt ?? record.createdAt).getTime() + graceMs);
+            if (passStart.getTime() < needsPassAfter.getTime()) {
+              await db.update(storedObjectDeletions).set({ notBefore: needsPassAfter }).where(eq(storedObjectDeletions.id, row.id));
               continue;
             }
             await db.delete(evidenceMirrorCopies).where(eq(evidenceMirrorCopies.id, record.id));

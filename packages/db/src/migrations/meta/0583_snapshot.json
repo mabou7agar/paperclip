@@ -1,5 +1,5 @@
 {
-  "id": "0fc8768f-97fc-4f93-a649-bb6608d831f7",
+  "id": "3011edc6-6acc-4f58-b4f5-67e0657dac45",
   "prevId": "d1d20da6-7904-46b0-a764-96b26dac14ee",
   "version": "7",
   "dialect": "postgresql",
@@ -34653,6 +34653,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'uploading'"
+        },
+        "settled_at": {
+          "name": "settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "put_outcome": {
+          "name": "put_outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",

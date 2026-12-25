@@ -23,6 +23,10 @@ type Target = { client: EvidenceBucketClient; endpoint: string; bucket: string; 
 /** Where a copy was made. Holds no credentials; stored with queued deletions. */
 export type EvidenceDestination = { endpoint: string; bucket: string; prefix: string };
 export type EvidenceBucketClient = Pick<S3Client, "send">;
+export type PutOutcome = "landed" | "failed" | "not_sent";
+
+/** Total time one upload may take, retries included. Must stay well below the cleanup grace (10 minutes). */
+export const EVIDENCE_PUT_DEADLINE_MS = 2 * 60_000;
 
 export type EvidenceBucket = {
   isConfigured(): boolean;
@@ -34,8 +38,12 @@ export type EvidenceBucket = {
   deletionTarget(): { kind: "none" } | { kind: "unknown" } | { kind: "known"; destination: EvidenceDestination };
   /** The destination a new copy would be written to, or null when no bucket is configured. */
   destination(): EvidenceDestination | null;
-  /** Fails (false) if the config no longer points at `expected`, so a recorded destination is always the real one. */
-  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination): Promise<boolean>;
+  /**
+   * Uploads one copy, bounded by a total deadline that covers SDK retries (the request is aborted
+   * when it passes). "not_sent": nothing was sent (no config, or it no longer points at `expected`).
+   * "failed" is ambiguous: the object may still have landed, so cleanup must treat it as possible.
+   */
+  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination): Promise<PutOutcome>;
   open(objectKey: string, range?: { start: number; end: number }): Promise<
     { stream: Readable; contentType?: string; contentLength?: number } | null
   >;
@@ -52,7 +60,9 @@ export function createEvidenceBucket(options: {
   configPath?: () => string;
   /** Tests inject a fake client; production builds one from the config file. */
   clientFactory?: (config: { endpoint: string; region: string; forcePathStyle: boolean; accessKeyId: string; secretAccessKey: string }) => EvidenceBucketClient;
+  putDeadlineMs?: number;
 } = {}): EvidenceBucket {
+  const putDeadlineMs = options.putDeadlineMs ?? EVIDENCE_PUT_DEADLINE_MS;
   const configPath = options.configPath ?? evidenceBucketConfigPath;
   const makeClient = options.clientFactory ?? ((c) => new S3Client({
     endpoint: c.endpoint,
@@ -130,22 +140,36 @@ export function createEvidenceBucket(options: {
 
     async put(objectKey, body, contentType, expected) {
       const t = target();
-      if (!t) return false;
-      if (expected && (expected.endpoint !== t.endpoint || expected.bucket !== t.bucket || expected.prefix !== t.prefix)) return false;
+      if (!t) return "not_sent";
+      if (expected && (expected.endpoint !== t.endpoint || expected.bucket !== t.bucket || expected.prefix !== t.prefix)) return "not_sent";
+      const controller = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
       try {
-        await t.client.send(new PutObjectCommand({
+        // The deadline holds even if the client ignores the abort signal: the race settles the
+        // outcome as "failed" (ambiguous) and cleanup then repeats the delete after a grace period.
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("evidence_bucket_put_deadline"));
+          }, putDeadlineMs);
+        });
+        const send = t.client.send(new PutObjectCommand({
           Bucket: t.bucket,
           Key: `${t.prefix}${objectKey}`,
           Body: body,
           ContentType: contentType,
-        }));
-        return true;
+        }), { abortSignal: controller.signal });
+        send.catch(() => undefined);
+        await Promise.race([send, deadline]);
+        return "landed";
       } catch (err) {
         logger.warn(
           { objectKey, reason: err instanceof Error ? err.message : String(err) },
           "failed to mirror evidence to the bucket",
         );
-        return false;
+        return "failed";
+      } finally {
+        clearTimeout(timer);
       }
     },
 
@@ -224,24 +248,35 @@ export function getEvidenceBucket(): EvidenceBucket {
 
 /**
  * Copies an attachment to the bucket. A durable record of the copy and its destination is
- * written BEFORE the upload, so a delete that races the upload (or a crash, or a database
- * outage afterwards) can always find the copy and remove it where it was made. If the
- * record cannot be written, nothing is uploaded.
+ * written BEFORE the upload, and only while the attachment still exists (registerCopy returns
+ * false otherwise, and nothing is uploaded). The outcome is recorded after the upload, even
+ * if the attachment was deleted meanwhile; if the record is gone by then, `copyOutlivedRecord`
+ * queues a delete at the original destination.
  */
 export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   objectKey: string;
   body: Buffer;
   contentType: string;
-  registerCopy: (destination: EvidenceDestination) => Promise<void>;
-  /** Best effort: settles the record as a live copy. The reconciler does it otherwise. */
-  markPresent: () => Promise<void>;
+  /** Records the copy under a lock on its attachment's asset row. False: the attachment is gone. */
+  registerCopy: (destination: EvidenceDestination) => Promise<boolean>;
+  /** Records how the upload ended. False: no record exists any more. */
+  settleCopy: (outcome: "landed" | "failed") => Promise<boolean>;
+  /** The record was dropped before the upload settled: queue a delete at `destination` unless an asset owns the key. */
+  copyOutlivedRecord: (destination: EvidenceDestination) => Promise<void>;
 }): Promise<void> {
   const destination = bucket.destination();
   if (!destination) return;
-  await input.registerCopy(destination);
-  if (!(await bucket.put(input.objectKey, input.body, input.contentType, destination))) return;
-  await input.markPresent().catch((err: unknown) => {
+  if (!(await input.registerCopy(destination))) return;
+  const outcome = await bucket.put(input.objectKey, input.body, input.contentType, destination);
+  if (outcome === "not_sent") return;
+  let recorded = false;
+  try {
+    recorded = await input.settleCopy(outcome);
+  } catch (err) {
+    // The record stays unsettled; cleanup then waits out the grace period before it closes it.
     logger.warn({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
-      "could not mark the evidence copy present; the reconciler will");
-  });
+      "could not record the evidence upload outcome");
+    return;
+  }
+  if (!recorded) await input.copyOutlivedRecord(destination);
 }

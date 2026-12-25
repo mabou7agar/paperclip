@@ -15,6 +15,9 @@ export const evidenceMirrorCopies = pgTable(
     objectKey: text("object_key").notNull(),
     destination: jsonb("destination").$type<EvidenceMirrorDestination>().notNull(),
     state: text("state").$type<"uploading" | "present" | "deleting">().notNull().default("uploading"),
+    /** When the upload finished (landed, or failed/aborted and so ambiguous). Null while it may still be in flight. */
+    settledAt: timestamp("settled_at", { withTimezone: true }),
+    putOutcome: text("put_outcome").$type<"landed" | "failed">(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

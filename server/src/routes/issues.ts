@@ -368,7 +368,7 @@ import type {
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
 import { getEvidenceBucket, mirrorEvidenceCopy } from "../services/evidence-bucket.js";
-import { markEvidenceMirrorPresent, registerEvidenceMirrorCopy } from "../services/tool-access/connections/stored-object-deletion.js";
+import { queueOutlivedEvidenceCopyDeletion, registerEvidenceMirrorCopy, settleEvidenceMirrorCopy } from "../services/tool-access/connections/stored-object-deletion.js";
 import {
   badRequest,
   conflict,
@@ -5121,7 +5121,8 @@ export function issueRoutes(
       body,
       contentType,
       registerCopy: (destination) => registerEvidenceMirrorCopy(db, attachment.companyId, objectKey, destination),
-      markPresent: () => markEvidenceMirrorPresent(db, attachment.companyId, objectKey),
+      settleCopy: (outcome) => settleEvidenceMirrorCopy(db, attachment.companyId, objectKey, outcome),
+      copyOutlivedRecord: (destination) => queueOutlivedEvidenceCopyDeletion(db, attachment.companyId, objectKey, destination),
     }).catch((err: unknown) => {
       logger.warn({ objectKey, reason: err instanceof Error ? err.message : String(err) }, "evidence mirror upload failed");
     });
@@ -23067,6 +23068,11 @@ export function issueRoutes(
         throw err;
       }
 
+      // Started before activity logging so a logging failure cannot decide whether a copy is recorded.
+      // Best effort and not awaited: a bucket outage never fails an upload, and
+      // evidence links fall back to Paperclip storage for anything not mirrored.
+      mirrorEvidence(attachment, stored.objectKey, file.buffer, stored.contentType);
+
       await logActivity(db, {
         companyId,
         actorType: actor.actorType,
@@ -23104,10 +23110,6 @@ export function issueRoutes(
           },
         });
       }
-
-      // Best effort and not awaited: a bucket outage never fails an upload, and
-      // evidence links fall back to Paperclip storage for anything not mirrored.
-      mirrorEvidence(attachment, stored.objectKey, file.buffer, stored.contentType);
 
       const {
         artifactWorkProductId: _artifactWorkProductId,
@@ -23325,7 +23327,7 @@ export function issueRoutes(
     res.json({
       ok: true,
       storageCleanup: primaryDeleteFailed ? "pending" : "verified",
-      evidenceBucketCleanup: evidenceBucket.deletionTarget().kind === "none" ? "not_applicable" : "pending",
+      evidenceBucketCleanup: removed.evidenceMirrorQueued ? "pending" : "not_applicable",
     });
   });
 

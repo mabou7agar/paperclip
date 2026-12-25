@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEvidenceBucket, mirrorEvidenceCopy, type EvidenceDestination, type EvidenceBucketClient } from "../services/evidence-bucket.js";
 
 // A fake versioned bucket: never talks to the network or the live bucket.
@@ -94,25 +94,42 @@ describe("evidence bucket", () => {
     await expect(bucket.deleteAllVersions("co/file")).rejects.toThrow("evidence_bucket_not_configured");
   });
 
-  it("records the copy and its destination before uploading, and settles it afterwards", async () => {
+  const noop = {
+    settleCopy: async () => true,
+    copyOutlivedRecord: async () => undefined,
+  };
+
+  it("records the copy and its destination before uploading, and the outcome afterwards", async () => {
     const fake = fakeVersionedBucket();
     const order: string[] = [];
     await mirrorEvidenceCopy(make(fake), {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
-      registerCopy: async (d) => { order.push(`register:${d.prefix}:${fake.entries.length}`); },
-      markPresent: async () => { order.push(`present:${fake.entries.length}`); },
+      registerCopy: async (d) => { order.push(`register:${d.prefix}:${fake.entries.length}`); return true; },
+      settleCopy: async (outcome) => { order.push(`${outcome}:${fake.entries.length}`); return true; },
+      copyOutlivedRecord: async () => { order.push("outlived"); },
     });
-    expect(order).toEqual(["register:ev/:0", "present:1"]);
+    expect(order).toEqual(["register:ev/:0", "landed:1"]);
   });
 
   it("uploads nothing when the record cannot be written (database down)", async () => {
     const fake = fakeVersionedBucket();
     await expect(mirrorEvidenceCopy(make(fake), {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      ...noop,
       registerCopy: async () => { throw new Error("db down"); },
-      markPresent: async () => undefined,
     })).rejects.toThrow("db down");
     expect(fake.entries).toEqual([]);
+  });
+
+  it("uploads nothing when the attachment is already gone (registration refused)", async () => {
+    const fake = fakeVersionedBucket();
+    const settle = vi.fn(async () => true);
+    await mirrorEvidenceCopy(make(fake), {
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      ...noop, settleCopy: settle, registerCopy: async () => false,
+    });
+    expect(fake.entries).toEqual([]);
+    expect(settle).not.toHaveBeenCalled();
   });
 
   it("does not upload to a destination other than the one recorded", async () => {
@@ -123,18 +140,49 @@ describe("evidence bucket", () => {
       endpoint: "https://fake.invalid", bucket: "test-bucket", prefix: "changed", accessKeyId: "a", secretAccessKey: "b",
     }));
     fs.utimesSync(configPath, new Date(), new Date(Date.now() + 5000));
-    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain", recorded)).toBe(false);
+    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain", recorded)).toBe("not_sent");
     expect(fake.entries).toEqual([]);
   });
 
-  it("tolerates a failed settle: the reconciler closes the record later", async () => {
+  it("tolerates a failed settle: the record stays unsettled and cleanup waits out the grace", async () => {
     const fake = fakeVersionedBucket();
+    const outlived = vi.fn(async () => undefined);
     await mirrorEvidenceCopy(make(fake), {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
-      registerCopy: async () => undefined,
-      markPresent: async () => { throw new Error("db down"); },
+      registerCopy: async () => true, copyOutlivedRecord: outlived,
+      settleCopy: async () => { throw new Error("db down"); },
     });
     expect(fake.entries).toHaveLength(1);
+    expect(outlived).not.toHaveBeenCalled();
+  });
+
+  it("aborts an upload at its total deadline, even when the client ignores the abort, and reports it as failed", async () => {
+    let signal: AbortSignal | undefined;
+    const hanging = { send: (_c: unknown, opts?: { abortSignal?: AbortSignal }) => { signal = opts?.abortSignal; return new Promise(() => undefined); } } as unknown as EvidenceBucketClient;
+    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => hanging, putDeadlineMs: 30 });
+    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain")).toBe("failed");
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("records a failed upload as failed (the object may still have landed)", async () => {
+    const failing = { send: async () => { throw new Error("socket hang up"); } } as unknown as EvidenceBucketClient;
+    const outcomes: string[] = [];
+    await mirrorEvidenceCopy(createEvidenceBucket({ configPath: () => configPath, clientFactory: () => failing }), {
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      registerCopy: async () => true, copyOutlivedRecord: async () => undefined,
+      settleCopy: async (o) => { outcomes.push(o); return true; },
+    });
+    expect(outcomes).toEqual(["failed"]);
+  });
+
+  it("queues cleanup at the original destination when the upload settles after its record was dropped", async () => {
+    const fake = fakeVersionedBucket();
+    const outlived = vi.fn(async (_d: EvidenceDestination) => undefined);
+    await mirrorEvidenceCopy(make(fake), {
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      registerCopy: async () => true, settleCopy: async () => false, copyOutlivedRecord: outlived,
+    });
+    expect(outlived).toHaveBeenCalledWith({ endpoint: "https://fake.invalid", bucket: "test-bucket", prefix: "ev/" });
   });
 
   it("deletes at the destination the copy was made in after the config prefix changes", async () => {

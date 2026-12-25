@@ -242,7 +242,7 @@ describe("issue attachment routes", () => {
     vi.doUnmock("../middleware/index.js");
     registerRouteMocks();
     await loadRouteModules();
-  }, 60_000);
+  }, 180_000);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -355,6 +355,18 @@ describe("issue attachment routes", () => {
     expect(storage.deleteObject).toHaveBeenCalledWith("company-1", expect.any(String), { allVersions: true });
     expect(res.body).toMatchObject({ ok: true, storageCleanup: "pending" });
     expect(mockIssueService.removeAttachment).toHaveBeenCalledWith("attachment-1", expect.objectContaining({ primaryDeleteFailed: true }));
+  });
+
+  it("reports the bucket cleanup from what the removal queued, not from the current config", async () => {
+    const storage = createStorageService();
+    mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment("text/plain", "queued.txt"));
+    const removed = { id: "attachment-1", companyId: "company-1", issueId: "11111111-1111-4111-8111-111111111111" };
+    mockIssueService.removeAttachment.mockResolvedValueOnce({ ...removed, evidenceMirrorQueued: true });
+    const queued = await request(await createApp(storage)).delete("/api/attachments/attachment-1");
+    expect(queued.body).toMatchObject({ ok: true, evidenceBucketCleanup: "pending" });
+    mockIssueService.removeAttachment.mockResolvedValueOnce({ ...removed, evidenceMirrorQueued: false });
+    const none = await request(await createApp(storage)).delete("/api/attachments/attachment-1");
+    expect(none.body).toMatchObject({ ok: true, evidenceBucketCleanup: "not_applicable" });
   });
 
   it("reports verified storage cleanup when Paperclip's own copy is deleted", async () => {

@@ -4,6 +4,8 @@ CREATE TABLE "evidence_mirror_copies" (
 	"object_key" text NOT NULL,
 	"destination" jsonb NOT NULL,
 	"state" text DEFAULT 'uploading' NOT NULL,
+	"settled_at" timestamp with time zone,
+	"put_outcome" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );

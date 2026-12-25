@@ -16604,7 +16604,7 @@ export function issueService(db: Db) {
         await tx.delete(assets).where(eq(assets.id, existing.assetId));
         // The evidence-bucket copy goes through the retry queue in the same transaction:
         // the attachment is gone only if its bucket delete is guaranteed to be attempted.
-        await queueEvidenceMirrorDeletion(tx, existing.companyId, [existing.objectKey]);
+        const evidenceMirrorQueued = await queueEvidenceMirrorDeletion(tx, existing.companyId, [existing.objectKey]);
         // Paperclip's own copy could not be deleted inline: keep retrying it instead of orphaning it.
         if (options?.primaryDeleteFailed) await queuePrimaryObjectDeletion(tx, existing.companyId, existing.objectKey);
         if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
@@ -16612,7 +16612,7 @@ export function issueService(db: Db) {
           && options.mcpCleanup.objectKey === existing.objectKey) {
           await recordMcpAttachmentCleanup(tx, options.mcpCleanup);
         }
-        return existing;
+        return { ...existing, evidenceMirrorQueued: evidenceMirrorQueued > 0 };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {
