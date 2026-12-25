@@ -16,6 +16,7 @@ import { createDiscordQuestionForms } from "../discord/question-forms.js";
 import { createProviderEffects, type ProviderEffectPayload } from "../provider-effects.js";
 import { createTelegramCallbackNoticeAuthority } from "../telegram/callback-notices.js";
 import type { createTelegramInteractions } from "../telegram/interactions.js";
+import { isTelegramWizardControl } from "../telegram/question-wizard.js";
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
@@ -157,7 +158,7 @@ type InteractionCallbacksOptions = {
 export function createChatInteractionCallbacks(db: Db, options: InteractionCallbacksOptions) {
   const { CAPABILITIES, MAX_ERROR_TEXT, actionThreadMatchesConversation, nonDirectDestinationAllowed, sameTeamsThreadIdentity, ensurePrincipal, endpointRecord, runtimeCallbackRecord, runtimeCallbackEndpoint, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, recordCurrentMicrosoftTeamsRoute, lockTelegramCallbackNoticeAuthority, stageProviderEffect, scheduleProviderEffect, invalidateRuntime, redactError, persistence, questionResponses, scheduleMessageProcessing, processPendingPublications } = options;
   const { handleDiscordFormCorrection, acceptDiscordQuestionForm } = createDiscordQuestionForms(db, { requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, persistence });
-  const { reconcileTerminalConfirmationActions, handleChatConfirmation, registerTerminalConfirmationWork } = createChatConfirmationActions(db, {
+  const { settleTerminalConfirmationAction, reconcileTerminalConfirmationActions, handleChatConfirmation, registerTerminalConfirmationWork } = createChatConfirmationActions(db, {
     heartbeat: options.heartbeat, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications,
     sendTelegramCallbackAlert: options.telegramInteractions?.sendTelegramCallbackAlert,
     get confirmationResolutionPersistBarrier() { return options.confirmationResolutionPersistBarrier; },
@@ -925,7 +926,10 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       ) || payload.card?.selection?.options.some(option => option.actionId === sourceActionId) ||
         payload.card?.selection?.prevActionId === sourceActionId ||
         payload.card?.selection?.nextActionId === sourceActionId ||
-        payload.card?.selection?.multiple && payload.card.selection.actionId === sourceActionId)
+        payload.card?.selection?.multiple && payload.card.selection.actionId === sourceActionId ||
+        // The stored payload is the first step; a later step's button is bound
+        // to this publication by its own ledger row, checked above.
+        event.provider === "telegram" && isTelegramWizardControl(actionBinding))
     ) {
       return deny(safelyKnown);
     }
@@ -2126,5 +2130,5 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     });
     return acceptedResponse();
   }
-  return { handleAction, handleModalSubmit, reconcileTerminalConfirmationActions, registerTerminalConfirmationWork };
+  return { handleAction, handleModalSubmit, settleTerminalConfirmationAction, reconcileTerminalConfirmationActions, registerTerminalConfirmationWork };
 }

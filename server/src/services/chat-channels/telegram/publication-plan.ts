@@ -10,6 +10,7 @@ import {
   nativeTelegramTextQuestion,
   telegramTextQuestionInstructions,
 } from "./interaction-cards.js";
+import { planTelegramQuestionWizard, type TelegramQuestionWizardPlan } from "./question-wizard.js";
 
 export const TELEGRAM_CALLBACK_DATA_LIMIT_BYTES = 64;
 
@@ -37,13 +38,16 @@ export interface TelegramInteractionPublicationPlan {
   readonly textQuestion: AskUserQuestionsQuestion | null;
   readonly inlineSelectionThreshold: number;
   readonly customAnswerActionId: string | null;
+  /** Set for question cards that no single native card can answer. */
+  readonly wizard: TelegramQuestionWizardPlan | null;
+  /** The visible Reject button of a confirmation that needs a reason. */
+  readonly rejectReasonActionId: string | null;
   formatBody: (baseBody: string) => string;
   planPaginationTokens: (
     selectionOptionCount: number,
   ) => { prevActionId: string; nextActionId: string } | null;
   assertActionDataLimits: (actionIds: readonly string[]) => void;
   extraCallbackActions: (input: {
-    inlineSelection: boolean;
     taskUrl: string | null;
   }) => SafeExternalChatCardAction[];
   buildActionRows: (input: {
@@ -55,19 +59,26 @@ export interface TelegramInteractionPublicationPlan {
     expiresAt: string;
     paginationTokens: { prevActionId: string; nextActionId: string } | null;
     multiToggleTokens: string[];
+    /** Opaque id of the ledger action that records a rejection with its reason. */
+    rejectActionId: string | null;
   }) => Array<typeof chatActions.$inferInsert>;
 }
 
 /**
  * Encapsulates Telegram-specific interaction publication planning (reply-based
  * text questions, inline pagination, 64-byte callback_data guard, custom
- * "Other…" prompt actions, and stateful card action rows) so the shared
+ * "Other…" prompt actions, question wizards, rejection reasons, and stateful card action rows) so the shared
  * publication pipeline remains provider-neutral.
  */
 export function planTelegramInteractionPublication(input: {
   interaction: IssueThreadInteraction;
   supportsActions: boolean;
   customQuestion: AskUserQuestionsQuestion | null;
+  /** A one-question card already answers this interaction with buttons. */
+  hasNativeQuestion: boolean;
+  /** The interaction is a confirmation that Telegram may settle once a reason is given. */
+  needsRejectReason: boolean;
+  taskUrl: string | null;
   createActionToken: () => string;
 }): TelegramInteractionPublicationPlan {
   const { interaction, supportsActions, customQuestion, createActionToken } = input;
@@ -77,11 +88,17 @@ export function planTelegramInteractionPublication(input: {
       : null;
   const customAnswerActionId =
     customQuestion && supportsActions ? createActionToken() : null;
+  const wizard = supportsActions && !input.hasNativeQuestion && !textQuestion
+    ? planTelegramQuestionWizard(interaction, input.taskUrl)
+    : null;
+  const rejectReasonActionId = supportsActions && input.needsRejectReason ? createActionToken() : null;
 
   return {
     textQuestion,
     inlineSelectionThreshold: TELEGRAM_UNPAGINATED_MAX_OPTIONS,
     customAnswerActionId,
+    wizard,
+    rejectReasonActionId,
     formatBody: (baseBody) =>
       textQuestion && interaction.kind === "ask_user_questions"
         ? [baseBody, telegramTextQuestionInstructions(interaction, textQuestion)]
@@ -106,7 +123,7 @@ export function planTelegramInteractionPublication(input: {
         throw new Error("Generated Telegram question action exceeds 64 bytes");
       }
     },
-    extraCallbackActions: ({ inlineSelection, taskUrl }) => [
+    extraCallbackActions: ({ taskUrl }) => [
       ...(customAnswerActionId
         ? [
             {
@@ -117,7 +134,7 @@ export function planTelegramInteractionPublication(input: {
             },
           ]
         : []),
-      ...((inlineSelection || customAnswerActionId) && taskUrl
+      ...(taskUrl
         ? [
             {
               type: "link" as const,
@@ -136,8 +153,10 @@ export function planTelegramInteractionPublication(input: {
       expiresAt,
       paginationTokens,
       multiToggleTokens,
-    }) =>
-      buildTelegramInteractionActionRows({
+      rejectActionId,
+    }) => wizard
+      ? wizard.buildActionRows({ companyId, endpointId, conversationId, publicationId, interactionId, expiresAt })
+      : buildTelegramInteractionActionRows({
         companyId,
         endpointId,
         conversationId,
@@ -151,6 +170,9 @@ export function planTelegramInteractionPublication(input: {
             : null,
         multiToggleTokens,
         textQuestionId: textQuestion?.id ?? null,
+        rejectReason: rejectReasonActionId && rejectActionId
+          ? { actionId: rejectReasonActionId, rejectActionId }
+          : null,
       }),
   };
 }

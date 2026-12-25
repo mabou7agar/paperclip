@@ -235,13 +235,22 @@ export function nativeChatCheckbox(interaction: IssueThreadInteraction): Request
  * Confirmations that collect a rejection reason or authorize a credential,
  * connection, or tool side effect stay in Paperclip, where the complete
  * governed review UI and permission checks are available.
+ *
+ * `allowRequiredReason` is for a provider that asks for the reason itself.
+ * Governed reviews (project Git access, quality reviews) that need a reason
+ * still stay in Paperclip.
  */
 export function nativeChatConfirmation(
   interaction: IssueThreadInteraction,
+  options: { allowRequiredReason?: boolean } = {},
 ): RequestConfirmationInteraction | null {
   if (interaction.kind !== "request_confirmation") return null;
   if (
-    interaction.payload.rejectRequiresReason === true ||
+    (interaction.payload.rejectRequiresReason === true && (
+      !options.allowRequiredReason ||
+      interaction.payload.projectGitAuthorization !== undefined ||
+      interaction.payload.qualityReview !== undefined
+    )) ||
     interaction.payload.toolAction !== undefined ||
     interaction.payload.secretProposal !== undefined ||
     interaction.payload.connectionAuthorization !== undefined ||
@@ -284,7 +293,8 @@ async function ownerCardPushBindings(
  * Enqueues one immutable outbox item per live external task binding. A lone
  * closed single-select question receives compact executable buttons. Slack and
  * Teams can also receive an opaque modal opener for safe text and closed
- * single-select forms. Unsupported question shapes stay link-only.
+ * single-select forms. Telegram steps through any other question shape in one
+ * message. Unsupported question shapes stay link-only.
  */
 export async function enqueueIssueInteractionChatPublications(
   db: ChatPublicationDb,
@@ -414,6 +424,10 @@ export async function enqueueIssueInteractionChatPublications(
             interaction,
             supportsActions: endpoint.capabilities.actions === true,
             customQuestion,
+            hasNativeQuestion: interaction.kind === "ask_user_questions" &&
+              Boolean(multipleQuestion ?? customQuestion ?? nativeChatQuestion(interaction, 100)),
+            needsRejectReason: nativeChatConfirmation(interaction, { allowRequiredReason: true })?.payload.rejectRequiresReason === true,
+            taskUrl,
             createActionToken: createChatQuestionOptionActionToken,
           })
         : null;
@@ -459,7 +473,7 @@ export async function enqueueIssueInteractionChatPublications(
       : [];
     const confirmation =
       !requiresBoard && (endpoint.provider === "telegram" || endpoint.provider === "slack" || endpoint.provider === "whatsapp") && endpoint.capabilities.actions === true
-        ? nativeChatConfirmation(interaction) ?? checklist
+        ? nativeChatConfirmation(interaction, { allowRequiredReason: endpoint.provider === "telegram" }) ?? checklist
         : null;
     const confirmationActionTokens = confirmation || suggestions || connectionDecline
       ? (connectionDecline ? ["reject"] as const : ["accept", "reject"] as const).map((decision) => ({
@@ -485,6 +499,7 @@ export async function enqueueIssueInteractionChatPublications(
       ...(telegramPlan.customAnswerActionId
         ? [telegramPlan.customAnswerActionId]
         : []),
+      ...(telegramPlan.rejectReasonActionId ? [telegramPlan.rejectReasonActionId] : []),
       ...(telegramPaginationTokens
         ? [
             telegramPaginationTokens.prevActionId,
@@ -509,12 +524,12 @@ export async function enqueueIssueInteractionChatPublications(
               actionId,
               label: option.label,
             })),
-            ...(telegramPlan?.extraCallbackActions({ inlineSelection, taskUrl }) ?? []),
+            ...(telegramPlan?.extraCallbackActions({ taskUrl }) ?? []),
           ]
         : confirmation || suggestions || connectionDecline
           ? confirmationActionTokens.filter(item => !(checklist || suggestedOptions.length > 1) || item.decision !== "accept").map(({ actionId, decision }) => ({
               type: "callback" as const,
-              actionId,
+              actionId: decision === "reject" ? telegramPlan?.rejectReasonActionId ?? actionId : actionId,
               label:
                 decision === "accept"
                   ? (suggestions ? "Create task" : confirmation!.payload.acceptLabel ?? "Accept")
@@ -542,15 +557,16 @@ export async function enqueueIssueInteractionChatPublications(
             : [];
     if (connectionDecline && taskUrl) actions.unshift({ type: "link", label: "Review connection", url: taskUrl });
     if (suggestions && taskUrl) actions.push({ type: "link", label: "Revise in Paperclip", url: taskUrl });
+    if (telegramPlan && confirmation && taskUrl) actions.push({ type: "link", label: "Open in Paperclip", url: taskUrl });
     // Owner push cards Telegram cannot answer with one tap are sent as one
     // message listing every question and option, with the task link.
-    const ownerFallback = ownerPush && !supportsCallbacks && !confirmation && !formDraft
+    const ownerFallback = ownerPush && !supportsCallbacks && !confirmation && !formDraft && !telegramPlan?.textQuestion
       ? ownerCardFallbackText(interaction, taskUrl)
       : null;
     const text = ownerFallback
       ? [ownerFallback.title, ownerFallback.body].join("\n\n")
       : [presentation.title, presentationBody, taskUrl ? `Open the task in Paperclip to respond: ${taskUrl}` : "Open the task in Paperclip to respond."].join("\n\n");
-    const payload = projectSafeChatPublication({
+    const payload = telegramPlan?.wizard?.payload ?? projectSafeChatPublication({
       classification: "external",
       source: "issue_interaction",
       text,
@@ -703,6 +719,7 @@ export async function enqueueIssueInteractionChatPublications(
           expiresAt,
           paginationTokens: telegramPaginationTokens,
           multiToggleTokens,
+          rejectActionId: confirmationActionTokens.find((item) => item.decision === "reject")?.actionId ?? null,
         });
         if (telegramRows.length) {
           await tx.insert(chatActions).values(telegramRows);

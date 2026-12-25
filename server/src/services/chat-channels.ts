@@ -4078,8 +4078,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     questionResponses,
     scheduleMessageProcessing,
     processPendingPublications,
+    settleConfirmationAction: (actionId) => settleTerminalConfirmationAction(actionId),
   });
-  const { handleAction, handleModalSubmit, reconcileTerminalConfirmationActions, registerTerminalConfirmationWork } = createChatInteractionCallbacks(db, {
+  const { handleAction, handleModalSubmit, settleTerminalConfirmationAction, reconcileTerminalConfirmationActions, registerTerminalConfirmationWork } = createChatInteractionCallbacks(db, {
     withCredentialMutationLease,
     heartbeat: options.heartbeat,
     telegramInteractions,

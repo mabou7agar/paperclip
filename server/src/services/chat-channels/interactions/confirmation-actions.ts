@@ -81,7 +81,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
 
     if (
       (event.provider !== "telegram" && event.provider !== "slack" && event.provider !== "whatsapp") ||
-      !(nativeChatConfirmation(interaction) || (event.provider === "slack" || event.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
+      !(nativeChatConfirmation(interaction, { allowRequiredReason: event.provider === "telegram" }) || (event.provider === "slack" || event.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
     ) {
       return deny(safelyKnown);
     }
@@ -402,7 +402,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
     if (
       !interaction ||
       (interaction.kind !== "request_confirmation" && interaction.kind !== "request_checkbox_confirmation" && interaction.kind !== "suggest_tasks" && interaction.kind !== "connection_intent") ||
-      !(nativeChatConfirmation(interaction) || (endpoint.provider === "slack" || endpoint.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
+      !(nativeChatConfirmation(interaction, { allowRequiredReason: endpoint.provider === "telegram" }) || (endpoint.provider === "slack" || endpoint.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
     ) {
       await db
         .update(chatActions)

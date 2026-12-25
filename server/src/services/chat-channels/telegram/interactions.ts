@@ -20,6 +20,7 @@ import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
+import { isOwnerCardConversation } from "../../owner-card-push.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
 import { logActivity } from "../../activity-log.js";
 import {
@@ -35,12 +36,13 @@ import {
   createTelegramCallbackDedupe,
   telegramCallbackQueryId,
 } from "./callback-dedupe.js";
-import {
-  createTelegramCardState,
-  TelegramCardRenderPersistError,
-  type TelegramCardCallbackUpdate,
-} from "./card-state.js";
+import { createTelegramCardState } from "./card-state.js";
 import { telegramIgnoresInboundMessage } from "./messages.js";
+import { createTelegramQuestionWizardActions } from "./question-wizard-actions.js";
+import {
+  handleTelegramRejectReasonPrompt,
+  handleTelegramRejectReasonReply,
+} from "./reject-reason.js";
 import { handleTelegramCustomAnswerPrompt } from "./reply-prompt.js";
 import {
   defaultSelectionTokens,
@@ -101,6 +103,7 @@ type TelegramInteractionsOptions = {
   questionResponses: Pick<ReturnType<typeof questionResponseDeliveryService>, "deliver">;
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
+  settleConfirmationAction: (actionId: string) => Promise<boolean>;
 };
 
 export function createTelegramInteractions(
@@ -122,13 +125,21 @@ export function createTelegramInteractions(
   } = options;
 
   const { claimCallback } = createTelegramCallbackDedupe(persistence);
-  const {
-    loadConfirmedSelection,
-    isCardCallbackRendered,
-    applyCardCallbackCas,
-    rollbackCardCallback,
-    syncCardMessage,
-  } = createTelegramCardState(persistence);
+  const cardState = createTelegramCardState(persistence);
+  const { loadConfirmedSelection, syncCardMessage } = cardState;
+  const promptDeps = {
+    runtimeFor,
+    requireCurrentExternalActionAuthorization,
+    isExternalActionAuthorizationChange,
+    sendCallbackAlert: sendTelegramCallbackAlert,
+  };
+  const wizardActions = createTelegramQuestionWizardActions(db, {
+    ...promptDeps,
+    cardState,
+    questionResponses,
+    scheduleMessageProcessing,
+    processPendingPublications,
+  });
 
   async function resolveTelegramSelectionValues(input: {
     endpoint: EndpointRow;
@@ -292,108 +303,92 @@ export function createTelegramInteractions(
           return { ...state, selectedActionIds: [...selected] };
         };
 
-        let casResult: TelegramCardCallbackUpdate;
-        try {
-          casResult = await applyCardCallbackCas({
-            companyId: record.endpoint.companyId,
-            endpointId: record.endpoint.id,
-            publicationId: publication.id,
-            callbackId: telegramCallbackQueryId(event),
-            initialState: () => ({
-              page: 0,
-              selectedActionIds: selection.multiple
-                ? defaultSelectionTokens(selection)
-                : undefined,
-            }),
-            apply: (current) => {
-              const nextState: TelegramCardState = {
-                ...current,
-                ...(current.selectedActionIds
-                  ? { selectedActionIds: [...current.selectedActionIds] }
-                  : {}),
-              };
-              if (control === "page_prev") {
-                nextState.page = Math.max(0, current.page - 1);
-              } else if (control === "page_next") {
-                nextState.page = Math.min(pageCount - 1, current.page + 1);
-              } else if (control === "toggle") {
-                return toggleOption(nextState);
-              }
-              return nextState;
-            },
-            revert: control === "toggle" ? toggleOption : undefined,
-          });
-        } catch {
+        const outcome = await cardState.changeCard({
+          companyId: record.endpoint.companyId,
+          endpointId: record.endpoint.id,
+          publicationId: publication.id,
+          callbackId: telegramCallbackQueryId(event),
+          initialState: () => ({
+            page: 0,
+            selectedActionIds: selection.multiple
+              ? defaultSelectionTokens(selection)
+              : undefined,
+          }),
+          apply: (current) => {
+            const nextState: TelegramCardState = {
+              ...current,
+              ...(current.selectedActionIds
+                ? { selectedActionIds: [...current.selectedActionIds] }
+                : {}),
+            };
+            if (control === "page_prev") {
+              nextState.page = Math.max(0, current.page - 1);
+            } else if (control === "page_next") {
+              nextState.page = Math.min(pageCount - 1, current.page + 1);
+            } else if (control === "toggle") {
+              return toggleOption(nextState);
+            }
+            return nextState;
+          },
+          revert: control === "toggle" ? toggleOption : undefined,
+          payload,
+          thread: async () =>
+            (await runtimeFor(record.endpoint)).thread(
+              conversation.externalThreadId,
+            ),
+          messageId: event.event.messageId,
+        });
+        if (
+          outcome.status === "rendered" ||
+          (outcome.status === "failed" && outcome.visible)
+        ) {
+          await callbackClaim.complete();
+        } else {
           await callbackClaim.release();
+        }
+        if (outcome.status !== "rendered") {
           await sendTelegramCallbackAlert(
             record.endpoint,
             event,
-            TELEGRAM_CARD_BUSY_NOTICE,
+            outcome.status === "busy"
+              ? TELEGRAM_CARD_BUSY_NOTICE
+              : TELEGRAM_CARD_EDIT_FAILED_NOTICE,
           );
-          return;
         }
+        return;
+      }
 
-        const updatedCard = telegramPublicationCard(payload, casResult.nextState);
-        if (updatedCard) {
-          const endpointRuntime = await runtimeFor(record.endpoint);
-          const runtimeThread = endpointRuntime.thread(
-            conversation.externalThreadId,
-          );
-          let rolledBack: boolean | null = null;
-          const rollback = async () => {
-            rolledBack = await rollbackCardCallback({
-              companyId: record.endpoint.companyId,
-              endpointId: record.endpoint.id,
-              publicationId: publication.id,
-              update: casResult,
-            });
-          };
-          try {
-            await syncCardMessage({
-              companyId: record.endpoint.companyId,
-              endpointId: record.endpoint.id,
-              publicationId: publication.id,
-              payload,
-              runtimeThread,
-              messageId: event.event.messageId,
-              initialState: casResult.nextState,
-              initialVersion: casResult.writtenVersion,
-              onRenderFailure: rollback,
-            });
-            await callbackClaim.complete();
-          } catch (error) {
-            if (error instanceof TelegramCardRenderPersistError) {
-              await callbackClaim.release();
-              await sendTelegramCallbackAlert(
-                record.endpoint,
-                event,
-                TELEGRAM_CARD_EDIT_FAILED_NOTICE,
-              );
-              return;
-            }
-            if (rolledBack === null) await rollback();
-            const rendered =
-              !rolledBack && casResult.appliedEntry
-                ? await isCardCallbackRendered(
-                    record.endpoint.companyId,
-                    record.endpoint.id,
-                    publication.id,
-                    casResult.appliedEntry,
-                  ).catch(() => false)
-                : false;
-            if (rendered) {
-              await callbackClaim.complete();
-            } else {
-              await callbackClaim.release();
-            }
-            await sendTelegramCallbackAlert(
-              record.endpoint,
-              event,
-              TELEGRAM_CARD_EDIT_FAILED_NOTICE,
-            );
-          }
-        } else {
+      if (control === "wizard") {
+        return await wizardActions.handleWizardTap({
+          endpoint: record.endpoint,
+          event,
+          runtimeContext,
+          actionBinding,
+          conversation,
+          principal,
+          publication,
+          interaction,
+          claim: callbackClaim,
+          deny: () => deny(safelyKnown),
+        });
+      }
+
+      if (control === "reject_reason") {
+        const result = await handleTelegramRejectReasonPrompt(db, promptDeps, {
+          record,
+          event,
+          runtimeContext,
+          conversation,
+          principal,
+          publication,
+          interaction,
+          tokenPayload,
+          deny: () => deny(safelyKnown),
+        });
+        if (result.committed) {
           await callbackClaim.complete();
+        } else {
+          await callbackClaim.release();
         }
         return;
       }
@@ -401,12 +396,7 @@ export function createTelegramInteractions(
       if (control === "custom_answer") {
         const result = await handleTelegramCustomAnswerPrompt(
           db,
-          {
-            runtimeFor,
-            requireCurrentExternalActionAuthorization,
-            isExternalActionAuthorizationChange,
-            sendCallbackAlert: sendTelegramCallbackAlert,
-          },
+          promptDeps,
           {
             record,
             event,
@@ -438,7 +428,8 @@ export function createTelegramInteractions(
 
   /**
    * Intercepts a Telegram reply-to-message directed at an active Q01/Q05/Q06
-   * question card or its "Other…" prompt. Returns true when handled (either
+   * question card, its "Other…" prompt, a question wizard that expects text, or
+   * the prompt for a rejection reason. Returns true when handled (either
    * answered or rejected with a validation error so the user can retry), and
    * false when the message is an ordinary conversation message.
    */
@@ -455,6 +446,57 @@ export function createTelegramInteractions(
     }
     const replyToId = telegramReplyToMessageId(event.message.raw);
     if (!replyToId) return false;
+
+    const resolveReplier = async (conversation: typeof chatConversations.$inferSelect) => {
+      const principal = await ensurePrincipal(
+        endpoint,
+        event.message.author,
+        event.message.raw,
+      );
+      const resource = conversation.resourceId
+        ? await db
+            .select()
+            .from(chatEndpointResources)
+            .where(
+              and(
+                eq(chatEndpointResources.companyId, endpoint.companyId),
+                eq(chatEndpointResources.endpointId, endpoint.id),
+                eq(chatEndpointResources.id, conversation.resourceId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null)
+        : null;
+      const destinationAllowed = conversation.isDirectMessage
+        ? endpoint.allowDirectMessages
+        : nonDirectDestinationAllowed(endpoint, resource);
+      const notify = async (text: string, suffix: string) => {
+        const staged = await db.transaction((tx) =>
+          stageProviderEffect(tx, {
+            endpoint,
+            conversationId: conversation.id,
+            principalId: principal.principal.id,
+            providerActionId: `provider_effect:telegram_reply_notice:${event.message.id}:${suffix}`,
+            payload: {
+              version: 1,
+              effect: "thread_message",
+              authorizationMode: "safe_notice",
+              threadId: event.thread.id,
+              userId: event.message.author.userId,
+              text,
+              settleDelivery: false,
+            },
+            runtimeContext,
+          }),
+        );
+        if (staged) scheduleProviderEffect(staged.id, event.thread);
+      };
+      return {
+        principal: { ...principal, userId: principal.linkedDenied ? null : principal.userId },
+        /** A person, writing in a chat this endpoint may use. */
+        allowed: destinationAllowed && principal.principal.kind === "user" && !principal.principal.isBot,
+        notify,
+      };
+    };
 
     // Recognize Telegram webhook/polling retries of a reply message that
     // already resolved a question via an O(1) unique-index point lookup so
@@ -518,6 +560,7 @@ export function createTelegramInteractions(
         .select({
           conversation: chatConversations,
           payload: chatActions.payload,
+          status: chatActions.status,
         })
         .from(chatActions)
         .innerJoin(
@@ -533,15 +576,47 @@ export function createTelegramInteractions(
             eq(chatActions.companyId, endpoint.companyId),
             eq(chatActions.endpointId, endpoint.id),
             eq(chatActions.providerActionId, `telegram_reply_prompt:${replyToId}`),
-            eq(chatActions.status, "issued"),
             eq(chatConversations.externalThreadId, event.thread.id),
             inArray(chatConversations.state, ["active", "waiting"]),
           ),
         )
         .limit(1)
         .then((rows) => rows[0] ?? null);
+      if (promptMatch?.payload.mode === "reject_reason") {
+        // This prompt exists only to collect a reason, so a reply to it is
+        // never an ordinary message, even when it comes too late.
+        const replier = await resolveReplier(promptMatch.conversation);
+        if (!replier.allowed) return true;
+        if (!replier.principal.userId) {
+          await replier.notify(
+            "Link your Telegram account to Paperclip with /connect before you decide this request.",
+            "unauthorized",
+          );
+          return true;
+        }
+        await handleTelegramRejectReasonReply(
+          db,
+          {
+            requireCurrentExternalActionAuthorization,
+            isExternalActionAuthorizationChange,
+            settleConfirmationAction: options.settleConfirmationAction,
+            scheduleMessageProcessing,
+            processPendingPublications,
+          },
+          {
+            endpoint,
+            event,
+            runtimeContext,
+            conversation: promptMatch.conversation,
+            prompt: promptMatch,
+            principal: { principal: replier.principal.principal, userId: replier.principal.userId },
+            notify: replier.notify,
+          },
+        );
+        return true;
+      }
       if (
-        promptMatch &&
+        promptMatch?.status === "issued" &&
         typeof promptMatch.payload.publicationId === "string"
       ) {
         conversation = promptMatch.conversation;
@@ -549,6 +624,27 @@ export function createTelegramInteractions(
       }
     }
     if (!conversation || !targetPublicationId) return false;
+
+    // Settling a card links its message to the outcome publication. Follow that
+    // one back to the card, so that a late reply is still recognized.
+    const cardPublicationId = await db
+      .select({ id: chatPublications.id })
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.companyId, endpoint.companyId),
+          eq(chatPublications.endpointId, endpoint.id),
+          eq(
+            chatPublications.idempotencyKey,
+            sql`(select 'interaction:' || (linked.payload->>'interactionId') || ':' || linked.endpoint_id::text
+              from ${chatPublications} linked
+              where linked.id = ${targetPublicationId} and linked.idempotency_key like 'interaction-resolution:%')`,
+          ),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0]?.id ?? null);
+    targetPublicationId = cardPublicationId ?? targetPublicationId;
 
     const matched = await db
       .select()
@@ -560,18 +656,35 @@ export function createTelegramInteractions(
           eq(chatActions.conversationId, conversation.id),
           eq(chatActions.providerActionId, `telegram_reply:${targetPublicationId}`),
           eq(chatActions.kind, "telegram_reply_question"),
-          eq(chatActions.status, "issued"),
         ),
       )
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!matched) return false;
+    const wizard = matched.payload.mode === "wizard";
+    /**
+     * An owner-card DM exists only for its cards. A late reply there would
+     * start an unrelated task, so say that it was not used. In an ordinary
+     * conversation it stays a message to the agent, as before.
+     */
+    const lateReply = async (): Promise<boolean> => {
+      if (!wizard || !isOwnerCardConversation(conversation)) return false;
+      const replier = await resolveReplier(conversation);
+      if (replier.allowed) {
+        await replier.notify(
+          "This card was already answered or closed, so your reply was not used. To write to the agent, send a new message.",
+          "settled",
+        );
+      }
+      return true;
+    };
+    if (matched.status !== "issued") return lateReply();
 
     const expiresAt =
       typeof matched.payload.expiresAt === "string"
         ? Date.parse(matched.payload.expiresAt)
         : Number.NaN;
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return lateReply();
 
     const interactionId =
       typeof matched.payload.interactionId === "string"
@@ -581,7 +694,7 @@ export function createTelegramInteractions(
       typeof matched.payload.questionId === "string"
         ? matched.payload.questionId
         : null;
-    if (!interactionId || !questionId) return false;
+    if (!interactionId || (!questionId && !wizard)) return false;
 
     const interaction = (
       await issueThreadInteractionService(db).listForIssue(conversation.issueId)
@@ -591,71 +704,64 @@ export function createTelegramInteractions(
       interaction.status !== "pending" ||
       interaction.kind !== "ask_user_questions"
     ) {
-      return false;
+      return lateReply();
+    }
+    if (wizard) {
+      const isAnswer = await wizardActions.replyIsAnswer({
+        endpoint,
+        publicationId: targetPublicationId,
+        interaction,
+        messageId: event.message.id,
+      });
+      // While the card shows only buttons, a reply is a message to the agent.
+      if (!isAnswer && !isOwnerCardConversation(conversation)) return false;
     }
     const question = interaction.payload.questions.find(
       (q) => q.id === questionId,
     );
-    if (!question) return false;
+    if (!question && !wizard) return false;
 
-    const principal = await ensurePrincipal(
-      endpoint,
-      event.message.author,
-      event.message.raw,
-    );
-    const resource = conversation.resourceId
-      ? await db
-          .select()
-          .from(chatEndpointResources)
-          .where(
-            and(
-              eq(chatEndpointResources.companyId, endpoint.companyId),
-              eq(chatEndpointResources.endpointId, endpoint.id),
-              eq(chatEndpointResources.id, conversation.resourceId),
-            ),
-          )
-          .then((rows) => rows[0] ?? null)
-      : null;
-    const destinationAllowed = conversation.isDirectMessage
-      ? endpoint.allowDirectMessages
-      : nonDirectDestinationAllowed(endpoint, resource);
-
-    const postReplyNotice = async (text: string, suffix: string) => {
-      const staged = await db.transaction((tx) =>
-        stageProviderEffect(tx, {
-          endpoint,
-          conversationId: conversation.id,
-          principalId: principal.principal.id,
-          providerActionId: `provider_effect:telegram_reply_notice:${event.message.id}:${suffix}`,
-          payload: {
-            version: 1,
-            effect: "thread_message",
-            authorizationMode: "safe_notice",
-            threadId: event.thread.id,
-            userId: event.message.author.userId,
-            text,
-            settleDelivery: false,
-          },
-          runtimeContext,
-        }),
-      );
-      if (staged) scheduleProviderEffect(staged.id, event.thread);
-    };
-
-    if (
-      !destinationAllowed ||
-      principal.principal.kind !== "user" ||
-      principal.principal.isBot
-    ) {
-      return true;
-    }
-    if (principal.linkedDenied || !principal.userId) {
+    const { principal, allowed, notify: postReplyNotice } = await resolveReplier(conversation);
+    if (!allowed) return true;
+    if (!principal.userId) {
       await postReplyNotice(
         "Link your Telegram account to Paperclip with /connect before answering this question.",
         "unauthorized",
       );
       return true;
     }
+    if (wizard) {
+      const publication = await db
+        .select()
+        .from(chatPublications)
+        .where(
+          and(
+            eq(chatPublications.companyId, endpoint.companyId),
+            eq(chatPublications.endpointId, endpoint.id),
+            eq(chatPublications.conversationId, conversation.id),
+            eq(chatPublications.id, targetPublicationId),
+          ),
+        )
+        .then((rows) => rows[0] ?? null);
+      if (!publication || typeof matched.payload.seed !== "string") return false;
+      await wizardActions.handleWizardReply({
+        endpoint,
+        event,
+        conversation,
+        publication,
+        seed: matched.payload.seed,
+        principal: { principal: principal.principal, userId: principal.userId },
+        interaction,
+        notify: postReplyNotice,
+        deny: () =>
+          postReplyNotice(
+            "You cannot answer this card here. Open it in Paperclip.",
+            "not_allowed",
+          ),
+      });
+      return true;
+    }
+    if (!question) return false;
 
     const validation = await validateTelegramQuestionTextAnswer(
       interaction,
