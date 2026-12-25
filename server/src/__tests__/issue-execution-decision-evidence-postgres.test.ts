@@ -8,7 +8,7 @@ import express from "express";
 import request from "supertest";
 import {
   agents, authUsers, companies, companyMemberships, createDb, documentRevisions, documents, heartbeatRuns, issueDocuments,
-  issueExecutionDecisions, issues, projects,
+  inspectMigrations, applyPendingMigrations, issueExecutionDecisions, issues, projects,
 } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, LOW_TRUST_REVIEW_PRESET, type IssueExecutionPolicy, type IssueExecutionState } from "@paperclipai/shared";
 import { insertExecutionDecision } from "../services/execution-decision-record.js";
@@ -502,6 +502,22 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.execute(sql`insert into issue_execution_decisions (company_id, issue_id, stage_id, stage_type, outcome, body) values (${f.companyId}, ${f.issueId}, ${randomUUID()}, 'review', 'approved', 'again')`);
       const names = (await db.execute<{ conname: string }>(sql`select conname from pg_constraint where conrelid = 'issue_execution_decisions'::regclass and conname like '%_chk'`)).map((r) => r.conname).sort();
       expect(names).toEqual(["issue_execution_decisions_candidate_doc_chk", "issue_execution_decisions_candidate_git_chk", "issue_execution_decisions_candidate_kind_chk"]);
+    });
+
+    it("after rollback the real migrator lists 0584 as waiting and applies it again", async () => {
+      const f = await fixture();
+      const url = temporary.connectionString;
+      await runDown(); // from any earlier state, the history row for 0584 is removed with the columns
+      const waiting = await inspectMigrations(url);
+      expect(waiting.status).toBe("needsMigrations");
+      if (waiting.status === "needsMigrations") expect(waiting.pendingMigrations).toContain("0584_decision_evidence.sql");
+      await applyPendingMigrations(url);
+      expect((await inspectMigrations(url)).status).toBe("upToDate");
+      expect(await columns()).toEqual(expect.arrayContaining(NEW));
+      await submit(f, SHA1); await reject(f, f.qa, SHA1);
+      const rows = await db.execute<{ candidate_sha: string | null }>(sql`select candidate_sha from issue_execution_decisions where issue_id = ${f.issueId}`);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.candidate_sha).toBe(SHA1);
     });
   });
 });
