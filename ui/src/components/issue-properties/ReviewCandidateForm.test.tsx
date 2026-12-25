@@ -89,6 +89,8 @@ describe("ReviewCandidateForm", () => {
     expect(select.tagName).toBe("SELECT");
     expect([...select.options].map((o) => o.value)).toEqual(["", "github.com/a/b", "github.com/a/c"]);
     act(() => setValue(select, "github.com/a/c"));
+    expect(q("review-candidate-repository-full")?.textContent).toBe("github.com/a/c");
+    expect(q("review-candidate-sha")!.tagName).toBe("TEXTAREA");
     await act(async () => { q("review-candidate-submit")!.click(); });
     expect(onSubmit).toHaveBeenLastCalledWith({
       status: "in_review",

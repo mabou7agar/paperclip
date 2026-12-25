@@ -66,7 +66,7 @@ const CODE_WORDS: Record<string, string> = {
   candidate_required: "This review has no commit or document revision attached. Ask the author to resubmit with one.",
   candidate_unverifiable: "A commit is attached, but its repository was not accepted, so it cannot be approved. Ask the author to resubmit and choose the repository.",
   candidate_repository_required: "This task has several repositories. Choose the one the commit is in.",
-  candidate_repository_unbound: "That repository is not one of this task's repositories. Choose one from the list.",
+  candidate_repository_unbound: "That repository is not one of this task's repositories. Check the name, or leave it empty and submit again.",
   candidate_repository_none: "This task has no repository linked, so a commit cannot be reviewed here. Link a repository to the task's project, or submit a document revision instead.",
   candidate_document_invalid: "That revision is not a revision of a document on this task. Choose one from the list.",
   candidate_echo_mismatch: "The commit or revision you reviewed is no longer the one under review. Reload the task and review the current one.",
@@ -93,7 +93,8 @@ export function describeReviewRefusal(error: unknown): ReviewRefusal {
     : [];
   let wordsKey = code;
   if (code === "candidate_required" && details?.reason === "candidate_unverifiable") wordsKey = "candidate_unverifiable";
-  if (code === "candidate_repository_unbound" && boundRepositories.length === 0) wordsKey = "candidate_repository_none";
+  // Only an explicit empty list means "no repository at all"; a named repository the server rejects carries no list.
+  if (code === "candidate_repository_unbound" && Array.isArray(details?.boundRepositories) && boundRepositories.length === 0) wordsKey = "candidate_repository_none";
   return {
     message: (wordsKey ? CODE_WORDS[wordsKey] : undefined) ?? serverText ?? "The server refused this request.",
     code,

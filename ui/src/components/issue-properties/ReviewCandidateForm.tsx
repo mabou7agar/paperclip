@@ -109,10 +109,11 @@ export function ReviewCandidateForm({ issue, stageType, onSubmit, onCancel }: Re
         <>
           <label className="flex flex-col gap-0.5 text-xs">
             Full commit SHA
-            <input
-              className={fieldClass}
+            <textarea
+              rows={2}
+              className={`${fieldClass} resize-none break-all font-mono`}
               value={sha}
-              onChange={(event) => setSha(event.target.value)}
+              onChange={(event) => setSha(event.target.value.replace(/\s+/g, ""))}
               placeholder="40 characters"
               spellCheck={false}
               autoComplete="off"
@@ -144,6 +145,11 @@ export function ReviewCandidateForm({ issue, stageType, onSubmit, onCancel }: Re
                 data-testid="review-candidate-repository"
               />
             )}
+            {boundRepositories.length > 0 && repository ? (
+              <span className="break-all font-mono text-[11px] text-muted-foreground" data-testid="review-candidate-repository-full">
+                {repository}
+              </span>
+            ) : null}
           </label>
           <label className="flex flex-col gap-0.5 text-xs">
             Note for the reviewer (optional)

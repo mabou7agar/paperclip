@@ -498,9 +498,9 @@ describe("IssueProperties review submit", () => {
     expect(onUpdate).not.toHaveBeenCalled();
     expect(onSubmitForReview).not.toHaveBeenCalled();
 
-    const input = container.querySelector<HTMLInputElement>('[data-testid="review-candidate-sha"]')!;
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="review-candidate-sha"]')!;
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, SHA);
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, SHA);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => {

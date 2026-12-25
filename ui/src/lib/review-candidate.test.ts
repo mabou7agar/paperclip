@@ -77,9 +77,12 @@ describe("describeReviewRefusal", () => {
 
   it("keeps the two cases of candidate_repository_unbound apart", () => {
     const noRepo = describeReviewRefusal(refuse("candidate_repository_unbound", { boundRepositories: [] })).message;
-    const wrongRepo = describeReviewRefusal(refuse("candidate_repository_unbound", { boundRepositories: ["github.com/a/b"] })).message;
+    // The server's real reply for a named repository that is not bound carries no list.
+    const wrongRepo = describeReviewRefusal(refuse("candidate_repository_unbound")).message;
     expect(noRepo).toContain("no repository linked");
     expect(wrongRepo).toContain("not one of this task's repositories");
+    expect(wrongRepo).not.toContain("no repository linked");
+    expect(wrongRepo).not.toContain("from the list");
   });
 
   it.each(["candidate_unverifiable", "candidate_frozen", "candidate_ambiguous", "execution_state_changed", "candidate_document_invalid", "candidate_echo_mismatch"])(
