@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -96,7 +98,6 @@ describe("evidence bucket", () => {
 
   const noop = {
     settleCopy: async () => true,
-    copyOutlivedRecord: async () => undefined,
   };
 
   it("records the copy and its destination before uploading, and the outcome afterwards", async () => {
@@ -106,7 +107,6 @@ describe("evidence bucket", () => {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
       registerCopy: async (d) => { order.push(`register:${d.prefix}:${fake.entries.length}`); return true; },
       settleCopy: async (outcome) => { order.push(`${outcome}:${fake.entries.length}`); return true; },
-      copyOutlivedRecord: async () => { order.push("outlived"); },
     });
     expect(order).toEqual(["register:ev/:0", "landed:1"]);
   });
@@ -144,62 +144,14 @@ describe("evidence bucket", () => {
     expect(fake.entries).toEqual([]);
   });
 
-  it("tolerates a failed settle: the record stays unsettled and cleanup waits out the grace", async () => {
+  it("tolerates a failed settle: the record stays unsettled and cleanup keeps rechecking", async () => {
     const fake = fakeVersionedBucket();
-    const outlived = vi.fn(async () => undefined);
     await mirrorEvidenceCopy(make(fake), {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
-      registerCopy: async () => true, copyOutlivedRecord: outlived,
+      registerCopy: async () => true,
       settleCopy: async () => { throw new Error("db down"); },
     });
     expect(fake.entries).toHaveLength(1);
-    expect(outlived).not.toHaveBeenCalled();
-  });
-
-  it("aborts an upload at its total deadline, even when the client ignores the abort, and reports it as failed", async () => {
-    let signal: AbortSignal | undefined;
-    const hanging = { send: (_c: unknown, opts?: { abortSignal?: AbortSignal }) => { signal = opts?.abortSignal; return new Promise(() => undefined); } } as unknown as EvidenceBucketClient;
-    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => hanging, putDeadlineMs: 30 });
-    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain")).toBe("failed");
-    expect(signal?.aborted).toBe(true);
-  });
-
-  it("reports a success that arrives after the deadline, so cleanup can still react", async () => {
-    let resolveSend!: () => void;
-    const slow = { send: () => new Promise((r) => { resolveSend = () => r({}); }) } as unknown as EvidenceBucketClient;
-    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => slow, putDeadlineMs: 20 });
-    const late = vi.fn();
-    expect(await bucket.put("co/file", Buffer.from("x"), "text/plain", undefined, late)).toBe("failed");
-    expect(late).not.toHaveBeenCalled();
-    resolveSend();
-    await new Promise((r) => setTimeout(r, 10));
-    expect(late).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not report a late landing for an upload that finished in time", async () => {
-    const fake = fakeVersionedBucket();
-    const late = vi.fn();
-    expect(await make(fake).put("co/file", Buffer.from("x"), "text/plain", undefined, late)).toBe("landed");
-    await new Promise((r) => setTimeout(r, 10));
-    expect(late).not.toHaveBeenCalled();
-  });
-
-  it("retries recording a late landing while the database is down, then queues cleanup", async () => {
-    let resolveSend!: () => void;
-    const slow = { send: () => new Promise((r) => { resolveSend = () => r({}); }) } as unknown as EvidenceBucketClient;
-    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => slow, putDeadlineMs: 10 });
-    let calls = 0;
-    const outlived = vi.fn(async () => undefined);
-    await mirrorEvidenceCopy(bucket, {
-      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
-      registerCopy: async () => true, lateRetryDelaysMs: [5, 5, 5],
-      settleCopy: async (o) => { if (o === "failed") return true; if (++calls < 3) throw new Error("db down"); return false; },
-      copyOutlivedRecord: outlived,
-    });
-    resolveSend();
-    for (let i = 0; i < 100 && !outlived.mock.calls.length; i++) await new Promise((r) => setTimeout(r, 10));
-    expect(calls).toBe(3);
-    expect(outlived).toHaveBeenCalledTimes(1);
   });
 
   it("records a failed upload as failed (the object may still have landed)", async () => {
@@ -207,20 +159,61 @@ describe("evidence bucket", () => {
     const outcomes: string[] = [];
     await mirrorEvidenceCopy(createEvidenceBucket({ configPath: () => configPath, clientFactory: () => failing }), {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
-      registerCopy: async () => true, copyOutlivedRecord: async () => undefined,
+      registerCopy: async () => true,
       settleCopy: async (o) => { outcomes.push(o); return true; },
     });
     expect(outcomes).toEqual(["failed"]);
   });
 
-  it("queues cleanup at the original destination when the upload settles after its record was dropped", async () => {
+  it("settles a copy that was never sent as failed, so its record is not left unsettled", async () => {
     const fake = fakeVersionedBucket();
-    const outlived = vi.fn(async (_d: EvidenceDestination) => undefined);
-    await mirrorEvidenceCopy(make(fake), {
+    const bucket = make(fake);
+    const outcomes: string[] = [];
+    const realDestination = bucket.destination.bind(bucket);
+    // The config changes between registration and the upload: nothing is sent.
+    await mirrorEvidenceCopy(Object.assign(Object.create(bucket), {
+      destination: () => ({ ...realDestination()!, prefix: "other/" }),
+    }) as typeof bucket, {
       objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
-      registerCopy: async () => true, settleCopy: async () => false, copyOutlivedRecord: outlived,
+      registerCopy: async () => true,
+      settleCopy: async (o) => { outcomes.push(o); return true; },
     });
-    expect(outlived).toHaveBeenCalledWith({ endpoint: "https://fake.invalid", bucket: "test-bucket", prefix: "ev/" });
+    expect(fake.entries).toEqual([]);
+    expect(outcomes).toEqual(["failed"]);
+  });
+
+  it("aborts at the deadline and reports failed only when the request itself ends; a client that never ends leaves it unreported", async () => {
+    let signal: AbortSignal | undefined;
+    const ignoring = { send: (_c: unknown, opts?: { abortSignal?: AbortSignal }) => { signal = opts?.abortSignal; return new Promise(() => undefined); } } as unknown as EvidenceBucketClient;
+    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => ignoring, putDeadlineMs: 30 });
+    const state = { done: false };
+    void bucket.put("co/file", Buffer.from("x"), "text/plain").then(() => { state.done = true; });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(signal?.aborted).toBe(true);
+    expect(state.done).toBe(false);
+  });
+
+  it("rejects at a short deadline against a real client and server that never responds, and the socket closes", async () => {
+    const sockets: net.Socket[] = [];
+    let closed = false;
+    const server = http.createServer(() => undefined); // never answers
+    server.on("connection", (socket) => { sockets.push(socket); socket.on("close", () => { closed = true; }); });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const port = (server.address() as net.AddressInfo).port;
+      fs.writeFileSync(configPath, JSON.stringify({
+        endpoint: `http://127.0.0.1:${port}`, bucket: "b", prefix: "ev", accessKeyId: "a", secretAccessKey: "b", forcePathStyle: true,
+      }));
+      const bucket = createEvidenceBucket({ configPath: () => configPath, putDeadlineMs: 300 });
+      const started = Date.now();
+      expect(await bucket.put("co/file", Buffer.from("x"), "text/plain")).toBe("failed");
+      expect(Date.now() - started).toBeLessThan(5_000);
+      for (let i = 0; i < 100 && !closed; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(closed).toBe(true);
+    } finally {
+      sockets.forEach((s) => s.destroy());
+      await new Promise((r) => server.close(r));
+    }
   });
 
   it("deletes at the destination the copy was made in after the config prefix changes", async () => {

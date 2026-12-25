@@ -25,9 +25,8 @@ export type EvidenceDestination = { endpoint: string; bucket: string; prefix: st
 export type EvidenceBucketClient = Pick<S3Client, "send">;
 export type PutOutcome = "landed" | "failed" | "not_sent";
 
-/** Total time one upload may take, retries included. Must stay well below the cleanup grace (10 minutes). */
+/** Total time one upload may take, retries included, before it is aborted. */
 export const EVIDENCE_PUT_DEADLINE_MS = 2 * 60_000;
-const LATE_LANDING_RETRY_MS = [1_000, 5_000, 30_000, 120_000, 300_000];
 
 export type EvidenceBucket = {
   isConfigured(): boolean;
@@ -40,13 +39,13 @@ export type EvidenceBucket = {
   /** The destination a new copy would be written to, or null when no bucket is configured. */
   destination(): EvidenceDestination | null;
   /**
-   * Uploads one copy, bounded by a total deadline that covers SDK retries (the request is aborted
-   * when it passes). "not_sent": nothing was sent (no config, or it no longer points at `expected`).
-   * "failed" is ambiguous: the object may still have landed, so cleanup must treat it as possible.
-   * `onLateLanding` fires if the request succeeds after the deadline already reported "failed"
-   * (a client that ignores the abort).
+   * Uploads one copy. The request is aborted at a total deadline (SDK retries included), but the
+   * outcome is only reported when the request itself ends: "landed" when it resolves, "failed"
+   * when it rejects (ambiguous: it may still have landed). A client that ignores the abort and
+   * never ends leaves the outcome unreported, and cleanup then never closes the record on time
+   * alone. "not_sent": nothing was sent (no config, or it no longer points at `expected`).
    */
-  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination, onLateLanding?: () => void): Promise<PutOutcome>;
+  put(objectKey: string, body: Buffer, contentType: string, expected?: EvidenceDestination): Promise<PutOutcome>;
   open(objectKey: string, range?: { start: number; end: number }): Promise<
     { stream: Readable; contentType?: string; contentLength?: number } | null
   >;
@@ -141,36 +140,19 @@ export function createEvidenceBucket(options: {
       return t ? { endpoint: t.endpoint, bucket: t.bucket, prefix: t.prefix } : null;
     },
 
-    async put(objectKey, body, contentType, expected, onLateLanding) {
+    async put(objectKey, body, contentType, expected) {
       const t = target();
       if (!t) return "not_sent";
       if (expected && (expected.endpoint !== t.endpoint || expected.bucket !== t.bucket || expected.prefix !== t.prefix)) return "not_sent";
       const controller = new AbortController();
-      let timer: NodeJS.Timeout | undefined;
+      const timer = setTimeout(() => controller.abort(), putDeadlineMs);
       try {
-        // The deadline holds even if the client ignores the abort signal: the race settles the
-        // outcome as "failed" (ambiguous) and cleanup then repeats the delete after a grace period.
-        const deadline = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            controller.abort();
-            reject(new Error("evidence_bucket_put_deadline"));
-          }, putDeadlineMs);
-        });
-        const send = t.client.send(new PutObjectCommand({
+        await t.client.send(new PutObjectCommand({
           Bucket: t.bucket,
           Key: `${t.prefix}${objectKey}`,
           Body: body,
           ContentType: contentType,
         }), { abortSignal: controller.signal });
-        let pastDeadline = false;
-        send.then(() => {
-          if (!pastDeadline) return;
-          try { onLateLanding?.(); } catch (err) {
-            logger.warn({ objectKey, reason: err instanceof Error ? err.message : String(err) }, "evidence late-landing handler failed");
-          }
-        }, () => undefined);
-        deadline.catch(() => { pastDeadline = true; });
-        await Promise.race([send, deadline]);
         return "landed";
       } catch (err) {
         logger.warn(
@@ -259,9 +241,9 @@ export function getEvidenceBucket(): EvidenceBucket {
 /**
  * Copies an attachment to the bucket. A durable record of the copy and its destination is
  * written BEFORE the upload, and only while the attachment still exists (registerCopy returns
- * false otherwise, and nothing is uploaded). The outcome is recorded after the upload, even
- * if the attachment was deleted meanwhile; if the record is gone by then, `copyOutlivedRecord`
- * queues a delete at the original destination.
+ * false otherwise, and nothing is uploaded). The outcome is recorded when the request ends.
+ * If it cannot be recorded, or the request never ends, the record stays unsettled and cleanup
+ * keeps rechecking the destination instead of closing it.
  */
 export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   objectKey: string;
@@ -269,48 +251,18 @@ export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   contentType: string;
   /** Records the copy under a lock on its attachment's asset row. False: the attachment is gone. */
   registerCopy: (destination: EvidenceDestination) => Promise<boolean>;
-  /** Records how the upload ended. False: no record exists any more. */
+  /** Records how the upload ended. */
   settleCopy: (outcome: "landed" | "failed") => Promise<boolean>;
-  /** The record was dropped before the upload settled: queue a delete at `destination` unless an asset owns the key. */
-  copyOutlivedRecord: (destination: EvidenceDestination) => Promise<void>;
-  /** Waits between attempts to record a late landing when the database is unavailable. */
-  lateRetryDelaysMs?: number[];
 }): Promise<void> {
   const destination = bucket.destination();
   if (!destination) return;
   if (!(await input.registerCopy(destination))) return;
-  // A client that ignores the abort can still succeed after the deadline reported "failed":
-  // record that, or queue cleanup at the original destination if the record is already gone.
-  const onLateLanding = () => {
-    const delays = input.lateRetryDelaysMs ?? LATE_LANDING_RETRY_MS;
-    void (async () => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          if (!(await input.settleCopy("landed"))) await input.copyOutlivedRecord(destination);
-          return;
-        } catch (err) {
-          if (attempt >= delays.length) {
-            // Nothing durable can be written while the database is down; this is the one case an
-            // operator has to look for (see the object key).
-            logger.error({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
-              "could not record a late evidence upload; the copy may remain in the bucket");
-            return;
-          }
-          await new Promise((r) => setTimeout(r, delays[attempt]));
-        }
-      }
-    })();
-  };
-  const outcome = await bucket.put(input.objectKey, input.body, input.contentType, destination, onLateLanding);
-  if (outcome === "not_sent") return;
-  let recorded = false;
+  const outcome = await bucket.put(input.objectKey, input.body, input.contentType, destination);
   try {
-    recorded = await input.settleCopy(outcome);
+    // Nothing sent is settled as failed, so the record is never left unsettled for good.
+    await input.settleCopy(outcome === "landed" ? "landed" : "failed");
   } catch (err) {
-    // The record stays unsettled; cleanup then waits out the grace period before it closes it.
     logger.warn({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
-      "could not record the evidence upload outcome");
-    return;
+      "could not record the evidence upload outcome; cleanup keeps rechecking the destination");
   }
-  if (!recorded) await input.copyOutlivedRecord(destination);
 }

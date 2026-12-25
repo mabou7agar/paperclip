@@ -6,7 +6,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { issueService } from "../services/issues.js";
 import {
   createStoredObjectDeletion,
-  queueOutlivedEvidenceCopyDeletion,
+  unsettledRecheckDelayMs,
   registerEvidenceMirrorCopy,
   settleEvidenceMirrorCopy,
   requestCompanyStoredObjectDeletion,
@@ -39,7 +39,7 @@ describeDb("evidence-bucket copy deletion", () => {
   });
   afterAll(async () => { await tempDb?.cleanup(); });
 
-  async function seed(objectKeys: string[], options: { record?: EvidenceDestination } = {}) {
+  async function seed(objectKeys: string[], options: { record?: EvidenceDestination; settled?: boolean } = {}) {
     const companyId = randomUUID();
     const issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Co", issuePrefix: `E${companyId.slice(0, 5).replace(/-/g, "")}`, requireBoardApprovalForNewAgents: false });
@@ -50,6 +50,7 @@ describeDb("evidence-bucket copy deletion", () => {
       const [att] = await db.insert(issueAttachments).values({ companyId, issueId, assetId: asset!.id }).returning();
       ids.push(att!.id);
       if (options.record) await registerEvidenceMirrorCopy(db, companyId, objectKey, options.record);
+      if (options.record && options.settled) await settleEvidenceMirrorCopy(db, companyId, objectKey, "landed");
     }
     return { companyId, issueId, ids };
   }
@@ -74,7 +75,7 @@ describeDb("evidence-bucket copy deletion", () => {
 
   it("deleting an attachment queues its bucket copy at the recorded destination, even after the config changed", async () => {
     current.target = { kind: "known", destination: B }; // config now points at B
-    const { companyId, ids } = await seed([`${randomUUID()}/one`], { record: A }); // uploaded to A
+    const { companyId, ids } = await seed([`${randomUUID()}/one`], { record: A, settled: true }); // uploaded to A
     const removed = await issueService(db).removeAttachment(ids[0]!);
     const rows = await queue(companyId);
     expect(rows.map((r) => [r.kind, r.objectKey, JSON.parse(r.logStore!).prefix])).toEqual([["evidence_mirror", removed!.objectKey, "A/"]]);
@@ -87,7 +88,7 @@ describeDb("evidence-bucket copy deletion", () => {
 
   it("works in a fresh process with no config at all: the record carries the destination", async () => {
     current.target = { kind: "none" };
-    const { companyId, ids } = await seed([`${randomUUID()}/fresh`], { record: A });
+    const { companyId, ids } = await seed([`${randomUUID()}/fresh`], { record: A, settled: true });
     await issueService(db).removeAttachment(ids[0]!);
     expect(await queue(companyId)).toHaveLength(1);
     const fake = fakeBucket();
@@ -97,7 +98,7 @@ describeDb("evidence-bucket copy deletion", () => {
 
   it("a failing bucket delete stays queued, is retried with the error recorded, and raises an activity alert", async () => {
     current.target = { kind: "none" };
-    const { companyId, ids } = await seed([`${randomUUID()}/two`], { record: A });
+    const { companyId, ids } = await seed([`${randomUUID()}/two`], { record: A, settled: true });
     await issueService(db).removeAttachment(ids[0]!);
     const deletion = worker(fakeBucket("AccessDenied").impl);
     for (let i = 0; i < 5; i++) await expect(run(deletion)).rejects.toThrow("AccessDenied");
@@ -145,9 +146,9 @@ describeDb("evidence-bucket copy deletion", () => {
     expect(hits(fake)).toHaveLength(1); // first pass: nothing landed yet
     expect(await queue(raced.companyId)).toHaveLength(1); // kept for a second pass
     expect((await records(raced.companyId))[0]!.state).toBe("deleting");
-    // The late PUT lands; grace is over; the second pass removes it and closes the record.
-    await db.update(evidenceMirrorCopies).set({ createdAt: new Date(Date.now() - 2 * 60 * 60_000) }).where(eq(evidenceMirrorCopies.companyId, raced.companyId));
-    await db.update(storedObjectDeletions).set({ notBefore: new Date() }).where(eq(storedObjectDeletions.companyId, raced.companyId));
+    expect((await records(raced.companyId))[0]!.settledAt).toBeNull(); // unsettled: never closed on time alone
+    // The late PUT lands and settles, which makes the row due; the next pass removes the copy and retires the record.
+    expect(await settleEvidenceMirrorCopy(db, raced.companyId, racedKey, "landed")).toBe(true);
     await run(w);
     expect(hits(fake)).toHaveLength(2);
     expect(await queue(raced.companyId)).toEqual([]);
@@ -226,13 +227,12 @@ describeDb("evidence-bucket copy deletion", () => {
         },
       } as unknown as EvidenceBucketClient;
       const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => client, putDeadlineMs: options.putDeadlineMs });
-      return { bucket, entries, pending, puts: () => puts };
+      return { bucket, entries, pending, puts: () => puts, configPath };
     }
     const mirror = (bucket: EvidenceBucket, companyId: string, objectKey: string) => mirrorEvidenceCopy(bucket, {
       objectKey, body: Buffer.from("x"), contentType: "text/plain",
       registerCopy: (d) => registerEvidenceMirrorCopy(db, companyId, objectKey, d),
       settleCopy: (o) => settleEvidenceMirrorCopy(db, companyId, objectKey, o),
-      copyOutlivedRecord: (d) => queueOutlivedEvidenceCopyDeletion(db, companyId, objectKey, d),
     });
     const keyOf = async (id: string) => (await db.select({ k: assets.objectKey }).from(issueAttachments).innerJoin(assets, eq(assets.id, issueAttachments.assetId)).where(eq(issueAttachments.id, id)))[0]!.k;
     const until = async (cond: () => boolean | Promise<boolean>) => { for (let i = 0; i < 300 && !(await cond()); i++) await new Promise((r) => setTimeout(r, 10)); if (!(await cond())) throw new Error("until: condition not met"); };
@@ -276,7 +276,7 @@ describeDb("evidence-bucket copy deletion", () => {
       expect(await queue(companyId)).toEqual([]);
     });
 
-    it("the PUT settles after the grace and its record was dropped: a delete is queued at the original destination", async () => {
+    it("the PUT settles after the grace: the record is not closed meanwhile, the settlement makes the row due, and nothing remains", async () => {
       current.target = { kind: "none" };
       const fake = raceBucket();
       const { companyId, ids } = await seed([`${randomUUID()}/c`]);
@@ -284,14 +284,17 @@ describeDb("evidence-bucket copy deletion", () => {
       const mirroring = mirror(fake.bucket, companyId, key);
       await until(() => fake.pending.length === 1);
       await issueService(db).removeAttachment(ids[0]!);
-      await run(realWorker(fake.bucket, 0)); // grace already over: record and row closed while the PUT is still in flight
-      expect(await records(companyId)).toEqual([]);
+      const w = realWorker(fake.bucket, 0); // grace already over
+      await run(w);
+      expect(await records(companyId)).toHaveLength(1);
+      expect(await queue(companyId)).toHaveLength(1);
       fake.pending[0]!.resolve();
       await mirroring;
       expect(fake.entries).toHaveLength(1);
-      expect(await queue(companyId)).toHaveLength(1);
-      await run(realWorker(fake.bucket, 0));
+      expect((await queue(companyId))[0]!.notBefore.getTime()).toBeLessThanOrEqual(Date.now());
+      await run(w);
       expect(fake.entries).toEqual([]);
+      expect(await records(companyId)).toEqual([]);
       expect(await queue(companyId)).toEqual([]);
     });
 
@@ -307,6 +310,8 @@ describeDb("evidence-bucket copy deletion", () => {
       await mirroring;
       expect(fake.entries).toHaveLength(1); // object present although the PUT failed
       const w = realWorker(fake.bucket, hour);
+      expect((await queue(companyId))[0]!.notBefore.getTime()).toBeGreaterThan(Date.now() + 5 * 60_000); // due a (default) grace period after the failure
+      await db.update(storedObjectDeletions).set({ notBefore: new Date() }).where(eq(storedObjectDeletions.companyId, companyId));
       await run(w);
       expect(fake.entries).toEqual([]); // removed by this pass...
       expect(await records(companyId)).toHaveLength(1); // ...but not trusted: the record waits for a later pass
@@ -320,52 +325,119 @@ describeDb("evidence-bucket copy deletion", () => {
       expect(await queue(companyId)).toEqual([]);
     });
 
-    it("a client that ignores the abort succeeds after the deadline and after cleanup closed everything: the late copy is still removed", async () => {
+    // A client that ignores the abort, then lands while every settlement write fails.
+    async function ignoredAbortThenUnsavedLanding(options: { removeAttachment: boolean }) {
       current.target = { kind: "none" };
-      const fake = raceBucket({ putDeadlineMs: 20 }); // the fake never honours the abort signal
-      const { companyId, ids } = await seed([`${randomUUID()}/late`]);
+      const fake = raceBucket({ putDeadlineMs: 20 });
+      const { companyId, ids } = await seed([`${randomUUID()}/ignored`]);
       const key = await keyOf(ids[0]!);
-      const mirroring = mirror(fake.bucket, companyId, key); // deadline passes: recorded as failed
+      const failingSettle = mirrorEvidenceCopy(fake.bucket, {
+        objectKey: key, body: Buffer.from("x"), contentType: "text/plain",
+        registerCopy: (d) => registerEvidenceMirrorCopy(db, companyId, key, d),
+        settleCopy: async () => { throw new Error("database unavailable"); },
+      });
       await until(() => fake.pending.length === 1);
-      await issueService(db).removeAttachment(ids[0]!);
-      await mirroring;
-      expect((await records(companyId))[0]).toMatchObject({ putOutcome: "failed" });
-      await new Promise((r) => setTimeout(r, 120)); // a full (short) grace after settlement
-      const w = realWorker(fake.bucket, 60);
-      await run(w);
-      expect(await records(companyId)).toEqual([]); // closed: the empty key was verified
-      expect(await queue(companyId)).toEqual([]);
-      fake.pending[0]!.resolve(); // the abandoned request finally lands
-      await until(async () => (await queue(companyId)).length === 1);
+      if (options.removeAttachment) await issueService(db).removeAttachment(ids[0]!);
+      await new Promise((r) => setTimeout(r, 120)); // deadline and a (short) grace pass; the request never ended
+      const first = realWorker(fake.bucket, 60);
+      await run(first);
+      if (options.removeAttachment) {
+        expect(await records(companyId)).toHaveLength(1); // both rows survive the grace
+        expect(await queue(companyId)).toHaveLength(1);
+      }
+      fake.pending[0]!.resolve(); // the copy lands; the settlement write fails
+      await failingSettle;
       expect(fake.entries).toHaveLength(1);
-      await run(w);
-      expect(fake.entries).toEqual([]);
+      expect((await records(companyId))[0]!.settledAt).toBeNull();
+      return { fake, companyId, key };
+    }
+
+    it("a client that ignores the abort lands later while settlement writes fail: after a restart the next due pass removes the copy at the original destination", async () => {
+      const { fake, companyId, key } = await ignoredAbortThenUnsavedLanding({ removeAttachment: true });
+      // Restart: a new worker instance, the config now points elsewhere, the database is back.
+      fs.writeFileSync(fake.configPath, JSON.stringify({ endpoint: A.endpoint, bucket: A.bucket, prefix: "Z", accessKeyId: "a", secretAccessKey: "b" }));
+      fs.utimesSync(fake.configPath, new Date(), new Date(Date.now() + 5000));
+      await db.update(storedObjectDeletions).set({ notBefore: new Date() }).where(eq(storedObjectDeletions.companyId, companyId));
+      await run(realWorker(fake.bucket, 60));
+      expect(fake.entries).toEqual([]); // gone from A/, found through the recorded destination
+      expect(key).toBeTruthy();
+      // The record is still unsettled, so it stays and is rechecked later (the accepted daily check).
+      expect(await records(companyId)).toHaveLength(1);
+      const [row] = await queue(companyId);
+      expect(row!.notBefore.getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it("live control: the same sequence with an attachment that still exists keeps its copy and queues nothing", async () => {
+      const { fake, companyId } = await ignoredAbortThenUnsavedLanding({ removeAttachment: false });
+      await run(realWorker(fake.bucket, 60));
+      expect(fake.entries).toHaveLength(1);
       expect(await queue(companyId)).toEqual([]);
     });
 
-    it("a late success for a live attachment is recorded and keeps its copy", async () => {
+    for (const outcome of ["landed", "failed"] as const) {
+      it(`a ${outcome} settlement makes the waiting queue row due ${outcome === "landed" ? "now" : "after a full grace period"}, and both rows are then retired`, async () => {
+        current.target = { kind: "none" };
+        const fake = raceBucket();
+        const { companyId, ids } = await seed([`${randomUUID()}/due-${outcome}`], { record: A });
+        const key = await keyOf(ids[0]!);
+        await issueService(db).removeAttachment(ids[0]!);
+        await db.update(storedObjectDeletions).set({ notBefore: new Date(Date.now() + 20 * hour) }).where(eq(storedObjectDeletions.companyId, companyId));
+        const graceMs = 60_000;
+        const before = Date.now();
+        expect(await settleEvidenceMirrorCopy(db, companyId, key, outcome, graceMs)).toBe(true);
+        const due = (await queue(companyId))[0]!.notBefore.getTime();
+        if (outcome === "landed") expect(due).toBeLessThanOrEqual(Date.now());
+        else { expect(due).toBeGreaterThanOrEqual(before + graceMs); expect(due).toBeLessThanOrEqual(Date.now() + graceMs); }
+        // Time passes: the pass that retires it starts after the required point.
+        await db.update(evidenceMirrorCopies).set({ settledAt: new Date(Date.now() - 2 * hour) }).where(eq(evidenceMirrorCopies.companyId, companyId));
+        await db.update(storedObjectDeletions).set({ notBefore: new Date() }).where(eq(storedObjectDeletions.companyId, companyId));
+        await run(realWorker(fake.bucket, graceMs));
+        expect(await records(companyId)).toEqual([]);
+        expect(await queue(companyId)).toEqual([]);
+      });
+    }
+
+    it("an unsettled record is rechecked after its age: at least the grace, growing with age, never more than a day", async () => {
+      expect(unsettledRecheckDelayMs(1_000, 600_000)).toBe(600_000);
+      expect(unsettledRecheckDelayMs(2 * hour, 600_000)).toBe(2 * hour);
+      expect(unsettledRecheckDelayMs(5 * 24 * hour, 600_000)).toBe(24 * hour);
       current.target = { kind: "none" };
-      const fake = raceBucket({ putDeadlineMs: 20 });
-      const { companyId, ids } = await seed([`${randomUUID()}/latelive`]);
+      const fake = raceBucket();
+      const { companyId, ids } = await seed([`${randomUUID()}/recheck`], { record: A });
+      await issueService(db).removeAttachment(ids[0]!);
+      await db.update(evidenceMirrorCopies).set({ createdAt: new Date(Date.now() - 2 * hour) }).where(eq(evidenceMirrorCopies.companyId, companyId));
+      await run(realWorker(fake.bucket, 60_000));
+      const delay = (await queue(companyId))[0]!.notBefore.getTime() - Date.now();
+      expect(delay).toBeGreaterThan(2 * hour - 60_000);
+      expect(delay).toBeLessThanOrEqual(2 * hour + 60_000);
+    });
+
+    it("a copy that was never sent is settled as failed and its record is retired once the attachment is deleted", async () => {
+      current.target = { kind: "none" };
+      const fake = raceBucket();
+      const { companyId, ids } = await seed([`${randomUUID()}/notsent`]);
       const key = await keyOf(ids[0]!);
-      const mirroring = mirror(fake.bucket, companyId, key);
-      await until(() => fake.pending.length === 1);
-      await mirroring;
-      fake.pending[0]!.resolve();
-      await until(async () => (await records(companyId))[0]?.putOutcome === "landed");
-      expect((await records(companyId))[0]).toMatchObject({ state: "present", putOutcome: "landed" });
+      // Registration happens, then the config no longer matches the recorded destination: nothing is sent.
+      const bucket = Object.assign(Object.create(fake.bucket), { destination: () => ({ ...A, prefix: "other/" }) }) as EvidenceBucket;
+      await mirror(bucket, companyId, key);
+      expect(fake.puts()).toBe(0);
+      expect((await records(companyId))[0]).toMatchObject({ putOutcome: "failed" });
+      await issueService(db).removeAttachment(ids[0]!);
+      await db.update(evidenceMirrorCopies).set({ settledAt: new Date(Date.now() - 2 * hour) }).where(eq(evidenceMirrorCopies.companyId, companyId));
+      await run(realWorker(fake.bucket, 60_000));
+      expect(await records(companyId)).toEqual([]);
       expect(await queue(companyId)).toEqual([]);
-      expect(fake.entries).toHaveLength(1);
     });
 
     it("a settlement that commits while the worker is retiring the record forces a later pass instead of being lost", async () => {
       current.target = { kind: "none" };
-      const fake = raceBucket({ putDeadlineMs: 20 });
+      const fake = raceBucket();
       const { companyId, ids } = await seed([`${randomUUID()}/overlap`]);
       const key = await keyOf(ids[0]!);
       const mirroring = mirror(fake.bucket, companyId, key);
       await until(() => fake.pending.length === 1);
-      await mirroring; // deadline: recorded as failed
+      fake.pending[0]!.reject(new Error("socket hang up"));
+      await mirroring; // recorded as failed
       await issueService(db).removeAttachment(ids[0]!);
       await db.update(evidenceMirrorCopies).set({ settledAt: new Date(Date.now() - 2 * hour) }).where(eq(evidenceMirrorCopies.companyId, companyId));
       // The late PUT's settlement holds the record lock, as the worker finishes its delete pass.
@@ -410,9 +482,6 @@ describeDb("evidence-bucket copy deletion", () => {
       await db.update(evidenceMirrorCopies).set({ createdAt: new Date(Date.now() - 2 * hour) });
       await run(realWorker(fake.bucket, 60_000));
       expect(fake.entries).toHaveLength(1);
-      expect(await queue(companyId)).toEqual([]);
-      // A late settle for a live key never queues anything either.
-      await queueOutlivedEvidenceCopyDeletion(db, companyId, key, A);
       expect(await queue(companyId)).toEqual([]);
     });
 

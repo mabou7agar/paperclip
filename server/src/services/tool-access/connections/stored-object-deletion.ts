@@ -14,6 +14,7 @@ const OBJECT_RETRY_MS = 30_000;
 const EVIDENCE_MIRROR_ALERT_ATTEMPTS = 5;
 
 const UPLOAD_GRACE_MS = 10 * 60_000;
+const UNSETTLED_RECHECK_MAX_MS = 24 * 60 * 60_000;
 
 function destinationColumn(bucket: Pick<EvidenceBucket, "deletionTarget">): { skip: boolean; logStore: string | null } {
   const target = bucket.deletionTarget();
@@ -54,32 +55,37 @@ export async function registerEvidenceMirrorCopy(db: Pick<Db, "transaction">, co
 }
 
 /**
- * Record how an upload ended, whatever state the record is in (a removal may be waiting on it).
- * A live record becomes "present". Returns false when the record no longer exists.
+ * Record how an upload ended, whatever state the record is in. A live record becomes "present".
+ * If a removal is already waiting (state "deleting"), its queue row becomes due: now when the
+ * upload landed, after a full grace period when it failed. The record is locked before the queue
+ * row, the same order the worker uses. Returns false when the record no longer exists.
  */
-export async function settleEvidenceMirrorCopy(db: Pick<Db, "update">, companyId: string, objectKey: string, outcome: "landed" | "failed"): Promise<boolean> {
-  const rows = await db.update(evidenceMirrorCopies).set({
-    settledAt: new Date(),
-    putOutcome: outcome,
-    state: sql`case when ${evidenceMirrorCopies.state} = 'uploading' then 'present' else ${evidenceMirrorCopies.state} end`,
-    updatedAt: new Date(),
-  }).where(and(eq(evidenceMirrorCopies.companyId, companyId), eq(evidenceMirrorCopies.objectKey, objectKey)))
-    .returning({ id: evidenceMirrorCopies.id });
-  return rows.length > 0;
+export async function settleEvidenceMirrorCopy(db: Pick<Db, "transaction">, companyId: string, objectKey: string, outcome: "landed" | "failed", graceMs: number = UPLOAD_GRACE_MS): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [record] = await tx.select().from(evidenceMirrorCopies)
+      .where(and(eq(evidenceMirrorCopies.companyId, companyId), eq(evidenceMirrorCopies.objectKey, objectKey)))
+      .for("update").limit(1);
+    if (!record) return false;
+    const now = new Date();
+    await tx.update(evidenceMirrorCopies).set({
+      settledAt: now,
+      putOutcome: outcome,
+      state: record.state === "uploading" ? "present" : record.state,
+      updatedAt: now,
+    }).where(eq(evidenceMirrorCopies.id, record.id));
+    if (record.state === "deleting") {
+      await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.toolConnectionContentDeletion);
+      await tx.update(storedObjectDeletions)
+        .set({ notBefore: outcome === "landed" ? now : new Date(now.getTime() + graceMs) })
+        .where(and(eq(storedObjectDeletions.companyId, companyId), eq(storedObjectDeletions.kind, "evidence_mirror"), eq(storedObjectDeletions.objectKey, objectKey)));
+    }
+    return true;
+  });
 }
 
-/**
- * An upload settled after its record was dropped: queue a delete at the destination it was made
- * in, unless an asset owns the key (a live attachment keeps its copy).
- */
-export async function queueOutlivedEvidenceCopyDeletion(db: Pick<Db, "transaction">, companyId: string, objectKey: string, destination: EvidenceDestination) {
-  await db.transaction(async (tx) => {
-    const [owner] = await tx.select({ id: assets.id }).from(assets)
-      .where(and(eq(assets.companyId, companyId), eq(assets.objectKey, objectKey))).for("update");
-    if (owner) return;
-    await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.toolConnectionContentDeletion);
-    await tx.insert(storedObjectDeletions).values({ companyId, kind: "evidence_mirror", objectKey, logStore: JSON.stringify(destination) });
-  });
+/** Wait before rechecking a record whose upload never reported: its age, at least the grace, at most a day. */
+export function unsettledRecheckDelayMs(ageMs: number, graceMs: number): number {
+  return Math.min(Math.max(ageMs, graceMs), UNSETTLED_RECHECK_MAX_MS);
 }
 
 /** Lock these companies' asset rows in id order, so every removal path serializes with registration. */
@@ -226,7 +232,7 @@ export function createStoredObjectDeletion(db: Db, deps: {
           // A delete only counts once it started after the upload could no longer land:
           //  - the upload landed: any pass that started after it settled;
           //  - it failed or was aborted (it may still have landed): a pass a full grace period after;
-          //  - never settled (crash): a pass after the grace period; the upload deadline is below it.
+          //  - never settled (crash, hung request, unsaved outcome): never closed; rechecked, at most a day apart.
           // Re-read and retire under a row lock, so a settlement cannot slip in between the read and
           // the delete: either it committed first (and a later pass is required), or this retires
           // the record first (and the settlement then finds it gone and queues its own cleanup).
@@ -235,9 +241,15 @@ export function createStoredObjectDeletion(db: Db, deps: {
               .where(and(eq(evidenceMirrorCopies.companyId, row.companyId), eq(evidenceMirrorCopies.objectKey, row.objectKey)))
               .for("update").limit(1);
             if (record) {
-              const needsPassAfter = record.settledAt && record.putOutcome === "landed"
+              if (!record.settledAt) {
+                // The upload has not reported. Time alone never closes it: check the destination again later.
+                const wait = unsettledRecheckDelayMs(Date.now() - record.createdAt.getTime(), graceMs);
+                await tx.update(storedObjectDeletions).set({ notBefore: new Date(Date.now() + wait) }).where(eq(storedObjectDeletions.id, row.id));
+                return false;
+              }
+              const needsPassAfter = record.putOutcome === "landed"
                 ? new Date(record.settledAt.getTime() + 1)
-                : new Date((record.settledAt ?? record.createdAt).getTime() + graceMs);
+                : new Date(record.settledAt.getTime() + graceMs);
               if (passStart.getTime() < needsPassAfter.getTime()) {
                 await tx.update(storedObjectDeletions).set({ notBefore: needsPassAfter }).where(eq(storedObjectDeletions.id, row.id));
                 return false;

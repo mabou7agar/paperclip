@@ -368,7 +368,7 @@ import type {
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
 import { getEvidenceBucket, mirrorEvidenceCopy } from "../services/evidence-bucket.js";
-import { queueOutlivedEvidenceCopyDeletion, registerEvidenceMirrorCopy, settleEvidenceMirrorCopy } from "../services/tool-access/connections/stored-object-deletion.js";
+import { registerEvidenceMirrorCopy, settleEvidenceMirrorCopy } from "../services/tool-access/connections/stored-object-deletion.js";
 import {
   badRequest,
   conflict,
@@ -5122,7 +5122,6 @@ export function issueRoutes(
       contentType,
       registerCopy: (destination) => registerEvidenceMirrorCopy(db, attachment.companyId, objectKey, destination),
       settleCopy: (outcome) => settleEvidenceMirrorCopy(db, attachment.companyId, objectKey, outcome),
-      copyOutlivedRecord: (destination) => queueOutlivedEvidenceCopyDeletion(db, attachment.companyId, objectKey, destination),
     }).catch((err: unknown) => {
       logger.warn({ objectKey, reason: err instanceof Error ? err.message : String(err) }, "evidence mirror upload failed");
     });
