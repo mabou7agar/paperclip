@@ -27,6 +27,7 @@ export type PutOutcome = "landed" | "failed" | "not_sent";
 
 /** Total time one upload may take, retries included. Must stay well below the cleanup grace (10 minutes). */
 export const EVIDENCE_PUT_DEADLINE_MS = 2 * 60_000;
+const LATE_LANDING_RETRY_MS = [1_000, 5_000, 30_000, 120_000, 300_000];
 
 export type EvidenceBucket = {
   isConfigured(): boolean;
@@ -272,6 +273,8 @@ export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   settleCopy: (outcome: "landed" | "failed") => Promise<boolean>;
   /** The record was dropped before the upload settled: queue a delete at `destination` unless an asset owns the key. */
   copyOutlivedRecord: (destination: EvidenceDestination) => Promise<void>;
+  /** Waits between attempts to record a late landing when the database is unavailable. */
+  lateRetryDelaysMs?: number[];
 }): Promise<void> {
   const destination = bucket.destination();
   if (!destination) return;
@@ -279,10 +282,24 @@ export async function mirrorEvidenceCopy(bucket: EvidenceBucket, input: {
   // A client that ignores the abort can still succeed after the deadline reported "failed":
   // record that, or queue cleanup at the original destination if the record is already gone.
   const onLateLanding = () => {
-    void input.settleCopy("landed")
-      .then((recorded) => (recorded ? undefined : input.copyOutlivedRecord(destination)))
-      .catch((err: unknown) => logger.warn({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
-        "could not record a late evidence upload"));
+    const delays = input.lateRetryDelaysMs ?? LATE_LANDING_RETRY_MS;
+    void (async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          if (!(await input.settleCopy("landed"))) await input.copyOutlivedRecord(destination);
+          return;
+        } catch (err) {
+          if (attempt >= delays.length) {
+            // Nothing durable can be written while the database is down; this is the one case an
+            // operator has to look for (see the object key).
+            logger.error({ objectKey: input.objectKey, reason: err instanceof Error ? err.message : String(err) },
+              "could not record a late evidence upload; the copy may remain in the bucket");
+            return;
+          }
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+        }
+      }
+    })();
   };
   const outcome = await bucket.put(input.objectKey, input.body, input.contentType, destination, onLateLanding);
   if (outcome === "not_sent") return;

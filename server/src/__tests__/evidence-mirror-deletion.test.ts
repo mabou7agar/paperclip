@@ -235,7 +235,7 @@ describeDb("evidence-bucket copy deletion", () => {
       copyOutlivedRecord: (d) => queueOutlivedEvidenceCopyDeletion(db, companyId, objectKey, d),
     });
     const keyOf = async (id: string) => (await db.select({ k: assets.objectKey }).from(issueAttachments).innerJoin(assets, eq(assets.id, issueAttachments.assetId)).where(eq(issueAttachments.id, id)))[0]!.k;
-    const until = async (cond: () => boolean | Promise<boolean>) => { for (let i = 0; i < 200 && !(await cond()); i++) await new Promise((r) => setTimeout(r, 10)); };
+    const until = async (cond: () => boolean | Promise<boolean>) => { for (let i = 0; i < 300 && !(await cond()); i++) await new Promise((r) => setTimeout(r, 10)); if (!(await cond())) throw new Error("until: condition not met"); };
     const realWorker = (bucket: EvidenceBucket, graceMs: number) => createStoredObjectDeletion(db, {
       runLogStore: () => { throw new Error("n/a"); }, storage: () => ({ deleteObject: async () => undefined }) as never,
       evidenceBucket: () => bucket, retryMs: 0, uploadGraceMs: graceMs,
@@ -353,8 +353,48 @@ describeDb("evidence-bucket copy deletion", () => {
       await mirroring;
       fake.pending[0]!.resolve();
       await until(async () => (await records(companyId))[0]?.putOutcome === "landed");
+      expect((await records(companyId))[0]).toMatchObject({ state: "present", putOutcome: "landed" });
       expect(await queue(companyId)).toEqual([]);
       expect(fake.entries).toHaveLength(1);
+    });
+
+    it("a settlement that commits while the worker is retiring the record forces a later pass instead of being lost", async () => {
+      current.target = { kind: "none" };
+      const fake = raceBucket({ putDeadlineMs: 20 });
+      const { companyId, ids } = await seed([`${randomUUID()}/overlap`]);
+      const key = await keyOf(ids[0]!);
+      const mirroring = mirror(fake.bucket, companyId, key);
+      await until(() => fake.pending.length === 1);
+      await mirroring; // deadline: recorded as failed
+      await issueService(db).removeAttachment(ids[0]!);
+      await db.update(evidenceMirrorCopies).set({ settledAt: new Date(Date.now() - 2 * hour) }).where(eq(evidenceMirrorCopies.companyId, companyId));
+      // The late PUT's settlement holds the record lock, as the worker finishes its delete pass.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let locked!: () => void;
+      const lockTaken = new Promise<void>((r) => { locked = r; });
+      const settling = db.transaction(async (tx) => {
+        await tx.select().from(evidenceMirrorCopies).where(eq(evidenceMirrorCopies.companyId, companyId)).for("update");
+        locked();
+        await gate;
+        fake.entries.push(`A/${key}`); // the copy lands
+        await tx.update(evidenceMirrorCopies).set({ settledAt: new Date(), putOutcome: "landed" }).where(eq(evidenceMirrorCopies.companyId, companyId));
+      });
+      await lockTaken;
+      const w = realWorker(fake.bucket, 60);
+      const draining = run(w);
+      await new Promise((r) => setTimeout(r, 300)); // the worker has finished its bucket pass and waits on the lock
+      release();
+      await settling;
+      await draining;
+      expect(fake.entries).toHaveLength(1); // still there: that pass started before the landing
+      expect(await records(companyId)).toHaveLength(1);
+      expect(await queue(companyId)).toHaveLength(1);
+      await db.update(storedObjectDeletions).set({ notBefore: new Date() }).where(eq(storedObjectDeletions.companyId, companyId));
+      await run(w);
+      expect(fake.entries).toEqual([]);
+      expect(await records(companyId)).toEqual([]);
+      expect(await queue(companyId)).toEqual([]);
     });
 
     it("a live attachment keeps its copy in each ordering", async () => {

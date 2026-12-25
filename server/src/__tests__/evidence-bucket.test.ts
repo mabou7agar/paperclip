@@ -184,6 +184,24 @@ describe("evidence bucket", () => {
     expect(late).not.toHaveBeenCalled();
   });
 
+  it("retries recording a late landing while the database is down, then queues cleanup", async () => {
+    let resolveSend!: () => void;
+    const slow = { send: () => new Promise((r) => { resolveSend = () => r({}); }) } as unknown as EvidenceBucketClient;
+    const bucket = createEvidenceBucket({ configPath: () => configPath, clientFactory: () => slow, putDeadlineMs: 10 });
+    let calls = 0;
+    const outlived = vi.fn(async () => undefined);
+    await mirrorEvidenceCopy(bucket, {
+      objectKey: "co/file", body: Buffer.from("x"), contentType: "text/plain",
+      registerCopy: async () => true, lateRetryDelaysMs: [5, 5, 5],
+      settleCopy: async (o) => { if (o === "failed") return true; if (++calls < 3) throw new Error("db down"); return false; },
+      copyOutlivedRecord: outlived,
+    });
+    resolveSend();
+    for (let i = 0; i < 100 && !outlived.mock.calls.length; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(calls).toBe(3);
+    expect(outlived).toHaveBeenCalledTimes(1);
+  });
+
   it("records a failed upload as failed (the object may still have landed)", async () => {
     const failing = { send: async () => { throw new Error("socket hang up"); } } as unknown as EvidenceBucketClient;
     const outcomes: string[] = [];

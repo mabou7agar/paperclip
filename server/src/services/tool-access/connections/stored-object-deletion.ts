@@ -227,18 +227,27 @@ export function createStoredObjectDeletion(db: Db, deps: {
           //  - the upload landed: any pass that started after it settled;
           //  - it failed or was aborted (it may still have landed): a pass a full grace period after;
           //  - never settled (crash): a pass after the grace period; the upload deadline is below it.
-          const [record] = await db.select().from(evidenceMirrorCopies)
-            .where(and(eq(evidenceMirrorCopies.companyId, row.companyId), eq(evidenceMirrorCopies.objectKey, row.objectKey))).limit(1);
-          if (record) {
-            const needsPassAfter = record.settledAt && record.putOutcome === "landed"
-              ? new Date(record.settledAt.getTime() + 1)
-              : new Date((record.settledAt ?? record.createdAt).getTime() + graceMs);
-            if (passStart.getTime() < needsPassAfter.getTime()) {
-              await db.update(storedObjectDeletions).set({ notBefore: needsPassAfter }).where(eq(storedObjectDeletions.id, row.id));
-              continue;
+          // Re-read and retire under a row lock, so a settlement cannot slip in between the read and
+          // the delete: either it committed first (and a later pass is required), or this retires
+          // the record first (and the settlement then finds it gone and queues its own cleanup).
+          const retired = await db.transaction(async (tx) => {
+            const [record] = await tx.select().from(evidenceMirrorCopies)
+              .where(and(eq(evidenceMirrorCopies.companyId, row.companyId), eq(evidenceMirrorCopies.objectKey, row.objectKey)))
+              .for("update").limit(1);
+            if (record) {
+              const needsPassAfter = record.settledAt && record.putOutcome === "landed"
+                ? new Date(record.settledAt.getTime() + 1)
+                : new Date((record.settledAt ?? record.createdAt).getTime() + graceMs);
+              if (passStart.getTime() < needsPassAfter.getTime()) {
+                await tx.update(storedObjectDeletions).set({ notBefore: needsPassAfter }).where(eq(storedObjectDeletions.id, row.id));
+                return false;
+              }
+              await tx.delete(evidenceMirrorCopies).where(eq(evidenceMirrorCopies.id, record.id));
             }
-            await db.delete(evidenceMirrorCopies).where(eq(evidenceMirrorCopies.id, record.id));
-          }
+            await tx.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
+            return true;
+          });
+          if (!retired) continue;
         } else {
           await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
         }
