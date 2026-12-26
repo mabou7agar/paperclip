@@ -13,6 +13,13 @@ vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => 
   readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
 }));
 
+
+// R-1: the route resolves a declared candidate's repository from the task's
+// workspaces; this suite has no database, so the resolution is a double.
+vi.mock("../services/review-candidate-resolution.js", () => ({
+  resolveReviewCandidateSubmission: async (_db: unknown, _task: unknown, input: { candidateSha?: string | null }) =>
+    input.candidateSha ? { kind: "git_commit", sha: input.candidateSha, repositoryId: "github.com/acme/app", verification: "declared" } : undefined,
+}));
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
 }));
@@ -373,6 +380,13 @@ async function waitForWakeup(assertion: () => void) {
   await vi.waitFor(assertion);
 }
 
+const REVIEW_SHA = "1".repeat(40);
+const REVIEW_CANDIDATE = {
+  generation: 1, kind: "git_commit", sha: REVIEW_SHA, repositoryId: "github.com/acme/app", documentRevisionId: null,
+  verification: "declared", captureRef: null, setByAgentId: "22222222-2222-4222-8222-222222222222", setByUserId: null,
+  setByRunId: null, setAt: "2026-12-01T00:00:00.000Z",
+};
+
 function createAgentReviewPolicy(reviewerAgentId: string) {
   return normalizePolicy({
     stages: [
@@ -404,6 +418,8 @@ function createReviewIssue(policy: NonNullable<Awaited<ReturnType<typeof normali
       completedStageIds: [],
       lastDecisionId: null,
       lastDecisionOutcome: null,
+      candidate: REVIEW_CANDIDATE,
+      stageCoverage: {},
     },
   };
 }
@@ -3272,6 +3288,8 @@ describe("issue comment reopen routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        candidate: REVIEW_CANDIDATE,
+        stageCoverage: {},
       },
     };
     mockIssueService.getById.mockResolvedValue(issue);
@@ -3289,7 +3307,7 @@ describe("issue comment reopen routes", () => {
 
     const res = await request(await installActor(createApp()))
       .patch("/api/issues/11111111-1111-4111-8111-111111111111")
-      .send({ status: "done", comment: "Approved for ship" });
+      .send({ status: "done", comment: "Approved for ship", reviewedCandidate: { sha: REVIEW_SHA } });
 
     expect(res.status).toBe(200);
     expect(mockDb.transaction).toHaveBeenCalledTimes(1);
@@ -3316,7 +3334,7 @@ describe("issue comment reopen routes", () => {
         id: decisionId,
         issueId: "11111111-1111-4111-8111-111111111111",
         outcome: "approved",
-        body: "Approved for ship",
+        body: expect.stringMatching(/^Approved for ship\n\nReview coverage receipt: /),
       }),
     );
   });
@@ -3325,7 +3343,7 @@ describe("issue comment reopen routes", () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-1",
@@ -3390,7 +3408,7 @@ describe("issue comment reopen routes", () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "kind: review\ndecision: approved\nsummary: ship it";
+    const reviewBody = `${"kind: review\ndecision: approved\nsummary: ship it"}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-2",
@@ -3473,10 +3491,12 @@ describe("issue comment reopen routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        candidate: REVIEW_CANDIDATE,
+        stageCoverage: {},
       },
       parentId: null,
     };
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-3",
@@ -3577,9 +3597,11 @@ describe("issue comment reopen routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        candidate: REVIEW_CANDIDATE,
+        stageCoverage: {},
       },
     };
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-null-wake",
@@ -3652,9 +3674,11 @@ describe("issue comment reopen routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        candidate: REVIEW_CANDIDATE,
+        stageCoverage: {},
       },
     };
-    const reviewBody = "## Review: APPROVED";
+    const reviewBody = `${"## Review: APPROVED"}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-5",
@@ -3708,7 +3732,7 @@ describe("issue comment reopen routes", () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-4",
@@ -3767,9 +3791,11 @@ describe("issue comment reopen routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        candidate: REVIEW_CANDIDATE,
+        stageCoverage: {},
       },
     };
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nShipping.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nShipping."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-mismatched-kind",
@@ -3805,7 +3831,7 @@ describe("issue comment reopen routes", () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "kind: review\n\ndecision: approved";
+    const reviewBody = `${"kind: review\n\ndecision: approved"}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-blank-line-metadata",
@@ -3839,7 +3865,7 @@ describe("issue comment reopen routes", () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "Looks good.";
+    const reviewBody = `${"Looks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-5",
@@ -3891,9 +3917,11 @@ describe("issue comment reopen routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        candidate: REVIEW_CANDIDATE,
+        stageCoverage: {},
       },
     };
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-6",
@@ -4032,7 +4060,7 @@ describe("issue comment reopen routes", () => {
         }),
       )
         .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
-        .send({ body });
+        .send({ body: `${body}\n\nReviewed ${REVIEW_SHA}` });
 
       expect(res.status).toBe(201);
       expect(mockDb.transaction).toHaveBeenCalledTimes(1);
@@ -4057,11 +4085,126 @@ describe("issue comment reopen routes", () => {
     });
   });
 
+  // R-1: a comment carries no reviewed-candidate echo unless it names the
+  // bound candidate; without one the comment is saved and the stage stays pending.
+  it("saves an APPROVED comment that does not name the bound candidate without approving", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const policy = await createAgentReviewPolicy(reviewerAgentId)!;
+    const issue = createReviewIssue(policy, reviewerAgentId);
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-review-unbound", issueId: issue.id, companyId: issue.companyId, body: "## Review: APPROVED",
+      createdAt: new Date(), updatedAt: new Date(), authorAgentId: reviewerAgentId, authorUserId: null,
+    });
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent", agentId: reviewerAgentId, companyId: "company-1", source: "agent_key", runId: "run-review-unbound",
+      }),
+    )
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: `## Review: APPROVED\n\nReviewed ${"2".repeat(40)}` });
+
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+    // TL-R1-D2/OP-F4: not a silent no-op. The response and the activity log say why.
+    expect(res.body.reviewApproval).toMatchObject({ applied: false, code: "candidate_echo_required", expected: { sha: REVIEW_SHA } });
+    expect(res.body.reviewApproval.message).toMatch(/review stage is still pending/);
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "issue.review_approval_not_applied",
+      details: expect.objectContaining({ commentId: "comment-review-unbound", code: "candidate_echo_required", expected: { sha: REVIEW_SHA } }),
+    }));
+  });
+
+  it("OP-F7: an APPROVED comment on a legacy review with no candidate is saved and answered with candidate_required", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const policy = await createAgentReviewPolicy(reviewerAgentId)!;
+    const base = createReviewIssue(policy, reviewerAgentId);
+    const { candidate: _candidate, stageCoverage: _coverage, ...legacyState } = base.executionState;
+    const issue = { ...base, executionState: legacyState };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-review-legacy", issueId: issue.id, companyId: issue.companyId, body: "## Review: APPROVED",
+      createdAt: new Date(), updatedAt: new Date(), authorAgentId: reviewerAgentId, authorUserId: null,
+    });
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent", agentId: reviewerAgentId, companyId: "company-1", source: "agent_key", runId: "run-review-legacy",
+      }),
+    )
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: `## Review: APPROVED\n\nReviewed ${REVIEW_SHA}` });
+
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(res.body.reviewApproval).toMatchObject({ applied: false, code: "candidate_required" });
+    expect(res.body.reviewApproval.message).toMatch(/Request changes so the author resubmits/);
+  });
+
+  it.each([
+    ["names no candidate", "## Review: APPROVED\n\nLooks good."],
+    ["names an older revision", `## Review: APPROVED\n\nReviewed ${"2".repeat(40)}`],
+  ])("R12-2: a human approval comment that %s does not approve a server-captured candidate", async (_label, body) => {
+    const policy = await normalizePolicy({ stages: [
+      { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", type: "approval", participants: [{ type: "user", userId: "local-board" }] },
+    ] })!;
+    const issue = {
+      ...makeIssue("todo"), status: "in_review", assigneeAgentId: null, assigneeUserId: "local-board", executionPolicy: policy,
+      executionState: {
+        status: "pending", currentStageId: policy.stages[0].id, currentStageIndex: 0, currentStageType: "approval",
+        currentParticipant: { type: "user", userId: "local-board" },
+        returnAssignee: { type: "agent", agentId: "22222222-2222-4222-8222-222222222222" },
+        completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+        // A human PATCH may omit the echo for this candidate (OP-F9); a comment may not.
+        candidate: { ...REVIEW_CANDIDATE, verification: "server_captured",
+          captureRef: { bindingRevision: 1, writerRunId: "55555555-5555-4555-8555-555555555555", eventKey: "e".repeat(64) } },
+        stageCoverage: {},
+      },
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-human-unnamed", issueId: issue.id, companyId: issue.companyId, body,
+      createdAt: new Date(), updatedAt: new Date(), authorAgentId: null, authorUserId: "local-board",
+    });
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body });
+
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(res.body.reviewApproval).toMatchObject({ applied: false, code: "candidate_echo_required", expected: { sha: REVIEW_SHA } });
+  });
+
+  it("R12-3: a named approval comment whose next stage has no eligible participant keeps its own refusal, not a reviewApproval hint", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const authorAgentId = "22222222-2222-4222-8222-222222222222";
+    const policy = await normalizePolicy({ stages: [
+      { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] },
+      { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", type: "approval", participants: [{ type: "agent", agentId: authorAgentId }] },
+    ] })!;
+    const issue = { ...createReviewIssue(policy, reviewerAgentId) };
+    mockIssueService.getById.mockResolvedValue(issue);
+    const body = `## Review: APPROVED\n\nReviewed ${REVIEW_SHA}`;
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent", agentId: reviewerAgentId, companyId: "company-1", source: "agent_key", runId: "run-review-no-eligible",
+      }),
+    )
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body });
+
+    expect(res.status).toBe(422);
+    // An approve never submits, so this is the stage-participant code; no_eligible_reviewer arises only at submit (r11 R12-3).
+    expect(res.body.details).toMatchObject({ code: "no_eligible_stage_participant" });
+    expect(res.body.reviewApproval).toBeUndefined();
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
   it("rolls back the comment when the auto-approval status transition fails", async () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-atomic",
@@ -4108,7 +4251,7 @@ describe("issue comment reopen routes", () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
-    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    const reviewBody = `${"## Review: PAP-580 - APPROVED\n\nLooks good."}\n\nReviewed ${REVIEW_SHA}`;
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-review-missing",
@@ -4194,10 +4337,18 @@ describe("issue comment reopen routes", () => {
         reviewRequest: {
           instructions:
             "Please verify the fix against the reproduction steps and note any residual risk.",
+          candidateSha: REVIEW_SHA,
         },
       });
 
     expect(res.status).toBe(200);
+    // R1-SR-F2: an explicit candidate still hands the service the closure that
+    // re-routes the submit with a lock-time capture on capture-enabled projects.
+    expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({
+      rebindReviewSubmit: expect.any(Function),
+      sourceReviewRequestedCandidate: REVIEW_SHA,
+      expectedExecutionFence: expect.objectContaining({ policyKey: expect.any(String) }),
+    });
     expect(res.body.assigneeAgentId).toBe(
       "33333333-3333-4333-8333-333333333333",
     );
@@ -4231,6 +4382,7 @@ describe("issue comment reopen routes", () => {
               reviewRequest: {
                 instructions:
                   "Please verify the fix against the reproduction steps and note any residual risk.",
+                candidateSha: REVIEW_SHA,
               },
               allowedActions: ["approve", "request_changes"],
             }),

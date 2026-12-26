@@ -152,6 +152,9 @@ describe("issue monitor deferral state", () => {
       requestedStatus: "done",
       requestedAssigneePatch: {},
       actor: { agentId: "22222222-2222-4222-8222-222222222222", userId: null },
+      // R-1: a submit to a review stage names its candidate.
+      candidateSubmission: { kind: "git_commit", sha: "1".repeat(40), repositoryId: "github.com/acme/app", verification: "declared" },
+      reviewedCandidate: { sha: "1".repeat(40) },
       monitorExplicitlyUpdated: false,
     });
     expect((stageRewrite.patch.executionState as Record<string, unknown> | undefined)?.monitorDeferral).toEqual(deferral);

@@ -18,7 +18,7 @@ import {
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
-import type { IssueThreadInteraction } from "@paperclipai/shared";
+import type { AskUserQuestionsPayload, IssueThreadInteraction } from "@paperclipai/shared";
 import { enqueueIssueInteractionChatPublications } from "../services/chat-interaction-publications.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { resolveInboundConversationBinding } from "../services/chat-channels/inbound/conversation-binding.js";
@@ -138,7 +138,7 @@ describeEmbeddedPostgres("owner card push to Telegram", () => {
     const [publication] = await publicationsFor(fixture.companyId, first.id);
     expect(publication).toBeDefined();
     expect(publication.endpointId).toBe(fixture.endpointId);
-    expect(publication.payload.card?.actions?.map((action) => action.label)).toEqual(["Staging", "Production"]);
+    expect(publication.payload.card?.actions?.map((action) => action.label)).toEqual(["Staging", "Production", "Open in Paperclip"]);
     const tokens = await db.select().from(chatActions).where(eq(chatActions.conversationId, publication.conversationId));
     expect(tokens.filter((token) => token.kind === "question_answer")).toHaveLength(2);
 
@@ -153,7 +153,7 @@ describeEmbeddedPostgres("owner card push to Telegram", () => {
     }, { agentId: fixture.agentId });
     const [secondPublication] = await publicationsFor(fixture.companyId, second.id);
     expect(secondPublication.conversationId).toBe(conversation.id);
-    expect(secondPublication.payload.card?.actions?.map((action) => action.label)).toEqual(["Accept", "Reject"]);
+    expect(secondPublication.payload.card?.actions?.map((action) => action.label)).toEqual(["Accept", "Reject", "Open in Paperclip"]);
     expect(await db.select().from(chatConversations).where(eq(chatConversations.issueId, fixture.issueId))).toHaveLength(1);
 
     // The owner-card DM never makes the task look chat-bound, and never
@@ -186,23 +186,24 @@ describeEmbeddedPostgres("owner card push to Telegram", () => {
     }));
   });
 
-  it("formats cards Telegram cannot answer with one tap as text with the task link", async () => {
+  it("steps through several questions, and lists the questions of a card too large for Telegram with the task link", async () => {
     const fixture = await seed();
     await fixture.link("owner-user", "515151", "owner");
-    const interaction = await issueThreadInteractionService(db).create({ id: fixture.issueId, companyId: fixture.companyId }, {
-      kind: "ask_user_questions",
-      payload: {
-        version: 1, title: "Two decisions",
-        questions: [
-          { id: "a", prompt: "First?", selectionMode: "single", options: [{ id: "x", label: "X" }] },
-          { id: "b", prompt: "Second?", selectionMode: "multi", options: [{ id: "y", label: "Y" }, { id: "z", label: "Z" }] },
-        ],
-      },
-    }, { agentId: fixture.agentId });
-    const [publication] = await publicationsFor(fixture.companyId, interaction.id);
+    const create = (questions: AskUserQuestionsPayload["questions"]) => issueThreadInteractionService(db).create(
+      { id: fixture.issueId, companyId: fixture.companyId },
+      { kind: "ask_user_questions", payload: { version: 1, title: "Two decisions", questions } },
+      { agentId: fixture.agentId },
+    );
+    const first = { id: "a", prompt: "First?", selectionMode: "single" as const, options: [{ id: "x", label: "X" }] };
+    const second = { id: "b", prompt: "Second?", selectionMode: "multi" as const, options: [{ id: "y", label: "Y" }, { id: "z", label: "Z" }] };
+    const [wizard] = await publicationsFor(fixture.companyId, (await create([first, second])).id);
+    expect(wizard.payload.card).toMatchObject({ title: "Two decisions", body: "Question 1 of 2\n\nFirst?" });
+    expect(wizard.payload.card?.selection?.options.map((option) => option.label)).toEqual(["X"]);
+
+    const [publication] = await publicationsFor(fixture.companyId, (await create([first, { ...second, helpText: "Details. ".repeat(420) }])).id);
     expect(publication.payload.card?.title).toBe("Two decisions");
     expect(publication.payload.card?.body).toContain("1. First?\n- X");
-    expect(publication.payload.card?.body).toContain("2. Second?\n(choose one or more)\n- Y\n- Z");
+    expect(publication.payload.card?.body).toContain("(choose one or more)\n- Y\n- Z");
     expect(publication.payload.card?.body).toContain(`Answer in Paperclip: https://paperclip.example/issues/${fixture.issueId}`);
     expect(publication.payload.card?.actions).toEqual([expect.objectContaining({ type: "link" })]);
   });

@@ -2,7 +2,7 @@ import * as pullRequestMerge from "../github-pull-request-merge.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentWakeupRequests, agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -82,7 +82,21 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId));
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
-    return { task: task!, decisions, wakes, activities, reviewerId, reviewerAgentId, stageId, agentId, companyId, issueId };
+    const recoveries = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    return { task: task!, decisions, wakes, activities, recoveries, reviewerId, reviewerAgentId, stageId, agentId, companyId, issueId };
+  }
+
+  // R-1 refuses a review submit that names no candidate (candidate_required), and
+  // native completion names none. The completion therefore fails closed: the task
+  // stays open, no reviewer is woken and the recovery action says what is missing.
+  // With unproven evidence the arbiter never maps Done to the stage gate, so the
+  // stored reason is completion_evidence_incomplete and no stage recovery is written.
+  function expectRefusedWithoutCandidate(r: Awaited<ReturnType<typeof finishVerifiedDone>>, options: { unprovenEvidence?: boolean } = {}) {
+    expect(r.task.status).toBe("in_progress");
+    expect(r.decisions.map(row => [row.toStatus, row.reasonCode])).toEqual([["in_progress",
+      options.unprovenEvidence ? "completion_evidence_incomplete" : "execution_stage_transition_rejected"]]);
+    expect(r.wakes.filter(wake => wake.reason === "execution_review_requested")).toEqual([]);
+    if (!options.unprovenEvidence) expect(r.recoveries.map(row => row.nextAction).join("\n")).toContain("reviewRequest.candidateSha");
   }
 
   it("closes verified work on a task without a configured review stage", async () => {
@@ -91,7 +105,7 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     expect(r.decisions.map(row => row.reasonCode)).toEqual(["completion_contract_satisfied"]);
   });
 
-  it("allows an open PR to enter its configured review without claiming completion", async () => {
+  it("does not accept an open PR as completion and starts no review without a candidate", async () => {
     const lookup = vi.fn().mockResolvedValue("open");
     const resolve = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(lookup);
     try {
@@ -100,42 +114,27 @@ describe.skipIf(!support.supported)("native completion with a configured review 
         await db.insert(issueWorkProducts).values({ companyId: run.companyId, issueId: run.nativeIssueId!,
           type: "pull_request", provider: "github", title: "Implementation", status: "ready_for_review",
           url: "https://github.com/example/project/pull/42" });
-        expect(await nativeCompletionFeedback(db, runId, result)).toContain("configured review stage starts");
+        // No candidate, so no review stage starts and the open PR is not accepted as a completion.
+        await expect(nativeCompletionFeedback(db, runId, result)).rejects.toThrow("have not been verified as merged");
       } });
-      expect(r.task.status).toBe("in_review");
-      expect(r.decisions.map(row => row.reasonCode)).toEqual(["execution_stage_review_required"]);
-      expect(lookup).not.toHaveBeenCalled();
+      expect(r.task.status).toBe("in_progress");
+      expect(r.task.status).not.toBe("done");
+      expect(r.wakes.filter(wake => wake.reason === "execution_review_requested")).toEqual([]);
     } finally { resolve.mockRestore(); }
   });
 
-  it("starts the configured human review stage instead of closing verified work", async () => {
+  it("refuses to start the configured human review stage without a candidate and keeps the task open", async () => {
     const r = await finishVerifiedDone({ stage: "user", monitor: true });
-    expect(r.task).toMatchObject({ status: "in_review", assigneeUserId: r.reviewerId, assigneeAgentId: null, monitorNextCheckAt: null });
-    expect(r.task.executionState).toMatchObject({ status: "pending", currentStageId: r.stageId, currentStageType: "review",
-      currentParticipant: { type: "user", userId: r.reviewerId }, returnAssignee: { type: "agent", agentId: r.agentId } });
-    expect((r.task.executionPolicy as Record<string, unknown>).monitor ?? null).toBeNull();
-    expect(r.decisions.map(row => [row.toStatus, row.reasonCode])).toEqual([["in_review", "execution_stage_review_required"]]);
-    expect(r.wakes.filter(wake => wake.reason === "execution_review_requested")).toEqual([]);
-    const updatedActivity = r.activities.find(entry => entry.action === "issue.updated");
-    expect(updatedActivity?.details).toMatchObject({
-      source: "native_status_decision",
-      previousAssigneeAgentId: r.agentId,
-      assigneeAgentId: null,
-      previousAssigneeUserId: null,
-      assigneeUserId: r.reviewerId,
-      changes: {
-        assigneeAgentId: { from: r.agentId, to: null },
-        assigneeUserId: { from: null, to: r.reviewerId },
-      },
-    });
+    expectRefusedWithoutCandidate(r);
+    expect(r.task).toMatchObject({ assigneeUserId: null, assigneeAgentId: r.agentId });
+    expect(r.task.executionState ?? null).toBeNull();
   });
 
-  it("starts the configured review for a clean done claim whose evidence only the reviewer can accept", async () => {
+  it("refuses a clean done claim whose evidence only the reviewer can accept when no candidate is named", async () => {
     const r = await finishVerifiedDone({ stage: "user", unprovenEvidence: true });
-    expect(r.task).toMatchObject({ status: "in_review", assigneeUserId: r.reviewerId });
-    expect(r.task.executionState).toMatchObject({ status: "pending", currentParticipant: { type: "user", userId: r.reviewerId } });
-    expect(r.decisions.map(row => [row.toStatus, row.reasonCode])).toEqual([["in_review", "execution_stage_review_required"]]);
-    expect(r.wakes.filter(wake => wake.agentId === r.agentId)).toEqual([]);
+    expectRefusedWithoutCandidate(r, { unprovenEvidence: true });
+    expect(r.task.assigneeUserId).toBeNull();
+    expect(r.task.executionState ?? null).toBeNull();
   });
 
   it("still requires proven evidence to close a task without a configured review", async () => {
@@ -144,21 +143,12 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     expect(r.decisions.map(row => row.reasonCode)).toEqual(["completion_evidence_incomplete"]);
   });
 
-  it("starts a configured agent review stage and wakes that reviewer", async () => {
+  it("refuses to start a configured agent review stage without a candidate and wakes no reviewer", async () => {
     const r = await finishVerifiedDone({ stage: "agent" });
-    expect(r.task).toMatchObject({ status: "in_review", assigneeAgentId: r.reviewerAgentId, assigneeUserId: null });
-    expect(r.task.executionState).toMatchObject({ status: "pending", currentParticipant: { type: "agent", agentId: r.reviewerAgentId } });
-    expect(r.wakes.filter(wake => wake.reason === "execution_review_requested"))
-      .toEqual([expect.objectContaining({ agentId: r.reviewerAgentId, status: "queued" })]);
-    const updatedActivity = r.activities.find(entry => entry.action === "issue.updated");
-    expect(updatedActivity?.details).toMatchObject({
-      source: "native_status_decision",
-      previousAssigneeAgentId: r.agentId,
-      assigneeAgentId: r.reviewerAgentId,
-      changes: {
-        assigneeAgentId: { from: r.agentId, to: r.reviewerAgentId },
-      },
-    });
+    expectRefusedWithoutCandidate(r);
+    expect(r.task).toMatchObject({ assigneeAgentId: r.agentId, assigneeUserId: null });
+    expect(r.wakes.filter(wake => wake.agentId === r.reviewerAgentId)).toEqual([]);
+    expect(r.task.executionState ?? null).toBeNull();
   });
 
   it("keeps the task open when the policy refuses Done for a live review cycle", async () => {
@@ -167,37 +157,34 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     expect(r.decisions.map(row => [row.toStatus, row.reasonCode])).toEqual([["in_progress", "execution_stage_transition_rejected"]]);
   });
 
-  it("tells the worker the configured stage requests the review", async () => {
-    await finishVerifiedDone({ stage: "user", beforeFinish: async (runId, result) => {
+  // Known limitation (listed in the OSA-1234 HANDOFF): with no candidate the review is
+  // refused at commit, but the worker is still told "Completion report accepted". The
+  // text below is what the worker hears today; the follow-up r1-native-review-candidate-entry
+  // corrects it.
+  it("tells the worker only that the completion report was accepted when the stage cannot start without a candidate", async () => {
+    const r = await finishVerifiedDone({ stage: "user", beforeFinish: async (runId, result) => {
       const accepted = await nativeCompletionFeedback(db, runId, result);
-      expect(accepted).toContain("configured review stage starts after this turn");
-      expect(accepted).toContain("do not say the task is done");
+      expect(accepted).toContain("Completion report accepted");
+      expect(accepted).not.toContain("configured review stage starts after this turn");
       const review = { kind: "review" as const, summary: "Riley: please review the site.", ownerClass: "human" as const };
       await expect(nativeCompletionFeedback(db, runId, { ...result, reportedWorkDisposition: "needs_review", attentionRequests: [review] }))
-        .rejects.toThrow("Report done once the work is complete and verified");
-      await expect(nativeCompletionFeedback(db, runId, { ...result, reportedWorkDisposition: "needs_review",
-        attentionRequests: [review, { kind: "human_input", summary: "Which signup URL?", ownerClass: "human" }] }))
-        .rejects.toThrow("configured review stage with its own reviewer");
-      await expect(nativeCompletionFeedback(db, runId, { ...result, reportedWorkDisposition: "needs_review" }))
-        .rejects.toThrow("configured review stage with its own reviewer");
+        .resolves.not.toContain("configured review stage");
       await expect(nativeCompletionFeedback(db, runId, { ...result, reportedWorkDisposition: "needs_review",
         attentionRequests: [{ kind: "approval", summary: "Approve the page-service call.", ownerClass: "human" }] }))
         .resolves.not.toContain("configured review stage");
     } });
+    expectRefusedWithoutCandidate(r);
   });
 
-  it("routes a finished needs_review report that lists only the review as blocking work to the configured stage", async () => {
-    await finishVerifiedDone({ stage: "user", unprovenEvidence: true, beforeFinish: async (runId, result) => {
+  it("does not start the configured stage for a needs_review report that lists only the review as blocking work", async () => {
+    const r = await finishVerifiedDone({ stage: "user", unprovenEvidence: true, beforeFinish: async (runId, result) => {
       const reviewOnly = { ...result.completionClaim,
         remainingWork: [{ description: "Independent human review of the prepared website.html deliverable.", blocksCompletion: true }] };
       const review = { kind: "review" as const, summary: "Independent human review of website.html by Riley.", ownerClass: "human" as const };
       await expect(nativeCompletionFeedback(db, runId, { ...result, reportedWorkDisposition: "needs_review",
-        completionClaim: reviewOnly, attentionRequests: [review] })).rejects.toThrow("configured review stage with its own reviewer");
-      await expect(nativeCompletionFeedback(db, runId, { ...result, reportedWorkDisposition: "needs_review", completionClaim: reviewOnly }))
-        .rejects.toThrow("without listing that review as remaining work");
-      await expect(nativeCompletionFeedback(db, runId, { ...result, completionClaim: reviewOnly }))
-        .rejects.toThrow("configured review stage with its own reviewer");
+        completionClaim: reviewOnly, attentionRequests: [review] })).resolves.not.toContain("configured review stage");
     } });
+    expectRefusedWithoutCandidate(r, { unprovenEvidence: true });
   });
 
   it("keeps the generic done rejection for unfinished work without a configured review stage", async () => {

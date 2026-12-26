@@ -69,19 +69,29 @@ There is no downgrade path that preserves audit history. If you must roll back, 
 
 ## Verification commands
 
+Board calls send the key to curl on stdin through `board_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+board_curl() { # curl with the BOARD_API_KEY sent on stdin, never in an argument
+  ( set +x
+    case "$BOARD_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$BOARD_API_KEY" | curl -q -K - "$@" )
+}
+```
+
 After upgrading, run these to confirm the stack is healthy:
 
 ```sh
 # Sanity-check runtime health
-curl -fsS -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-health" | jq '{status, alerts}'
 
 # Install the bundled example + run the smoke
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/examples/safe-read-only-todo-kv/install" \
   -d '{}' | jq .
 
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/examples/safe-read-only-todo-kv/smoke" \
   -d '{}' | jq '{ok, checks: [.checks[] | {name, ok, decision, reasonCode}]}'
 ```

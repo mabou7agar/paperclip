@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { CardElement } from "chat";
 import type { SafeChatPublicationPayload } from "@paperclipai/shared";
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
@@ -8,6 +9,7 @@ import {
   telegramPublicationCard,
   type TelegramCardState,
 } from "./interaction-cards.js";
+import type { TelegramWizardDraft } from "./question-wizard.js";
 
 const TELEGRAM_CARD_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const TELEGRAM_CARD_STATE_CAS_ATTEMPTS = 16;
@@ -27,6 +29,28 @@ export class TelegramCardRenderPersistError extends Error {
     this.name = "TelegramCardRenderPersistError";
   }
 }
+
+/** Thrown by a state update to refuse an input without writing anything. */
+export class TelegramCardInputRefusal extends Error {}
+
+type TelegramCardDrawing = { card: CardElement | null; fallbackText: string };
+/** A card is a stored payload, or is drawn from its state when each step differs. */
+type TelegramCardSource =
+  | { payload: SafeChatPublicationPayload; render?: undefined }
+  | { payload?: undefined; render: (state: TelegramCardState) => TelegramCardDrawing };
+
+function drawCard(source: TelegramCardSource, state: TelegramCardState): TelegramCardDrawing {
+  return source.render
+    ? source.render(state)
+    : { card: telegramPublicationCard(source.payload, state), fallbackText: source.payload.text };
+}
+
+export type TelegramCardChange =
+  | { status: "rendered" }
+  /** Too many simultaneous updates; nothing was saved. */
+  | { status: "busy" }
+  /** `visible`: the change is on the card. `rolledBack`: the change was undone. */
+  | { status: "failed"; visible: boolean; rolledBack: boolean };
 
 export function cardCallbackMarker(callbackId: string): string {
   return createHash("sha256")
@@ -108,14 +132,30 @@ export function cardStateStorageKey(publicationId: string): string {
   return `telegram-card:${digest}`;
 }
 
+function decodeWizardDraft(raw: unknown): TelegramWizardDraft | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const draft = raw as TelegramWizardDraft;
+  const answers = draft.answers && typeof draft.answers === "object" ? Object.values(draft.answers) : null;
+  return Number.isSafeInteger(draft.step) && draft.step >= 0 &&
+    (draft.owner === null || (typeof draft.owner?.principalId === "string" && typeof draft.owner.userId === "string")) &&
+    answers?.every((answer) => Array.isArray(answer?.optionIds) &&
+      answer.optionIds.every((id) => typeof id === "string") &&
+      (answer.otherText === undefined || typeof answer.otherText === "string"))
+    ? draft
+    : null;
+}
+
 export function decodeCardState(raw: unknown): TelegramCardState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const record = raw as {
     page?: unknown;
     selectedActionIds?: unknown;
     appliedCallbacks?: unknown;
+    wizard?: unknown;
   };
+  const wizard = decodeWizardDraft(record.wizard);
   return {
+    ...(wizard ? { wizard } : {}),
     page:
       typeof record.page === "number" &&
       Number.isSafeInteger(record.page) &&
@@ -681,11 +721,10 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       .catch(() => false);
   }
 
-  async function syncCardMessage(input: {
+  async function syncCardMessage(input: TelegramCardSource & {
     companyId: string;
     endpointId: string;
     publicationId: string;
-    payload: SafeChatPublicationPayload;
     runtimeThread: ReturnType<ChatEndpointRuntime["thread"]>;
     messageId: string;
     initialState: TelegramCardState;
@@ -743,7 +782,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
           targetVersion = beforeEdit.version;
           entries = targetState.appliedCallbacks ?? [];
         }
-        const card = telegramPublicationCard(input.payload, targetState);
+        const { card, fallbackText } = drawCard(input, targetState);
         if (!card) return;
         try {
           await input.runtimeThread.adapter.editMessage(
@@ -751,7 +790,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
             input.messageId,
             {
               card,
-              fallbackText: input.payload.text,
+              fallbackText,
             },
           );
         } catch (error) {
@@ -834,7 +873,67 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     }
   }
 
+  function hasAppliedCallback(state: TelegramCardState, callbackId: string): boolean {
+    return findCallbackEntry(state, cardCallbackMarker(callbackId)) !== null;
+  }
+
+  /**
+   * Saves one change exactly once per callback and redraws the card. When the
+   * redraw fails, the change is undone unless it may already be visible.
+   */
+  async function changeCard(input: TelegramCardSource & {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    callbackId: string | null;
+    initialState: () => TelegramCardState;
+    apply: (current: TelegramCardState) => TelegramCardState;
+    revert?: (current: TelegramCardState) => TelegramCardState;
+    thread: () => Promise<ReturnType<ChatEndpointRuntime["thread"]>>;
+    messageId: string;
+  }): Promise<TelegramCardChange> {
+    const { companyId, endpointId, publicationId } = input;
+    let update: TelegramCardCallbackUpdate;
+    try {
+      update = await applyCardCallbackCas(input);
+    } catch (error) {
+      if (error instanceof TelegramCardInputRefusal) throw error;
+      return { status: "busy" };
+    }
+    if (!drawCard(input, update.nextState).card) return { status: "rendered" };
+    const runtimeThread = await input.thread();
+    let rolledBack: boolean | null = null;
+    const rollback = async () => {
+      rolledBack = await rollbackCardCallback({ companyId, endpointId, publicationId, update });
+    };
+    try {
+      await syncCardMessage({
+        companyId,
+        endpointId,
+        publicationId,
+        ...(input.render ? { render: input.render } : { payload: input.payload }),
+        runtimeThread,
+        messageId: input.messageId,
+        initialState: update.nextState,
+        initialVersion: update.writtenVersion,
+        onRenderFailure: rollback,
+      });
+      return { status: "rendered" };
+    } catch (error) {
+      if (error instanceof TelegramCardRenderPersistError) {
+        return { status: "failed", visible: false, rolledBack: false };
+      }
+      if (rolledBack === null) await rollback();
+      const visible = !rolledBack && update.appliedEntry
+        ? await isCardCallbackRendered(companyId, endpointId, publicationId, update.appliedEntry).catch(() => false)
+        : false;
+      return { status: "failed", visible, rolledBack: Boolean(rolledBack) };
+    }
+  }
+
   return {
+    changeCard,
+    hasAppliedCallback,
     loadCardState,
     loadRenderedSelection,
     loadConfirmedSelection,

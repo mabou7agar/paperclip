@@ -217,6 +217,23 @@ vi.mock("../services/review-escalation-agent.js", async (importOriginal) => ({
   assertReviewEscalationAgent: mockAssertReviewEscalationAgent,
 }));
 
+// R-1: the route resolves a declared candidate's repository from the task's
+// workspaces; this suite mocks the database, so the resolution is a double.
+vi.mock("../services/review-candidate-resolution.js", () => ({
+  resolveReviewCandidateSubmission: async (_db: unknown, _task: unknown, input: { candidateSha?: string | null }) =>
+    input.candidateSha ? { kind: "git_commit", sha: input.candidateSha, repositoryId: "github.com/acme/app", verification: "declared" } : undefined,
+}));
+const REVIEW_SHA = "1".repeat(40);
+// R-1: a pending review carries the candidate it was submitted at.
+const BOUND_CANDIDATE = {
+  candidate: {
+    generation: 1, kind: "git_commit", sha: REVIEW_SHA, repositoryId: "github.com/acme/app", documentRevisionId: null,
+    verification: "declared", captureRef: null, setByAgentId: null, setByUserId: null, setByRunId: null,
+    setAt: "2026-12-01T00:00:00.000Z",
+  },
+  stageCoverage: {},
+};
+
 describe("issue execution policy routes", () => {
   beforeAll(async () => {
     vi.resetModules();
@@ -853,7 +870,7 @@ describe("issue execution policy routes", () => {
       runId: "55555555-5555-4555-8555-555555555555",
     }))
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-      .send({ status: "in_review", executionPolicy: policy });
+      .send({ status: "in_review", executionPolicy: policy, reviewRequest: { instructions: "Review the change.", candidateSha: REVIEW_SHA } });
 
     expect(res.status).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalledWith(
@@ -1240,6 +1257,7 @@ describe("issue execution policy routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        ...BOUND_CANDIDATE,
       },
     };
     mockIssueService.getById.mockResolvedValue(issue);
@@ -1264,7 +1282,7 @@ describe("issue execution policy routes", () => {
       runId: "55555555-5555-4555-8555-555555555555",
     }))
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-      .send({ status: "done", comment: "Approved after review." });
+      .send({ status: "done", comment: "Approved after review.", reviewedCandidate: { sha: REVIEW_SHA } });
   }
 
   it("hands a stage approval to the next participant when no reply is queued", async () => {
@@ -1329,7 +1347,7 @@ describe("issue execution policy routes", () => {
       runId: "55555555-5555-4555-8555-555555555555",
     }))
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-      .send({ status: "in_review" });
+      .send({ status: "in_review", reviewRequest: { instructions: "Review the change.", candidateSha: REVIEW_SHA } });
 
     expect(res.status).toBe(409);
     expect(res.body.details.code).toBe("interaction_response_queued");
@@ -1836,6 +1854,7 @@ describe("issue execution policy routes", () => {
           completedStageIds: [],
           lastDecisionId: null,
           lastDecisionOutcome: null,
+          ...BOUND_CANDIDATE,
         },
         monitorAttemptCount: 0,
         monitorNextCheckAt: null,
@@ -1871,6 +1890,7 @@ describe("issue execution policy routes", () => {
         .send({
           status: "done",
           comment: "Approved after review",
+          reviewedCandidate: { sha: REVIEW_SHA },
           expectedExecutionStageId: stage1Id,
           expectedExecutionStageAttemptId: attempt1Id,
         });
@@ -1892,7 +1912,8 @@ describe("issue execution policy routes", () => {
           stageType: "approval",
           actorUserId: "local-board",
           outcome: "approved",
-          body: "Approved after review",
+          // R-1 appends the review coverage receipt to the decision body.
+          body: expect.stringContaining("Approved after review"),
         }),
       );
       expect(mockIssueService.addComment).toHaveBeenCalled();
@@ -1967,6 +1988,7 @@ describe("issue execution policy routes", () => {
         .send({
           status: "done",
           comment: "Concurrent approval",
+          reviewedCandidate: { sha: REVIEW_SHA },
           expectedExecutionStageId: stage1Id,
         });
 

@@ -312,7 +312,10 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         participants: [{ id: randomUUID(), ...participant }], approvalsNeeded: 1 }], commentRequired: true },
       executionState: { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
         currentParticipant: participant, returnAssignee, completedStageIds: [], changesRequestedCount: 0,
-        lastDecisionId: null, lastDecisionOutcome: null, monitor: null, reviewRequest: null },
+        // R-1: the stage reviews a bound candidate.
+        candidate: { generation: 1, kind: "git_commit", sha: "1".repeat(40), repositoryId: "github.com/acme/app", documentRevisionId: null,
+          verification: "declared", captureRef: null, setByAgentId: null, setByUserId: null, setByRunId: null, setAt: "2026-12-01T00:00:00.000Z" },
+        stageCoverage: {}, lastDecisionId: null, lastDecisionOutcome: null, monitor: null, reviewRequest: null },
     }).returning();
     const obsoleteInteractionId = randomUUID();
     if (change === "interaction") {
@@ -341,7 +344,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
       const transition = applyIssueExecutionPolicyTransition({ issue: current,
         policy: normalizeIssueExecutionPolicy(current.executionPolicy), requestedStatus: "done",
-        requestedAssigneePatch: {}, actor: { agentId: recipient.id }, commentBody: "Accept the frozen fixture candidate",
+        requestedAssigneePatch: {}, actor: { agentId: recipient.id }, reviewedCandidate: { sha: "1".repeat(40) }, commentBody: "Accept the frozen fixture candidate",
       });
       expect(transition.decision?.outcome).toBe("approved");
       await db.transaction(async tx => {

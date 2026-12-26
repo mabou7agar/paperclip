@@ -7,6 +7,7 @@ import type {
   SafeChatPublicationPayload,
 } from "@paperclipai/shared";
 import { parseQuestionInteractionAnswers } from "../../question-interaction-answers.js";
+import type { TelegramWizardDraft } from "./question-wizard.js";
 
 export const TELEGRAM_INLINE_PAGE_SIZE = 6;
 export const TELEGRAM_UNPAGINATED_MAX_OPTIONS = 8;
@@ -15,6 +16,8 @@ export interface TelegramCardState {
   page: number;
   selectedActionIds?: string[];
   appliedCallbacks?: string[];
+  /** Draft answers and position of a question wizard card. */
+  wizard?: TelegramWizardDraft;
 }
 
 export function nativeTelegramTextQuestion(
@@ -88,20 +91,28 @@ export async function validateTelegramQuestionTextAnswer(
   if (!interaction.payload.questionSet) return { ok: true, value };
   try {
     await parseQuestionInteractionAnswers(
-      interaction.payload.questionSet,
+      // Check this answer alone: other questions of the card may still be open.
+      {
+        ...interaction.payload.questionSet,
+        questions: interaction.payload.questionSet.questions.filter((item) => item.id === question.id),
+      },
       [{ questionId: question.id, optionIds: [], otherText: value }],
       interaction.payload.questions,
     );
     return { ok: true, value };
   } catch (error) {
-    return {
-      ok: false,
-      error:
-        error instanceof Error && error.message.trim()
-          ? error.message.trim()
-          : "Invalid answer.",
-    };
+    return { ok: false, error: answerProblem(error) };
   }
+}
+
+/** Turns "/response/answers/port: must be at least 1" into a sentence for the person. */
+function answerProblem(error: unknown): string {
+  if (!(error instanceof Error) || !error.message.trim()) return "Invalid answer.";
+  const path = (error as { path?: unknown }).path;
+  const message = error.message.trim();
+  return typeof path === "string" && message.startsWith(`${path}: `)
+    ? `Your answer ${message.slice(path.length + 2)}.`
+    : message;
 }
 
 /**
@@ -124,6 +135,7 @@ export function buildTelegramInteractionActionRows(input: {
   customAnswer: { actionId: string; questionId: string } | null;
   multiToggleTokens: string[];
   textQuestionId: string | null;
+  rejectReason: { actionId: string; rejectActionId: string } | null;
 }): Array<typeof chatActions.$inferInsert> {
   const rows: Array<typeof chatActions.$inferInsert> = [];
   if (input.paginationTokens) {
@@ -178,6 +190,24 @@ export function buildTelegramInteractionActionRows(input: {
       status: "issued",
     });
   }
+  if (input.rejectReason) {
+    rows.push({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      conversationId: input.conversationId,
+      kind: "telegram_card_control",
+      providerActionId: input.rejectReason.actionId,
+      payload: {
+        version: 1,
+        control: "reject_reason",
+        publicationId: input.publicationId,
+        interactionId: input.interactionId,
+        rejectActionId: input.rejectReason.rejectActionId,
+        expiresAt: input.expiresAt,
+      },
+      status: "issued",
+    });
+  }
   for (const toggleToken of input.multiToggleTokens) {
     rows.push({
       companyId: input.companyId,
@@ -227,10 +257,69 @@ export function defaultSelectionTokens(
 
 const TELEGRAM_CARD_BODY_MAX_CHARS = 3_200;
 
-function clampTelegramCardBody(body: string): string {
+/** Telegram's 4096-character message limit, less room for a page line and spacing. */
+const TELEGRAM_CARD_RENDERED_MAX_CHARS = 4_000;
+const TELEGRAM_CARD_SHORTENED_NOTE =
+  "This text is shortened here. Read all of it in Paperclip before you decide.";
+
+/** Length after the adapter escapes Markdown punctuation, which it then cuts at 4096. */
+function telegramRenderedLength(text: string): number {
+  return text.length + (text.match(/[\\_*[\]()~`>#+\-=|{}.!]/g)?.length ?? 0);
+}
+
+/** Whether a card is shown whole, leaving `reserve` characters for text added later. */
+export function telegramCardTextFits(title: string, body: string, reserve = 0): boolean {
+  return Array.from(body).length + reserve <= TELEGRAM_CARD_BODY_MAX_CHARS &&
+    telegramRenderedLength(title) + telegramRenderedLength(body) + reserve <= TELEGRAM_CARD_RENDERED_MAX_CHARS;
+}
+
+/**
+ * Why a confirmation must be decided in Paperclip. Checked when the card is
+ * made and again on every tap, so a button sent by an older release is refused.
+ */
+export function telegramConfirmationNeedsPaperclip(
+  interaction: IssueThreadInteraction,
+  card: { title: string; body?: string } | null | undefined,
+): "access_approval" | "too_long" | null {
+  if (interaction.kind !== "request_confirmation" && interaction.kind !== "request_checkbox_confirmation") return null;
+  if (interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization !== undefined) {
+    return "access_approval";
+  }
+  // Nobody may decide on text they could not read.
+  return card && telegramCardTextFits(card.title, card.body ?? "") ? null : "too_long";
+}
+
+const TELEGRAM_BUTTON_LABEL_MAX_CHARS = 80;
+
+/**
+ * Whether a card with one question must be answered in Paperclip, because the
+ * question or its choices cannot be read in full. Checked when the card is
+ * made and again on every tap and reply, so a card sent by an older release is
+ * refused. Question wizard cards check each of their own steps instead.
+ */
+export function telegramQuestionNeedsPaperclip(
+  interaction: IssueThreadInteraction,
+  card: { title: string; body?: string } | null | undefined,
+): boolean {
+  if (interaction.kind !== "ask_user_questions" || interaction.payload.questions.length !== 1) return false;
+  if (!card || !telegramCardTextFits(card.title, card.body ?? "")) return true;
+  // The text lists long choices whole, but their buttons are cut. Two buttons
+  // that read the same after the cut cannot be told apart.
+  const labels = new Set(interaction.payload.questions[0]!.options.map((option) => option.label));
+  const visible = TELEGRAM_BUTTON_LABEL_MAX_CHARS - "☐ ".length - 1;
+  return new Set([...labels].map((label) => label.slice(0, visible))).size < labels.size;
+}
+
+/** Never cuts silently: a shortened card says so and points to Paperclip. */
+function clampTelegramCardBody(title: string, body: string): string {
+  if (telegramCardTextFits(title, body)) return body;
   const points = Array.from(body);
-  if (points.length <= TELEGRAM_CARD_BODY_MAX_CHARS) return body;
-  return `${points.slice(0, TELEGRAM_CARD_BODY_MAX_CHARS - 1).join("").trimEnd()}…`;
+  let end = Math.min(points.length, TELEGRAM_CARD_BODY_MAX_CHARS);
+  for (;;) {
+    const shortened = `${points.slice(0, end).join("").trimEnd()}…\n\n${TELEGRAM_CARD_SHORTENED_NOTE}`;
+    if (end <= 0 || telegramCardTextFits(title, shortened)) return shortened;
+    end -= 50;
+  }
 }
 
 /**
@@ -245,7 +334,7 @@ export function telegramPublicationCard(
   const card = payload.card;
   if (!card) return null;
   const children: CardElement["children"] = [];
-  if (card.body) children.push(CardText(clampTelegramCardBody(card.body)));
+  if (card.body) children.push(CardText(clampTelegramCardBody(card.title, card.body)));
 
   const selection = card.selection;
   const footerActions = (card.actions ?? []).map((action) =>
@@ -294,7 +383,7 @@ export function telegramPublicationCard(
         Actions([
           Button({
             id: option.actionId,
-            label: `${prefix}${option.label}`.slice(0, 80),
+            label: `${prefix}${option.label}`.slice(0, TELEGRAM_BUTTON_LABEL_MAX_CHARS),
             style: "default",
             value: undefined,
           }),

@@ -294,4 +294,53 @@ describe("ExecutionStageDecisionCard", () => {
     act(() => setTextareaValue(nextTextarea, "Round 2 approved"));
     expect(container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]')!.disabled).toBe(false);
   });
+
+  const SHA = "a".repeat(40);
+  const REVISION_ID = "66666666-6666-4666-8666-666666666666";
+  const candidateBase = {
+    generation: 1, sha: null, repositoryId: null, documentRevisionId: null, captureRef: null,
+    setByAgentId: null, setByUserId: "u", setByRunId: null, setAt: "2026-12-25T00:00:00.000Z",
+  };
+
+  function withCandidate(candidate: Record<string, unknown> | null) {
+    const base = makeIssue();
+    return makeIssue({ executionState: { ...base.executionState!, candidate } as Issue["executionState"] });
+  }
+
+  async function approveWith(issue: Issue, onSubmit: (data: Record<string, unknown>) => unknown) {
+    act(() => {
+      root.render(<ExecutionStageDecisionCard issue={issue} currentUserId="approver-1" onSubmit={onSubmit as never} />);
+    });
+    act(() => setTextareaValue(container.querySelector("textarea")!, "Looks right."));
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]')!.click();
+    });
+  }
+
+  it("shows the commit under review and sends it back as reviewedCandidate", async () => {
+    const onSubmit = vi.fn(async () => true);
+    await approveWith(withCandidate({
+      ...candidateBase, kind: "git_commit", sha: SHA, repositoryId: "github.com/osarh-admin/osarh-pro", verification: "declared",
+    }), onSubmit);
+    expect(container.querySelector('[data-testid="execution-stage-candidate"]')?.textContent).toContain(SHA);
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ status: "done", reviewedCandidate: { sha: SHA } }));
+  });
+
+  it("shows the document revision under review and sends it back as reviewedCandidate", async () => {
+    const onSubmit = vi.fn(async () => true);
+    await approveWith(withCandidate({
+      ...candidateBase, kind: "document_revision", documentRevisionId: REVISION_ID, verification: "server_verified_document",
+    }), onSubmit);
+    expect(container.querySelector('[data-testid="execution-stage-candidate"]')?.textContent).toContain(REVISION_ID);
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ reviewedCandidate: { documentRevisionId: REVISION_ID } }));
+  });
+
+  it("sends no reviewedCandidate when the review has none, and shows the server's reason on refusal", async () => {
+    const onSubmit = vi.fn(async (_data: Record<string, unknown>) => ({ ok: false as const, reason: "This review has no bound candidate." }));
+    await approveWith(withCandidate(null), onSubmit);
+    expect(onSubmit.mock.calls[0]![0]).not.toHaveProperty("reviewedCandidate");
+    expect(container.querySelector('[data-testid="execution-stage-candidate"]')?.textContent).toContain("No commit");
+    expect(container.querySelector('[data-testid="execution-stage-refusal"]')?.textContent).toBe("This review has no bound candidate.");
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]')?.disabled).toBe(false);
+  });
 });

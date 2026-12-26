@@ -283,13 +283,18 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        // R-1: the stage reviews a bound candidate, and the signoff echoes it.
+        candidate: { generation: 1, kind: "git_commit", sha: "1".repeat(40), repositoryId: "github.com/acme/app",
+          documentRevisionId: null, verification: "declared", captureRef: null, setByAgentId: seeded.peerAgentId,
+          setByUserId: null, setByRunId: null, setAt: "2026-12-01T00:00:00.000Z" },
+        stageCoverage: {},
       },
     }).where(eq(issues.id, issueId));
     const stageRunId = await seedRun(seeded.companyId, seeded.assigneeAgentId, issueId);
 
     const res = await request(app(agentActor(seeded.companyId, seeded.assigneeAgentId, stageRunId)))
       .patch(`/api/issues/${issueId}`)
-      .send({ status: "done", comment: "Stage signoff." });
+      .send({ status: "done", comment: "Stage signoff.", reviewedCandidate: { sha: "1".repeat(40) } });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body).toMatchObject({ id: issueId, status: "done" });

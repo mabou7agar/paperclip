@@ -1,5 +1,5 @@
 {
-  "id": "df777e6d-e303-492b-bb8c-0d4e5c8f6f82",
+  "id": "e8e67b2d-b8c6-4eb6-b991-202001bf455d",
   "prevId": "3011edc6-6acc-4f58-b4f5-67e0657dac45",
   "version": "7",
   "dialect": "postgresql",
@@ -46696,6 +46696,72 @@
           "primaryKey": false,
           "notNull": false
         },
+        "candidate_kind": {
+          "name": "candidate_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "candidate_sha": {
+          "name": "candidate_sha",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "candidate_repository_id": {
+          "name": "candidate_repository_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "candidate_document_revision_id": {
+          "name": "candidate_document_revision_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "candidate_generation": {
+          "name": "candidate_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "candidate_trust": {
+          "name": "candidate_trust",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "scope_type": {
+          "name": "scope_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "scope_base_sha": {
+          "name": "scope_base_sha",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_attempt_id": {
+          "name": "review_attempt_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stage_attempt_id": {
+          "name": "stage_attempt_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_round": {
+          "name": "review_round",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -46759,6 +46825,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "issue_execution_decisions_stage_attempt_uq": {
+          "name": "issue_execution_decisions_stage_attempt_uq",
+          "columns": [
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "stage_attempt_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"issue_execution_decisions\".\"stage_attempt_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -46818,7 +46906,20 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "issue_execution_decisions_candidate_kind_chk": {
+          "name": "issue_execution_decisions_candidate_kind_chk",
+          "value": "\"issue_execution_decisions\".\"candidate_kind\" IS NULL OR \"issue_execution_decisions\".\"candidate_kind\" IN ('git_commit', 'document_revision')"
+        },
+        "issue_execution_decisions_candidate_git_chk": {
+          "name": "issue_execution_decisions_candidate_git_chk",
+          "value": "\"issue_execution_decisions\".\"candidate_kind\" IS DISTINCT FROM 'git_commit' OR (\"issue_execution_decisions\".\"candidate_sha\" ~ '^[a-f0-9]{40}$' AND \"issue_execution_decisions\".\"candidate_document_revision_id\" IS NULL)"
+        },
+        "issue_execution_decisions_candidate_doc_chk": {
+          "name": "issue_execution_decisions_candidate_doc_chk",
+          "value": "\"issue_execution_decisions\".\"candidate_kind\" IS DISTINCT FROM 'document_revision' OR (\"issue_execution_decisions\".\"candidate_document_revision_id\" IS NOT NULL AND \"issue_execution_decisions\".\"candidate_sha\" IS NULL)"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.issue_inbox_archives": {
@@ -78347,290 +78448,6 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.web_push_deliveries": {
-      "name": "web_push_deliveries",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "subscription_id": {
-          "name": "subscription_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "source_kind": {
-          "name": "source_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "source_id": {
-          "name": "source_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "attempts": {
-          "name": "attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "next_attempt_at": {
-          "name": "next_attempt_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "last_error_code": {
-          "name": "last_error_code",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "sent_at": {
-          "name": "sent_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "web_push_deliveries_card_device_uq": {
-          "name": "web_push_deliveries_card_device_uq",
-          "columns": [
-            {
-              "expression": "subscription_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "source_kind",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "source_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "web_push_deliveries_due_idx": {
-          "name": "web_push_deliveries_due_idx",
-          "columns": [
-            {
-              "expression": "next_attempt_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"web_push_deliveries\".\"status\" in ('pending', 'sending')",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "web_push_deliveries_company_idx": {
-          "name": "web_push_deliveries_company_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "web_push_deliveries_company_id_companies_id_fk": {
-          "name": "web_push_deliveries_company_id_companies_id_fk",
-          "tableFrom": "web_push_deliveries",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "web_push_deliveries_subscription_id_web_push_subscriptions_id_fk": {
-          "name": "web_push_deliveries_subscription_id_web_push_subscriptions_id_fk",
-          "tableFrom": "web_push_deliveries",
-          "tableTo": "web_push_subscriptions",
-          "columnsFrom": [
-            "subscription_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.web_push_subscriptions": {
-      "name": "web_push_subscriptions",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "endpoint": {
-          "name": "endpoint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "p256dh_key": {
-          "name": "p256dh_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "auth_key": {
-          "name": "auth_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "device_label": {
-          "name": "device_label",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "last_success_at": {
-          "name": "last_success_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_failure_at": {
-          "name": "last_failure_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "web_push_subscriptions_endpoint_uq": {
-          "name": "web_push_subscriptions_endpoint_uq",
-          "columns": [
-            {
-              "expression": "endpoint",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "web_push_subscriptions_user_idx": {
-          "name": "web_push_subscriptions_user_idx",
-          "columns": [
-            {
-              "expression": "user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}

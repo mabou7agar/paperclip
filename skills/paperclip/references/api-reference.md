@@ -448,10 +448,32 @@ PATCH /api/issues/:issueId
 
 When the executor finishes work, move the source issue to `in_review`. Paperclip advances the issue to the active stage participant through `executionState.currentParticipant`, and that participant decides through the normal issue update route:
 
-- approve/sign off with `PATCH /api/issues/:issueId` using `{ "status": "done", "comment": "Approved: ..." }`
+- approve/sign off with `PATCH /api/issues/:issueId` using `{ "status": "done", "comment": "Approved: ...", "reviewedCandidate": { "sha": "<full SHA>" } }` (or `{ "documentRevisionId": "<id>" }`), naming the candidate in `executionState.candidate`
 - request changes with `PATCH /api/issues/:issueId` using `{ "status": "in_progress", "comment": "Changes requested: ..." }`
 
-After changes are requested, the executor resubmits with `in_review` (or `done`). Paperclip normally resumes at the stage that requested changes and prefers the same participant. If a stage earlier in policy order is still missing from `executionState.completedStageIds` — for example a review stage inserted after the changes request — that earlier stage runs first, with its participant selected as on a first submission (explicit assignee first, never the executor), and the requesting stage follows once it is approved. Completed stages are not re-run, and the resubmit keeps decisions, `completedStageIds` and review-round counters unchanged.
+**Review is bound to a candidate.** The submit names what is reviewed: `reviewRequest.candidateSha` (full 40-character SHA) plus top-level `candidateRepository` (`host/owner/name` or its URL) when the task has several repositories, or top-level `documentRevisionId` for a revision of a document on the task. On a project with source capture configured the server captures the writer's HEAD instead, and an explicit SHA must match it. An approval covers only that candidate (`executionState.stageCoverage`), and an agent approver must echo it in `reviewedCandidate` (a human may omit the echo only for a server-captured commit or a document). A `## Review: APPROVED` comment, from an agent or a human, counts only if it names the bound full SHA or document revision ID; otherwise the comment is saved, the stage stays pending, and the response carries `reviewApproval: { applied: false, code, message, expected }`.
+
+After changes are requested, the executor resubmits with `in_review` (or `done`) and names the candidate again. The same candidate keeps every stage's coverage and resumes at the first uncovered stage in policy order, which is normally the stage that requested changes, preferring the same participant. A new SHA or revision starts a new candidate generation: every stage re-runs, and the earlier coverage is kept only as a delta base (`reviewedCandidate.scope: { "type": "delta", "baseSha": "..." }`). `completedStageIds` is derived from coverage and is not input. An edit to a stage's participants uncovers that stage. A reopen (done or cancelled back to an open status), removal or replacement of the policy, or a board override (a board decision on a pending stage, or a reassignment to a non-participant) clears the whole review state.
+
+Refusals (422 unless noted; nothing is written):
+
+| `details.code` | When | What to do |
+|---|---|---|
+| `candidate_required` | Submit with no candidate; approve on a review with no coverable candidate (`details.reason: candidate_unverifiable` when the candidate has no repository; `covered_candidate_unconfirmed` when an unnamed submit finds every stage already covered) | Author: name the candidate. Reviewer: request changes so the author resubmits with one |
+| `candidate_repository_unbound` | The SHA's repository is not bound to the task's workspace or project, or the task has none | Name a bound repository, bind it to the project, or submit a `documentRevisionId` |
+| `candidate_repository_required` | Several repositories are bound and none was named | Resubmit with `candidateRepository`, one of `details.boundRepositories` |
+| `candidate_ambiguous` | Both a SHA and a document revision, or `candidateRepository` without a SHA | Name one candidate |
+| `candidate_document_invalid` | The revision is not of a document on this task | Name a revision of this task's document |
+| `candidate_frozen` | A different candidate is named while a stage is pending | Request changes first, then resubmit |
+| `candidate_submitter_invalid` | Someone other than the author names a candidate | Only the author submits |
+| `candidate_echo_required` / `candidate_echo_mismatch` | Approve without, or with a different, `reviewedCandidate` | Echo `details.expected` exactly |
+| `delta_base_uncovered` | A delta approve without this stage's earlier coverage at `baseSha` | Review the whole candidate |
+| `no_eligible_reviewer` | A stage has no participant other than the author and no fallback reviewer | Add an eligible participant or a company fallback reviewer |
+| 409 `execution_state_changed` | The review moved while the request was applied | Re-read the task before deciding again |
+
+Humans use the same API fields: the UI's *Run review now* / *Run approval now* sends no candidate (422 `candidate_required`) and has no `reviewedCandidate` field, so a human submits or approves with `PATCH /api/issues/:issueId` as above, or a board user ends the pending review with a board override (it clears the review state; it does not approve the candidate).
+
+The recovery-resolution route cannot carry a candidate or an echo; a candidate refusal there includes `details.retryWith`, the `PATCH /api/issues/:issueId` to use first.
 
 Agent heartbeat implementations should follow the Paperclip skill's **Execution-policy review/approval wakes** procedure when they are assigned as the active gate participant.
 

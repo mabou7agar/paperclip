@@ -4079,8 +4079,15 @@
     {
       "idx": 584,
       "version": "7",
-      "when": 1798237650589,
-      "tag": "0584_first_doomsday",
+      "when": 1798213612452,
+      "tag": "0584_decision_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 585,
+      "version": "7",
+      "when": 1798284158864,
+      "tag": "0585_omniscient_stardust",
       "breakpoints": true
     }
   ]

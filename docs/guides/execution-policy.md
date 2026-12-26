@@ -54,11 +54,23 @@ interface IssueExecutionState {
   currentStageType: "review" | "approval" | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
   returnAssignee: IssueExecutionStagePrincipal | null;
-  completedStageIds: string[];
+  completedStageIds: string[]; // derived from stageCoverage; never trusted as input
   lastDecisionId: string | null;
   lastDecisionOutcome: "approved" | "changes_requested" | null;
+  // Review binding (R-1):
+  candidate?: {            // what is under review; set at submit
+    generation: number;    // same identity keeps it; any other identity starts the next
+    kind: "git_commit" | "document_revision";
+    sha: string | null; repositoryId: string | null; documentRevisionId: string | null;
+    verification: "server_captured" | "declared" | "server_verified_document";
+  } | null;
+  stageCoverage?: Record<string, StageCoverage>; // stageId → approval at this candidate
+  priorCoverage?: Record<string, StageCoverage>; // earlier generations, delta bases only
+  reviewAttemptId?: string | null;               // new on every submit
 }
 ```
+
+A stage is complete only when its coverage matches the current candidate (generation, SHA and repository, or document revision), the stage's id, type and participants (`stagePolicyKey`), and an accepted trust level.
 
 ### Execution Decisions (table: `issue_execution_decisions`)
 
@@ -120,9 +132,23 @@ interface IssueExecutionDecision {
    - Sets status to `in_progress`
    - Reassigns to the original executor (stored in `returnAssignee`)
    - Sets `executionState.status` to `changes_requested`
-3. **Executor makes changes** and transitions to `done` again.
-4. Runtime routes back to the **same review stage** (not the beginning), with the same reviewer.
-5. This loop continues until the reviewer approves.
+3. **Executor makes changes** and resubmits (`in_review` or `done`), naming the candidate again.
+4. The same candidate (same SHA or document revision) keeps all coverage, so the runtime routes back to the **same review stage** (the first uncovered stage), with the same reviewer. A new SHA or revision starts a new candidate generation and every stage runs again; earlier approvals remain only as delta bases.
+5. This loop continues until every stage is covered at the current candidate.
+
+### Candidate binding
+
+Every review is bound to the exact revision it reviewed.
+
+- **Submit** names the candidate: `reviewRequest.candidateSha` (full 40-character SHA), with top-level `candidateRepository` (`host/owner/name` or its URL) when several repositories are bound to the task, or top-level `documentRevisionId` for a revision of a document on the task. On a project with source capture configured, the server captures the writer's HEAD at submit instead, and an explicit SHA must match it. A document task needs no capture, on submit or when it advances to a later review stage.
+- **Approve** echoes it: `reviewedCandidate: { "sha": "<full SHA>" }` or `{ "documentRevisionId": "<id>" }`, optionally with `scope: { "type": "delta", "baseSha": "<sha>" }` when this stage already covered `baseSha` in an earlier generation. Agents must always echo; a human may omit it for a server-captured commit or a document.
+- **Comment approvals.** A `## Review: APPROVED` (or `decision: approved`) comment from the active participant, agent or human, approves only if it names the bound full SHA or document revision ID. Otherwise it is saved as a comment, the stage stays pending, the response carries `reviewApproval: { applied: false, code, reason, message, expected }`, and an `issue.review_approval_not_applied` activity is recorded.
+- **Humans (board users and user participants).** The UI's *Run review now* / *Run approval now* sends no candidate and is refused with `candidate_required`, and the UI has no field for `reviewedCandidate`. Until the UI carries these fields, a human submits or approves through the API with the same fields as an agent: `reviewRequest.candidateSha` (plus `candidateRepository` / `documentRevisionId` as needed) on submit, and `reviewedCandidate` on approve. A human may omit `reviewedCandidate` on a PATCH approve only for a server-captured commit or a document. A board user can still settle a pending stage with a board override (any non-review status from the board clears the review state); that ends the review rather than approving the candidate.
+- **Reviews from before binding** have no candidate. Their approve returns `candidate_required`: the reviewer requests changes, the author resubmits with a candidate, and every stage runs once at it.
+- **Reassignment while changes are requested.** An authorized assignee change on a task whose `executionState.status` is `changes_requested` makes the new assignee the author (`returnAssignee`), so the new author can resubmit and name the candidate. The replaced author is kept in `executionState.priorAuthors`. No author of the cycle (current or prior) is selected as a reviewer or fallback, and none of their approvals counts: the new author's approvals are dropped from `stageCoverage` and `priorCoverage`, and a delta review on a base approved by any of them is refused with `delta_base_uncovered`. Once a cycle has a reassignment, a stage counts as covered only by a whole review from someone who is not one of the cycle's authors: delta receipts no longer count (current or saved), and a new delta approval is refused with `delta_base_uncovered` (`details.reason: reassigned_cycle_requires_whole_review`). An assignee named in the same request as a submit still names the preferred reviewer and does not rebind the author. A stale reassignment, computed from a state that changed meanwhile, is a 409 `execution_state_changed`.
+- **Resets.** Reopening a done or cancelled task, removing or replacing the policy (new stage ids), and a board override (a board decision on a pending stage, or a reassignment to a non-participant) clear the whole state, including the candidate and coverage. Requesting changes and cancelling between rounds do not. Editing a stage's participants keeps the state but uncovers that stage.
+
+Refusals write nothing. 422 `details.code` values: `candidate_required` (`details.reason: candidate_unverifiable` when the stored candidate has no repository; `covered_candidate_unconfirmed` when an unnamed submit on a capture-enabled project finds every stage already covered: name the candidate), `candidate_repository_unbound`, `candidate_repository_required` (with `details.boundRepositories`), `candidate_ambiguous`, `candidate_document_invalid`, `candidate_frozen`, `candidate_submitter_invalid`, `candidate_echo_required`, `candidate_echo_mismatch` (both with `details.expected`), `delta_base_uncovered`, `no_eligible_reviewer`. A 409 `execution_state_changed` means the review changed while the request was applied: read the task again. The recovery-resolution route cannot carry a candidate; its candidate refusals add `details.retryWith`.
 
 ### Review round cap and escalation
 
@@ -237,7 +263,8 @@ This prevents silent completions where an agent finishes work but leaves no trac
 
 ```bash
 PATCH /api/issues/{issueId}
-{ "status": "done", "comment": "Reviewer decision: approve - implementation and tests look good." }
+{ "status": "done", "comment": "Reviewer decision: approve - implementation and tests look good.",
+  "reviewedCandidate": { "sha": "<full SHA from executionState.candidate>" } }
 ```
 
 To request changes, send the target non-`done` status and the explanation together:
@@ -298,11 +325,26 @@ The active reviewer or approver transitions the issue to `done` with a comment:
 PATCH /api/issues/{issueId}
 {
   "status": "done",
-  "comment": "Reviewed — implementation looks correct, tests pass."
+  "comment": "Reviewed — implementation looks correct, tests pass.",
+  "reviewedCandidate": { "sha": "<full SHA from executionState.candidate>" }
 }
 ```
 
-The runtime determines whether this completes the workflow or advances to the next stage.
+The runtime records the stage's coverage at the candidate, then completes the workflow if every stage is covered, or routes to the first uncovered stage in policy order.
+
+### Submitting for review
+
+```bash
+PATCH /api/issues/{issueId}
+{
+  "status": "in_review",
+  "comment": "Ready for review.",
+  "reviewRequest": { "instructions": "Review the retry handling.", "candidateSha": "<full SHA>" },
+  "candidateRepository": "github.com/acme/app"
+}
+```
+
+`candidateRepository` is needed only when several repositories are bound to the task. For a document, send `"documentRevisionId": "<revision id>"` instead of `candidateSha`.
 
 ### Requesting changes
 
