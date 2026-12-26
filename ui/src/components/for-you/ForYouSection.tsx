@@ -17,7 +17,7 @@ export function ForYouSection({
   return (
     <section aria-labelledby={id} className="space-y-3">
       <div className="flex min-h-8 items-center justify-between gap-3">
-        <h2 id={id} tabIndex={-1} className="text-base font-semibold text-foreground outline-none">
+        <h2 id={id} tabIndex={-1} className="scroll-mt-20 text-base font-semibold text-foreground outline-none">
           {title}
           {count ? <span className="ml-2 tabular-nums text-muted-foreground">{count}</span> : null}
         </h2>

@@ -1,13 +1,12 @@
 import type { ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { AttentionItem } from "@paperclipai/shared";
-import { AttentionQueueRow } from "@/components/AttentionQueueRow";
 import { SignInAgainMessage } from "@/components/ConnectionStatusBanner";
+import { ForYouCard } from "@/components/for-you/ForYouCard";
 import { ForYouNote, ForYouSection } from "@/components/for-you/ForYouSection";
 import { ForYouList, ForYouTaskRow } from "@/components/for-you/ForYouTaskRow";
 import { NotificationsPrompt } from "@/components/for-you/NotificationsPrompt";
 import { StatusGlyph } from "@/components/StatusGlyph";
-import { waitingGuidance } from "@/lib/for-you";
 
 const companyId = "company-storybook";
 const at = "2026-10-30T11:00:00Z";
@@ -25,6 +24,33 @@ const approval = {
   stale: null, required: true, changeFingerprint: "fixture", closeModes: ["archive", "snooze"], obligationKey: null, obligationLeadId: null,
   project: null, workspace: null, expiresAt: null, ruleKey: null, originAgentName: "Nora", queues: [], shelf: false,
   retentionDays: 30, keep: false, archivedAt: null, retentionVersion: 1, decideBy: null, decideByAttribution: null, detail: null,
+} as unknown as AttentionItem;
+
+function interaction(id: string, kind: string, title: string, payload: Record<string, unknown>) {
+  return {
+    ...approval, id, sourceKind: "issue_thread_interaction", detail: null, dedupKey: id, decisionVerbs: [],
+    subject: { ...approval.subject, kind: "interaction", id, title, href: null, metadata: { kind, issueId: "issue-12" } },
+    interaction: {
+      id, companyId, issueId: "issue-12", kind, status: "pending", title, summary: null, continuationPolicy: "wake_assignee",
+      addresseeUserId: "user-scott", createdByAgentId: "agent-nora", createdAt: at, updatedAt: at, payload: { version: 1, ...payload },
+    },
+  } as unknown as AttentionItem;
+}
+const question = interaction("question", "ask_user_questions", "Which shipping company should we use?", { questions: [{
+  id: "q", prompt: "Bosta is cheaper. Aramex is faster.", selectionMode: "single",
+  options: [{ id: "b", label: "Bosta", description: "55 EGP, 3 to 4 days" }, { id: "a", label: "Aramex", description: "85 EGP, next day" }],
+}] });
+const arabicQuestion = interaction("question-ar", "ask_user_questions", "أي شركة شحن نستخدم للطلبات داخل مصر؟", { questions: [{
+  id: "q", prompt: "بوسطة أرخص، وأرامكس (Aramex) أسرع. الفرق حوالي 30 جنيه لكل طلب.", selectionMode: "single",
+  options: [{ id: "b", label: "بوسطة", description: "55 جنيه، من 3 إلى 4 أيام" }, { id: "a", label: "أرامكس (Aramex)", description: "85 جنيه، في اليوم التالي" }],
+}] });
+const removal = interaction("removal", "request_confirmation", "Remove the old product video?", {
+  prompt: "The old video makes the page slow.", acceptLabel: "Remove it", rejectLabel: "Keep it",
+});
+const stuck = {
+  ...approval, id: "stuck", sourceKind: "blocker_attention", inlineResolvable: false, whyNow: "Blocks 1 task and needs human attention.",
+  subject: { ...approval.subject, kind: "issue", id: "issue-5", title: "Take new product photos", identifier: "PAP-5", href: "/PAP/issues/PAP-5" },
+  relatedIssue: null, detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 1, images: [] },
 } as unknown as AttentionItem;
 
 function Screen({ children }: { children: ReactNode }) {
@@ -52,11 +78,11 @@ type Story = StoryObj<typeof NotificationsPrompt>;
 export const Parts: Story = {
   render: () => (
     <Screen>
-      <ForYouSection id="waiting" title="Waiting for you" count={1}>
-        <AttentionQueueRow
-          item={approval} companyId={companyId} expanded={false} onToggleExpand={noop} onDismiss={noop}
-          currentUserId="user-scott" guidance={waitingGuidance(approval)} onAskAbout={noop}
-        />
+      <ForYouSection id="waiting" title="Waiting for you" count={5}>
+        {[approval, question, arabicQuestion, removal, stuck].map((item) => (
+          <ForYouCard key={item.id} item={item} companyId={companyId} open onOpen={noop} onDismiss={noop} onSnooze={noop} onWithdraw={noop}
+            onTransfer={noop} agentMap={new Map()} currentUserId="user-scott" userLabelMap={new Map()} onAskAbout={noop} />
+        ))}
       </ForYouSection>
       <ForYouSection id="stuck" title="Stuck">
         <ForYouList>

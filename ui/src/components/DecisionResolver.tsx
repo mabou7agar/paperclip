@@ -10,6 +10,7 @@ import { cn } from "../lib/utils";
 import { useCompany } from "../context/CompanyContext";
 import { DecisionCard, type DecisionIssueRef } from "./DecisionCard";
 import { DecisionCardFooter } from "./DecisionCardFooter";
+import { useSimpleDecision } from "./SimpleDecision";
 import { MarkdownBody } from "./MarkdownBody";
 import { NeedsYouPanel, NeedsYouPanelNote } from "./coordinator/NeedsYouCardKit";
 import { Button } from "./ui/button";
@@ -35,6 +36,8 @@ interface DecisionResolverProps {
   /** A Needs You card's task link (PAP-775). Passing it renders the compact
    * card: the options in an inset panel, the task link and Submit below. */
   leading?: ReactNode;
+  /** Shown while the decision loads, or when it cannot be read. */
+  placeholder?: ReactNode;
 }
 
 type IssueDetail = Awaited<ReturnType<typeof issuesApi.get>>;
@@ -89,6 +92,7 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
   leading: ReactNode;
   onDecide: (optionId: string, inputValues: Record<string, string>) => void;
 }) {
+  const simple = useSimpleDecision();
   const [optionId, setOptionId] = useState<string | null>(null);
   const [inputValues, setInputValues] = useState<Record<string, string>>({});
   const stale = new Set(Object.entries(targetChanged ?? {}).filter(([, changed]) => changed).map(([id]) => id));
@@ -99,7 +103,7 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
   return (
     <div className={cn("space-y-4", ANALYTICS_MASK_CLASS)} data-decision-state="pending">
       <div className="space-y-3">
-        <h2 data-decision-prompt className="text-base font-medium">{decision.title}</h2>
+        <h2 data-decision-prompt dir={simple ? "auto" : undefined} className="text-base font-medium">{decision.title}</h2>
         {body ? <div className="text-sm text-muted-foreground"><MarkdownBody className="paperclip-markdown-on-accent">{body}</MarkdownBody></div> : null}
       </div>
       <NeedsYouPanel>
@@ -115,14 +119,15 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
             />
           </label>
         ))}
-        <div role="radiogroup" aria-label="Options" className="flex flex-col">
+        <div role="radiogroup" aria-label="Options" className={cn("flex flex-col", simple && "gap-2")}>
           {decision.options.map((option) => {
             const selected = optionId === option.id;
             const disabled = busy || blocked(option.id);
             const effects = option.effects.map((effect) => effectLine(effect, resolveIssue));
             return (
               <button key={option.id} type="button" role="radio" aria-checked={selected} disabled={disabled} onClick={() => setOptionId(option.id)}
-                className={cn("flex w-full items-start gap-2.5 rounded-sm px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                dir={simple ? "auto" : undefined}
+                className={cn(simple && "simple-option", "flex w-full items-start gap-2.5 rounded-sm px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
                   selected ? "text-foreground" : "text-muted-foreground hover:text-foreground")}>
                 <span aria-hidden className={cn("mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border", selected ? "border-foreground" : "border-muted-foreground/50")}>
                   {selected ? <span className="size-2 rounded-full bg-foreground" /> : null}
@@ -141,14 +146,14 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
       {errorMessage ? <p className="text-xs text-destructive">{errorMessage}</p> : null}
       <DecisionCardFooter leading={leading}>
         <Button size="sm" disabled={!optionId || busy || requiredUnmet || blocked(optionId)} onClick={() => { if (optionId) onDecide(optionId, inputValues); }}>
-          {busy ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />Submitting…</> : "Submit choice"}
+          {busy ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />Submitting…</> : simple ? "Send answer" : "Submit choice"}
         </Button>
       </DecisionCardFooter>
     </div>
   );
 }
 
-export function DecisionResolver({ companyId, decisionId, originIssue, agentMap, initialDecision, recordedDecision, onResolving, onResolveFailed, onResolved, leading }: DecisionResolverProps) {
+export function DecisionResolver({ companyId, decisionId, originIssue, agentMap, initialDecision, recordedDecision, onResolving, onResolveFailed, onResolved, leading, placeholder }: DecisionResolverProps) {
   const queryClient = useQueryClient();
   const { selectedCompany } = useCompany();
   const prefix = selectedCompany?.issuePrefix ?? "";
@@ -272,7 +277,7 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
         <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading decision…
       </div>
     );
-    return compact ? <div className="space-y-3">{loading}<DecisionCardFooter leading={leading} /></div> : loading;
+    return compact ? <div className="space-y-3">{placeholder}{loading}<DecisionCardFooter leading={leading} /></div> : loading;
   }
 
   if ((!recordedDecision && detail.error) || !decision) {
@@ -281,7 +286,7 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
         This decision is no longer available — it may have been resolved elsewhere.
       </p>
     );
-    return compact ? <div className="space-y-3">{gone}<DecisionCardFooter leading={leading} /></div> : gone;
+    return compact ? <div className="space-y-3">{placeholder}{gone}<DecisionCardFooter leading={leading} /></div> : gone;
   }
 
   const busy = decideMutation.isPending;

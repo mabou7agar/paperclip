@@ -10,7 +10,7 @@ import { Link } from "@/lib/router";
 export const NOTIFICATION_STATE_TEXT: Record<Exclude<PushDeviceState, "loading" | "on">, { title: string; body: string }> = {
   off: {
     title: "Get told when something waits for you",
-    body: "Your phone or computer shows a notice when an agent needs your answer. Nothing else.",
+    body: "This device shows a notice when an agent needs your answer.",
   },
   install_first: {
     title: "To get notices on this iPhone or iPad",

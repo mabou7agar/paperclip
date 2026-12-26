@@ -1208,6 +1208,8 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 
   /* For you is answered with a thumb: its cards keep full-size targets, the
      small buttons above included. */
+  .simple-option,
+  [data-touch-cards] [data-needs-you-panel] > a { min-height: 44px; }
   [data-touch-cards] :is([data-slot="button"], [data-attention-menu] button) {
     min-width: 44px;
     min-height: 44px;
@@ -6188,6 +6190,41 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-decision-card :has(+ [data-decision-action-row]),
 .coordinator-decision-card :has(+ [aria-live]:empty) { margin-block-end: 0; }
 .coordinator-decision-card [id^="interaction-"]:focus { outline-color: var(--ring); }
+/* For you (SimpleDecision): one plain card. The main action comes first and
+   fills the row on a phone; the others share the next one. Agents may write in
+   any language, so every line takes its own direction. */
+[data-simple-decision] { min-width: 0; overflow-wrap: anywhere; }
+[data-simple-decision] :where(p, li, h2, h3, button, a, textarea) { unicode-bidi: plaintext; text-align: start; }
+[data-simple-decision] [data-decision-prompt] { margin-block-end: var(--spacing); font-weight: var(--font-weight-semibold); }
+[data-simple-decision] :has(> [data-decision-prompt]:last-child),
+[data-simple-decision] :has(+ [aria-live]:empty) { margin-block-end: 0; }
+[data-simple-decision] :not([data-decision-prompt]) > .paperclip-markdown { color: inherit; font-size: inherit; line-height: inherit; }
+[data-simple-actions] { display: flex; flex-wrap: wrap; gap: calc(var(--spacing) * 2); }
+[data-simple-actions] :is(button, a)[data-slot="button"] {
+  flex: 1 1 auto;
+  justify-content: center;
+  height: auto;
+  min-height: calc(var(--spacing) * 11);
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  font-size: var(--text-sm);
+}
+[data-simple-actions] :is(button, a)[data-slot="button"]:first-child { flex-basis: 100%; }
+@media (width >= 48rem) {
+  [data-simple-actions] :is(button, a)[data-slot="button"]:nth-child(n) { flex: 0 1 auto; min-height: calc(var(--spacing) * 9); }
+}
+.simple-option {
+  align-items: center;
+  min-height: calc(var(--spacing) * 11);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: calc(var(--spacing) * 2) calc(var(--spacing) * 3);
+  color: var(--foreground);
+  text-align: start;
+  font-size: var(--text-sm);
+}
+.simple-option[aria-checked="true"] { border-color: var(--foreground); background: var(--muted); }
 /* Focus review panel (PAP-770): the artifact is the context, so the pinned
    footer keeps only the card's actions — not its summary, audience or prompt. */
 .coordinator-review-actions [data-presentation] > :not(:last-child),

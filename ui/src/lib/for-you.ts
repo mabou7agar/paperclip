@@ -15,30 +15,80 @@ export function opensOnForYou(
 
 // --- Waiting cards ---------------------------------------------------------
 
-/** One short sentence: what is stuck and what the person should do about it. */
-export function waitingGuidance(item: AttentionItem, owned = true): string {
-  const task = attentionTaskRef(item)?.identifier;
-  const stopped = `${task ?? "An agent"} is waiting for ${owned ? "you" : "an answer"}.`;
+export interface WaitingText {
+  /** The question, or what is stuck. It is the card's heading and is said once. */
+  ask: string;
+  /** One line that helps to answer, when there is one. */
+  context: string | null;
+  /** What to do, for a card that is not answered in place. */
+  todo: string | null;
+  /** The button that opens the card's answers, or the page where it is handled. */
+  action: string;
+}
+
+/** What a waiting card says, in plain words and without repeating itself. */
+export function waitingText(item: AttentionItem, agentName: (id: string) => string | null = () => null): WaitingText {
+  const task = attentionTaskRef(item)?.identifier ?? null;
+  const title = item.subject.title?.trim() || null;
+  const about = item.relatedIssue?.title?.trim() || title;
+  const { detail } = item;
+  const metadata = item.subject.metadata ?? {};
+  const text = (ask: string, context: string | null, action: string, todo: string | null = null): WaitingText =>
+    ({ ask, context: context && context !== ask ? context : null, todo, action });
   switch (item.sourceKind) {
-    case "issue_thread_interaction":
-      switch (item.subject.metadata?.kind) {
-        case "ask_user_questions": return `${stopped} Answer the question to let it continue.`;
-        case "suggest_tasks": return `${stopped} Choose which suggested tasks to create.`;
-        case "request_checkbox_confirmation": return `${stopped} Tick what you agree with, then confirm.`;
-        case "request_item_verdicts": return `${stopped} Accept or decline each item.`;
-        default: return `${stopped} Accept it, or decline and say what to change.`;
-      }
-    case "approval": return `${stopped} Approve it, or reject it.`;
-    case "decision": return `${stopped} Choose one of the options.`;
-    case "join_request": return "Someone asked to join. Let them in, or decline.";
-    case "review": return task ? `${task} is ready. Check the result.` : "A result is ready. Check it.";
-    case "failed_run": return task ? `${task} stopped because the agent failed. Try again.` : "An agent failed. Try again.";
-    case "budget_alert": return "Work is paused by the budget. Raise it, or leave it paused.";
-    case "agent_error_alert": return "This agent stopped working. Open it to see why.";
-    case "blocker_attention": return task ? `${task} cannot continue. Open it to clear what blocks it.` : "Open the task to clear what blocks it.";
-    case "recovery_action": return task ? `${task} stopped. Choose how to continue.` : "Work stopped. Choose how to continue.";
-    default: return stopped;
+    case "issue_thread_interaction": {
+      const context = detail?.kind === "questions" ? detail.firstQuestionText
+        : detail?.kind === "confirmation" || detail?.kind === "checkbox_confirmation" || detail?.kind === "item_verdicts" ? detail.promptExcerpt
+          : null;
+      const answer = metadata.kind === "ask_user_questions" ? "Answer" : "Open and choose";
+      return text(title ?? context ?? "An agent needs your answer", context ?? null, answer);
+    }
+    case "decision": return text(title ?? "Choose one", null, "Choose");
+    case "approval": {
+      const ask = !title ? "Do you approve this?" : /[?\u061f]$/.test(title) || /^approve\b/i.test(title) ? title : `Approve “${title}”?`;
+      return text(ask, detail?.kind === "approval" ? detail.summaryExcerpt ?? null : null, "Open");
+    }
+    case "join_request": return text(title ? `Let ${title} join?` : "Let someone new join?", null, "Open");
+    case "review": return text(task ? `${task} is ready to check` : "A result is ready to check", about, "Check it");
+    case "failed_run": return text(task ? `${task} stopped` : "An agent stopped", about, "Open", "The agent failed. Try again.");
+    case "budget_alert": return metadata.thresholdType === "soft"
+      ? text("The budget is almost used up", about, "Open")
+      : text("Work is paused: the budget is used up", about, "Open");
+    case "agent_error_alert": {
+      const name = (detail?.kind === "agent_error" ? detail.agentName : null) ?? title;
+      return text(`${name ?? "An agent"} stopped working`, null, "Open", "Open it to see why.");
+    }
+    case "blocker_attention": {
+      // The card's subject is the task in the way; its related task is one that waits for it.
+      const inTheWay = item.subject.identifier;
+      const stuck = item.relatedIssue && item.relatedIssue.id !== item.subject.id ? item.relatedIssue : item.subject;
+      const waiting = detail?.kind === "blocker" ? detail.blockedTaskCount ?? 0 : 0;
+      const others = stuck === item.subject ? waiting : waiting - 1;
+      const worker = typeof metadata.assigneeAgentId === "string" ? agentName(metadata.assigneeAgentId) : null;
+      const assigned = Boolean(metadata.assigneeAgentId || metadata.assigneeUserId);
+      // An agent may have written what it needs; the feed's own sentence only counts tasks.
+      const needed = item.whyNow && !/^Blocks \d+ tasks?\b/.test(item.whyNow) ? item.whyNow : null;
+      const todo = [
+        stuck !== item.subject ? `It waits for ${[inTheWay, title].filter(Boolean).join(": ")}.` : null,
+        others > 0 ? `${others === 1 ? "1 other task waits" : `${others} other tasks wait`} too.` : null,
+        needed ?? (assigned ? `Open ${inTheWay ?? "it"} and tell ${worker ?? "the person on it"} how to go on.`
+          : `Open ${inTheWay ?? "it"} and choose who does it.`),
+      ].filter(Boolean).join(" ");
+      return text(stuck.identifier ? `${stuck.identifier} is stuck` : "A task is stuck", stuck.title,
+        inTheWay ? `Open ${inTheWay}` : "Open the task", todo);
+    }
+    case "recovery_action": return item.providerLimit
+      ? text(task ? `${task} is paused` : "Work is paused", about, "Open", "The AI account reached its limit. Open it to choose what to do.")
+      : text(task ? `${task} stopped` : "Work stopped", about, task ? `Open ${task}` : "Open", "Open it and choose how to go on.");
+    default: return text(title ?? item.whyNow, title ? item.whyNow : null, "Open");
   }
+}
+
+/** Answers that fit in one row of buttons show at once; longer forms open on a tap. */
+export function answersAtOnce(item: AttentionItem): boolean {
+  if (item.sourceKind === "issue_thread_interaction") return item.subject.metadata?.kind === "request_confirmation";
+  return item.sourceKind === "approval" || item.sourceKind === "join_request"
+    || item.sourceKind === "failed_run" || item.sourceKind === "budget_alert";
 }
 
 /** Cards to answer now, and how many quiet ones are left on the Decisions page. */

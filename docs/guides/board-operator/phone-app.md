@@ -7,12 +7,18 @@ Paperclip can be installed on a phone like an app. It opens on **For you**, whic
 shows, in this order:
 
 1. **Waiting for you**: every question, decision and approval you can answer right
-   there. Each says what is stuck and what to do. Requests that name nobody are
-   listed below yours, under **Waiting for anyone**.
-2. **Ask**: write to an agent. It opens your normal chat with that agent.
-   **Ask about this** on a card adds the task to your question.
-3. **Happening now** and **Stuck**: who works on what, and who has to act.
-4. **Finished recently**.
+   there. Pick an answer and send it, or tap one button. A stuck task says what it
+   waits for and what to do.
+2. **Ask**: write to an agent. It opens your normal chat with that agent. **Ask** on
+   a card adds the task to your question.
+3. **Happening now**: who works on what.
+4. **Waiting for anyone**: requests that name nobody. The first three show; tap
+   **Show all** for the rest.
+5. **Stuck**: tasks that cannot go on, and who has to act.
+6. **Finished recently**.
+
+A red button removes or deletes something. The number on **For you** counts the
+requests that wait for you.
 
 On a computer, open **For you** in the sidebar.
 

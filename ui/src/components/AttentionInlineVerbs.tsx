@@ -12,6 +12,7 @@ import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, formatCents } from "../lib/utils";
 import { DecisionCardFooter } from "./DecisionCardFooter";
+import { useSimpleDecision } from "./SimpleDecision";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -76,6 +77,7 @@ export function FailedRunActions({
 }) {
   const queryClient = useQueryClient();
   const toasts = useOptionalToastActions();
+  const simple = useSimpleDecision();
   const issueId = metadataString(item, "issueId") ?? item.relatedIssue?.id ?? null;
   // One idempotency key per card, so a double click or a lost response asks once.
   const idempotencyKey = useRef<string | null>(null);
@@ -112,7 +114,7 @@ export function FailedRunActions({
   if (presentation === "card") {
     const error = failedRunError(item);
     const reason = metadataString(item, "retryExhaustedReason");
-    const note = [reason && reason !== error ? reason : null, issueId ? "Retry starts a new run." : null].filter(Boolean).join(" ");
+    const note = [reason && reason !== error ? reason : null, issueId && !simple ? "Retry starts a new run." : null].filter(Boolean).join(" ");
     return <>
       <NeedsYouPanel>
         <NeedsYouPanelRow icon={<TriangleAlert className="text-destructive" />} title={error} />
@@ -123,13 +125,13 @@ export function FailedRunActions({
       <DecisionCardFooter leading={leading}>
         {item.subject.href && (
           <Button asChild variant={issueId ? "outline" : "default"} size="sm">
-            <Link to={item.subject.href}>View run</Link>
+            <Link to={item.subject.href}>{simple ? "See what happened" : "View run"}</Link>
           </Button>
         )}
         {issueId && (
           <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate()}>
             {retry.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Retry run
+            {simple ? "Try again" : "Retry run"}
           </Button>
         )}
       </DecisionCardFooter>

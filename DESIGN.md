@@ -249,13 +249,26 @@ historical preparation sentence as a fallback. Authored progress text stays visi
 
 `pages/ForYou.tsx` (`/for-you`) answers one question for a person who is not a
 developer: what needs me? It is one column, `max-w-3xl`, in a fixed order:
-Waiting for you, Waiting for anyone, Ask, Happening now, Stuck, Finished recently.
-Waiting cards are the Decisions cards (`AttentionQueueRow`), with one added sentence
-that says what is stuck and what to do, and **Ask about this**. Do not build a second
-card or resolver for this screen. An empty Waiting part says "Nothing is waiting for
-you."; Stuck and Waiting for anyone are left out when empty.
+Waiting for you, Ask, Happening now, Waiting for anyone (three, then **Show all**),
+Stuck, Finished recently. An empty Waiting part says "Nothing is waiting for you.";
+Stuck and Waiting for anyone are left out when empty. On a phone the bar names the
+page, so the page heading shows from `md` up only.
 
-It leads the bottom navigation in every mix, with the shared waiting count. The bar
+A waiting card (`for-you/ForYouCard`) reads top to bottom: task number and age, the
+question once, one line of context, the answers. No card inside a card, and no record
+labels such as "Confirmation / Pending". A stuck task says "PAP-5 is stuck", what it
+waits for and what to do, never a count of zero. Answers that are one row of buttons
+show at once; longer forms open one at a time. The answers are the shared resolvers
+inside `SimpleDecision`, which gives the compact decision card its plainest form. Do
+not build a second resolver for this screen.
+
+The main action comes first and fills the row on a phone; the others follow, quieter.
+Red marks only the choice that removes something (`lib/decision-verbs.ts`, also used
+by the Decisions rows); the safe choice is neutral. Agents write in any language, so
+the question and each option take `dir="auto"`.
+
+It leads the bottom navigation in every mix, with the shared waiting count; Inbox
+beside it carries no count. The bar
 has five items at most and always keeps New Task; the menu holds the rest. The app
 installed on a phone opens here. Browsers and wide windows keep the company home.
 

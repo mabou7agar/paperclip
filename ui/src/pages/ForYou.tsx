@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { ArrowDown } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
-import { AttentionQueueRow } from "@/components/AttentionQueueRow";
 import { EmptyState } from "@/components/EmptyState";
 import { AskAgent } from "@/components/for-you/AskAgent";
+import { ForYouCard } from "@/components/for-you/ForYouCard";
 import { ForYouNote, ForYouSection } from "@/components/for-you/ForYouSection";
 import { FinishedRecently, HappeningNow, ListSkeleton, StuckTasks } from "@/components/for-you/HappeningNow";
 import { NotificationSettingsLink, NotificationsPrompt } from "@/components/for-you/NotificationsPrompt";
@@ -13,7 +14,7 @@ import { SignInAgainLink } from "@/components/SignInAgainLink";
 import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
-import { useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem } from "@/hooks/useAttentionViews";
+import { useAttentionCloseActions, useAttentionViewFeed } from "@/hooks/useAttentionViews";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { usePushNotifications } from "@/hooks/usePushNotifications";
@@ -22,12 +23,14 @@ import { attentionObligationEvidence, foldAttentionObligations } from "@/lib/att
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { buildCompanyUserLabelMap, buildCompanyUserProfileMap } from "@/lib/company-members";
 import { useConnectivity } from "@/lib/connectivity";
-import { askSubject, parseCardParam, parseTaskParam, splitWaitingCards, waitingGuidance, type AskSubject } from "@/lib/for-you";
+import { answersAtOnce, askSubject, parseCardParam, parseTaskParam, splitWaitingCards, type AskSubject } from "@/lib/for-you";
 import { cardNotificationTag, closeAnsweredNotifications, updateAppBadge } from "@/lib/push-notifications";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
 
 const CARD_STEP = 5;
+/** Requests that name nobody are kept short, and come after Ask and Happening now. */
+const UNASSIGNED_LIMIT = 3;
 const NO_ITEMS: readonly AttentionItem[] = [];
 
 export function ForYou() {
@@ -78,10 +81,6 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
   const handleSnooze = useCallback((item: AttentionItem, until: string) => hideAndClose({ item, mode: "snooze", until }), [hideAndClose]);
   const handleWithdraw = useCallback((item: AttentionItem, reason: string) => hideAndClose({ item, mode: "withdraw", reason }), [hideAndClose]);
   const handleTransfer = useCallback((item: AttentionItem, toUserId: string) => transfer({ item, userId: toUserId }), [transfer]);
-  const claim = useClaimAttentionItem(companyId);
-  const { mutate: claimCard } = claim;
-  const handleClaim = useCallback((item: AttentionItem) => claimCard(item), [claimCard]);
-  const claimingId = claim.isPending ? claim.variables?.id ?? null : null;
 
   const mine = useMemo(() => {
     const folded = foldAttentionObligations(mineFeed?.items ?? NO_ITEMS);
@@ -113,11 +112,10 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [openedFor, setOpenedFor] = useState<string | null>(null);
   const [limit, setLimit] = useState(CARD_STEP);
-  const toggle = useCallback((item: AttentionItem) => {
-    setExpandedId((previous) => previous === item.id ? null : item.id);
-  }, []);
+  const [allUnassigned, setAllUnassigned] = useState(false);
+  const openCard = useCallback((item: AttentionItem) => setExpandedId(item.id), []);
   // Your own cards come first, so wait for them before opening one.
-  const firstInlineId = mineFeed ? waiting.find(isInlineResolvable)?.id ?? null : null;
+  const firstInlineId = mineFeed ? mineCards.find((item) => isInlineResolvable(item) && !answersAtOnce(item))?.id ?? null : null;
   useEffect(() => {
     const target = cardParam ?? "first";
     if (openedFor === target) return;
@@ -143,7 +141,7 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
     const frame = requestAnimationFrame(() => {
       const row = document.getElementById(`attention-row-${wantedItemId}`);
       row?.scrollIntoView({ block: "start" });
-      row?.querySelector<HTMLElement>('[role="button"], a, button')?.focus({ preventScroll: true });
+      row?.querySelector<HTMLElement>("a, button")?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
   }, [cardParam, openedFor, wantedItemId]);
@@ -151,6 +149,8 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
   // Show at least up to the card someone came for.
   const wantedIndex = wantedItemId ? mineCards.findIndex((item) => item.id === wantedItemId) : -1;
   const shownMine = mineCards.slice(0, Math.max(limit, wantedIndex + 1));
+  const wantedUnassigned = wantedItemId ? unassignedCards.findIndex((item) => item.id === wantedItemId) : -1;
+  const shownUnassigned = allUnassigned ? unassignedCards : unassignedCards.slice(0, Math.max(UNASSIGNED_LIMIT, wantedUnassigned + 1));
 
   // The icon badge and any shown notices follow the list this page just read.
   const badge = mineFeed?.deskBadgeCount;
@@ -180,34 +180,31 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
   const loading = mineView.kind === "loading" || mineView.kind === "reconnecting";
   usePageContentReady(!loading);
 
-  const card = (item: AttentionItem, group: typeof mine, owned: boolean) => (
-    <AttentionQueueRow
+  const card = (item: AttentionItem, group: typeof mine) => (
+    <ForYouCard
       key={item.id}
       item={item}
       companyId={companyId}
-      expanded={expandedId === item.id}
-      onToggleExpand={toggle}
+      open={expandedId === item.id}
+      onOpen={openCard}
       onDismiss={handleDismiss}
       onSnooze={handleSnooze}
       onWithdraw={handleWithdraw}
       onTransfer={handleTransfer}
       closing={closingId === item.id}
       agentMap={agentMap}
-      agents={agents}
       currentUserId={userId}
       userLabelMap={userLabelMap}
       userProfileMap={userProfileMap}
-      onClaim={owned ? undefined : handleClaim}
-      claiming={claimingId === item.id}
       evidence={attentionObligationEvidence(group.folded, item)}
-      guidance={waitingGuidance(item, owned)}
       onAskAbout={askAbout}
     />
   );
 
   return (
-    <div data-touch-cards className="mx-auto w-full max-w-3xl space-y-8 pb-8">
-      <div className="flex items-center justify-between gap-3">
+    <div data-touch-cards className="mx-auto w-full max-w-3xl space-y-6 pb-8 md:space-y-8">
+      {/* The bar above already says "For you" on a phone. */}
+      <div className="hidden items-center justify-between gap-3 md:flex">
         <h1 className="text-2xl font-semibold text-foreground">For you</h1>
         <NotificationSettingsLink />
       </div>
@@ -241,10 +238,20 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
           ) : mineView.kind === "error" && !mineFeed ? (
             <QueryErrorState error={mineView.error} size="panel" action="load what is waiting for you" onRetry={mineView.retry} retrying={mineView.isFetching} />
           ) : mineCards.length === 0 ? <ForYouNote>Nothing is waiting for you.</ForYouNote>
-            : shownMine.map((item) => card(item, mine, true))}
+            : shownMine.map((item) => card(item, mine))}
         {mineCards.length > shownMine.length && (
           <Button type="button" variant="outline" className="min-h-11 w-full" onClick={() => setLimit(shownMine.length + CARD_STEP)}>
             Show more ({mineCards.length - shownMine.length})
+          </Button>
+        )}
+        {unassignedCards.length > 0 && (
+          <Button type="button" variant="ghost" className="min-h-11 text-muted-foreground" onClick={() => {
+            const heading = document.getElementById("for-you-unassigned");
+            heading?.focus({ preventScroll: true });
+            heading?.scrollIntoView({ block: "start" });
+          }}>
+            {unassignedCards.length === 1 ? "1 request waits for anyone" : `${unassignedCards.length} requests wait for anyone`}
+            <ArrowDown className="size-4" aria-hidden="true" />
           </Button>
         )}
         {mine.olderCount > 0 && (
@@ -253,18 +260,6 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
           </Button>
         )}
       </ForYouSection>
-
-      {unassignedCards.length > 0 && (
-        <ForYouSection id="for-you-unassigned" title="Waiting for anyone" count={unassignedCards.length}>
-          <p className="text-sm text-muted-foreground">Nobody is named on these. You can answer them too.</p>
-          {unassignedCards
-            .slice(0, wantedItemId && unassignedCards.findIndex((item) => item.id === wantedItemId) >= CARD_STEP ? undefined : CARD_STEP)
-            .map((item) => card(item, unassigned, false))}
-          {unassignedCards.length > CARD_STEP && (
-            <Button asChild variant="ghost" size="sm" className="max-md:min-h-11"><Link to="/decisions?view=unassigned">See all {unassignedCards.length}</Link></Button>
-          )}
-        </ForYouSection>
-      )}
 
       <AskAgent
         companyId={companyId}
@@ -276,8 +271,21 @@ function ForYouForCompany({ companyId }: { companyId: string }) {
       />
 
       <HappeningNow companyId={companyId} currentUserId={userId} />
+      {unassignedCards.length > 0 && (
+        <ForYouSection id="for-you-unassigned" title="Waiting for anyone" count={unassignedCards.length}>
+          <p className="text-sm text-muted-foreground">Nobody is named on these. You can answer them too.</p>
+          {shownUnassigned.map((item) => card(item, unassigned))}
+          {unassignedCards.length > shownUnassigned.length && (
+            <Button type="button" variant="outline" className="min-h-11 w-full" onClick={() => setAllUnassigned(true)}>
+              Show all ({unassignedCards.length})
+            </Button>
+          )}
+        </ForYouSection>
+      )}
+
       <StuckTasks companyId={companyId} currentUserId={userId} waiting={waiting} agentMap={agentMap} userLabelMap={userLabelMap} />
       <FinishedRecently companyId={companyId} />
+      <div className="md:hidden"><NotificationSettingsLink /></div>
     </div>
   );
 }

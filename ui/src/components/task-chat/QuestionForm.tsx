@@ -13,6 +13,7 @@ import type {
 } from "@paperclipai/adapter-utils";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
+import { useSimpleDecision } from "@/components/SimpleDecision";
 import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
@@ -159,14 +160,17 @@ function SelectOption({
   onClick: () => void;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
+  const simple = useSimpleDecision();
   return (
     <div
       id={id}
+      dir={simple ? "auto" : undefined}
       role={multiple ? "checkbox" : "radio"}
       aria-checked={selected}
       aria-disabled={disabled ? "true" : undefined}
       tabIndex={disabled ? -1 : 0}
       className={cn(
+        simple && "simple-option",
         "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
           ? uiStyle("bg-foreground/5", "bg-selected")
@@ -326,6 +330,7 @@ function QuestionFormForRequest({
     },
     [openGallery],
   );
+  const simple = useSimpleDecision();
   const promptRef = useRef<HTMLDivElement>(null);
   const previousPage = useRef(page);
 
@@ -612,10 +617,11 @@ function QuestionFormForRequest({
               {question.prompt}
             </MarkdownBody>
           </div>
-          {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+          {decision && !simple ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
             {uiRefresh ? null : " · "}{question.required ? "Required" : "Optional"}
           </span> : null}
         </div>
+        {simple && multiple ? <p className="mt-1 text-sm text-muted-foreground">Choose any</p> : null}
         {question.helpText ? (
           <div className="mt-1 text-xs leading-4 text-muted-foreground">
             <MarkdownBody
@@ -753,6 +759,45 @@ function QuestionFormForRequest({
         <p role="alert" className="mt-2 text-xs text-destructive">{currentError}</p>
       ) : null}
   </>;
+  const actions = <>
+      {cancelAction ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          onClick={cancelAction}
+        >
+          {working === "cancel" ? (
+            <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+          ) : null}{" "}
+          Cancel
+        </Button>
+      ) : null}
+      {!question.required ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={skipQuestion}
+        >
+          Skip
+        </Button>
+      ) : null}
+      <Button
+        type="button"
+        size="sm"
+        data-wrap-label
+        disabled={busy}
+        onClick={progressOrSubmit}
+      >
+        {working === "submit" ? (
+          <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+        ) : null}
+        {isLastPage ? (questionSet.submitLabel ?? (simple ? (questionSet.questions.length === 1 ? "Send answer" : "Send answers") : "Submit answers")) : "Next"}
+      </Button>
+  </>;
   return (
     <div
       key={question.id}
@@ -785,47 +830,11 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className="mt-3">
-        <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
-          {cancelAction ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={busy}
-              onClick={cancelAction}
-            >
-              {working === "cancel" ? (
-                <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
-              ) : null}{" "}
-              Cancel
-            </Button>
-          ) : null}
-          {!question.required ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={skipQuestion}
-            >
-              Skip
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            size="sm"
-            data-wrap-label
-            disabled={busy}
-            onClick={progressOrSubmit}
-          >
-            {working === "submit" ? (
-              <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
-            ) : null}
-            {isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
-          </Button>
-        </div>
-      </DecisionCardFooter>
+      {simple ? <DecisionCardFooter>{actions}</DecisionCardFooter> : (
+        <DecisionCardFooter leading={footerSlot} className="mt-3">
+          <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>{actions}</div>
+        </DecisionCardFooter>
+      )}
       {lightboxImage ? (
         <ImageGalleryModal
           items={[lightboxImage]}

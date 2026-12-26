@@ -1,6 +1,6 @@
 import type { AttentionItem, Issue } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { askMessage, opensOnForYou, parseCardParam, parseTaskParam, pickAskAgent, stuckTasks, waitingGuidance, whoMustAct } from "./for-you";
+import { askMessage, opensOnForYou, parseCardParam, parseTaskParam, pickAskAgent, stuckTasks, waitingText, whoMustAct } from "./for-you";
 import { isAttentionFeedLocation } from "./live-invalidation-policy";
 import { applyCompanyPrefix } from "./company-routes";
 
@@ -23,10 +23,20 @@ describe("For you", () => {
     expect(applyCompanyPrefix("/for-you?card=a%3Ab", "PAP")).toBe("/PAP/for-you?card=a%3Ab");
     expect(isAttentionFeedLocation("/PAP/for-you", "?card=a%3Ab")).toBe(true);
   });
-  it("says what is stuck and what to do", () => {
-    expect(waitingGuidance(item({}))).toBe("PAP-7 is waiting for you. Answer the question to let it continue.");
-    expect(waitingGuidance(item({ sourceKind: "approval", relatedIssue: null }))).toBe("An agent is waiting for you. Approve it, or reject it.");
-    expect(waitingGuidance(item({}), false)).toBe("PAP-7 is waiting for an answer. Answer the question to let it continue.");
+  it("says the question, or what is stuck and what to do, once", () => {
+    expect(waitingText(item({ detail: { kind: "questions", questionCount: 1, firstQuestionText: "Today?" } }))).toMatchObject({ ask: "Plan", context: "Today?", action: "Answer" });
+    expect(waitingText(item({ detail: { kind: "questions", questionCount: 1, firstQuestionText: "Plan" } })).context).toBeNull();
+    expect(waitingText(item({ sourceKind: "approval" })).ask).toBe("Approve “Plan”?");
+    const blocker = (overrides: Record<string, unknown>, blockedTaskCount = 0) => waitingText(item({
+      sourceKind: "blocker_attention", whyNow: `Blocks ${blockedTaskCount} tasks and needs human attention.`, detail: { kind: "blocker", blockingIssue: null, blockedTaskCount },
+      subject: { id: "issue-4", identifier: "PAP-4", title: "Photos", metadata: {} }, relatedIssue: null, ...overrides,
+    }), () => "Nora");
+    expect(blocker({})).toEqual({ ask: "PAP-4 is stuck", context: "Photos", todo: "Open PAP-4 and choose who does it.", action: "Open PAP-4" });
+    expect(blocker({ relatedIssue: { id: "issue-7", identifier: "PAP-7", title: "Launch" } }, 2)).toEqual({
+      ask: "PAP-7 is stuck", context: "Launch", todo: "It waits for PAP-4: Photos. 1 other task waits too. Open PAP-4 and choose who does it.", action: "Open PAP-4",
+    });
+    expect(blocker({ subject: { id: "issue-4", identifier: "PAP-4", title: "Photos", metadata: { assigneeAgentId: "nora" } } }).todo).toBe("Open PAP-4 and tell Nora how to go on.");
+    expect(blocker({ whyNow: "Send me the invoice." }).todo).toBe("Send me the invoice.");
   });
   it("reads links from notifications strictly", () => {
     expect(parseCardParam("approval:1:2")).toEqual({ sourceKind: "approval", sourceId: "1:2" });

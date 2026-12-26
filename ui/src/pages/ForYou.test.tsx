@@ -34,10 +34,11 @@ vi.mock("@/api/attention", () => ({ attentionApi: { list: mocks.attention } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: async () => ({ users: [] }) } }));
 vi.mock("@/api/webPush", () => ({ webPushApi: { status: mocks.push } }));
 vi.mock("@/api/issues", () => ({ issuesApi: { summaries: mocks.summaries, list: mocks.list, listCompact: mocks.listCompact } }));
-vi.mock("@/components/AttentionQueueRow", () => ({
-  AttentionQueueRow: ({ item, expanded, guidance, onAskAbout }: { item: AttentionItem; expanded: boolean; guidance: string; onAskAbout: (item: AttentionItem) => void }) => (
-    <article id={`attention-row-${item.id}`} data-expanded={expanded}>
-      {item.subject.title}: {guidance}
+vi.mock("@/components/for-you/ForYouCard", () => ({
+  ForYouCard: ({ item, open, onOpen, onAskAbout }: { item: AttentionItem; open: boolean; onOpen: (item: AttentionItem) => void; onAskAbout: (item: AttentionItem) => void }) => (
+    <article id={`attention-row-${item.id}`} data-expanded={open}>
+      {item.subject.title}
+      <button type="button" onClick={() => onOpen(item)}>Answer</button>
       <button type="button" onClick={() => onAskAbout(item)}>Ask about this</button>
     </article>
   ),
@@ -114,9 +115,19 @@ describe("ForYou", () => {
     await open();
     expect(headings()[0]).toBe("Waiting for you6");
     expect([...container.querySelectorAll("article")].map((item) => item.dataset.expanded)).toEqual(["true", "false", "false", "false", "false"]);
-    expect(container.textContent).toContain("Card 1: PAP-7 is waiting for you. Answer the question to let it continue.");
     await act(async () => button("Show more (1)").click());
     expect(container.querySelectorAll("article")).toHaveLength(6);
+  });
+
+  it("keeps Ask and Happening now above the requests for anyone, and shows three of those first", async () => {
+    unassigned = ["1", "2", "3", "4"].map((id) => card(id));
+    await open();
+    expect(headings().slice(0, 4)).toEqual(["Waiting for you", "Ask", "Happening now", "Waiting for anyone4"]);
+    expect(container.querySelectorAll("article")).toHaveLength(3);
+    await act(async () => button("4 requests wait for anyone").click());
+    expect(document.activeElement?.id).toBe("for-you-unassigned");
+    await act(async () => button("Show all (4)").click());
+    expect(container.querySelectorAll("article")).toHaveLength(4);
   });
 
   it("opens the card a notification points to, also one that waits for anyone", async () => {

@@ -82,10 +82,10 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
     const tasksHoldInbox = combinedInboxTasksEnabled && !coordinatorWorkspaceEnabled;
     const home: MobileNavItem = { type: "link", to: homePath, label: "Home", icon: House };
     const agents: MobileNavItem = { type: "link", to: "/agents/all", label: "Agents", icon: Users };
+    // No count: For you already counts what needs an answer. Inbox marks its own unread tasks.
     const inbox: MobileNavItem = coordinatorWorkspaceEnabled
-      // The same cards as For you, so the count shows once.
       ? { type: "link", to: "/decisions", label: "Inbox", icon: Inbox }
-      : { type: "link", to: "/inbox", label: "Inbox", icon: Inbox, badge: inboxBadge.inbox };
+      : { type: "link", to: "/inbox", label: "Inbox", icon: Inbox };
     return [
       forYouTab(attentionCount),
       coordinatorWorkspaceEnabled || agentChatEnabled ? chatTab(unreadChats) : agents,

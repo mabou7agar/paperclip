@@ -72,6 +72,8 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
 import { DecisionCardFooter } from "./DecisionCardFooter";
+import { useSimpleDecision } from "./SimpleDecision";
+import { isDestructiveLabel } from "../lib/decision-verbs";
 import { DecisionViewCard } from "./decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
@@ -260,7 +262,8 @@ function CompactDecisionNote({ note }: { note: string | null }) {
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
 function CompactDecisionAsk({ children }: { children: ReactNode }) {
-  return <div role="heading" aria-level={2} data-decision-prompt className="text-base font-medium text-foreground">{children}</div>;
+  const simple = useSimpleDecision();
+  return <div role="heading" aria-level={simple ? 3 : 2} dir={simple ? "auto" : undefined} data-decision-prompt className="text-base font-medium text-foreground">{children}</div>;
 }
 
 /** The Needs You page's ready-made artifact row ("Plan · Open in sidebar ↗"). */
@@ -1182,12 +1185,15 @@ function QuestionOptionButton({
   onClick: () => void;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
+  const simple = useSimpleDecision();
   return (
     <div
+      dir={simple ? "auto" : undefined}
       role={selectionMode === "single" ? "radio" : "checkbox"}
       aria-checked={selected}
       tabIndex={0}
       className={cn(
+        simple && "simple-option",
         compact
           ? "flex w-full cursor-pointer items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
           : "w-full cursor-pointer rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
@@ -1302,6 +1308,7 @@ function AskUserQuestionsCard({
     const page = interaction.payload.questions.findIndex(q => q.id === questionId);
     update(current => ({ ...current, page, answers: { ...current.answers, [questionId]: { ...current.answers[questionId], customText } } }));
   }
+  const simple = useSimpleDecision();
   const [working, setWorking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1358,6 +1365,10 @@ function AskUserQuestionsCard({
         && (draft.answers[question.id]?.customText?.trim().length ?? 0) > 0
       ),
   );
+
+  // The plain card has one obvious button, so it never sends an empty answer.
+  const hasAnswer = questions.some((question) => (draft.answers[question.id]?.selectedOptionIds ?? []).length > 0
+    || (otherActiveQuestions[question.id] === true && Boolean(draft.answers[question.id]?.customText?.trim())));
 
   function toggleOption(
     questionId: string,
@@ -1471,13 +1482,13 @@ function AskUserQuestionsCard({
         <div ref={legacyPanel} className="space-y-4">
           {compact ? <DecisionPanel>{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
-              <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only", uiRefresh && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
-                <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
+              <div className={cn(simple ? "text-sm" : "text-(length:--text-compact) leading-5", promptStated && "sr-only", uiRefresh && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
+                <div id={`${interaction.id}-${question.id}-prompt`} className={simple && questions.length === 1 ? "text-muted-foreground" : "font-medium text-foreground"}>
                   {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
                 </div>
-                <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+                {simple ? null : <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
                   {uiRefresh ? null : " · "}{question.required ? "Required" : "Optional"}
-                </span>
+                </span>}
               </div>
               {question.helpText ? (
                 <div className="text-xs leading-4.5 text-muted-foreground">
@@ -1492,10 +1503,11 @@ function AskUserQuestionsCard({
                 </div>
               ) : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
-                {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."} {question.required ? "Required." : "Optional."}
+                {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."}{simple ? null : question.required ? " Required." : " Optional."}
               </span>
+              {simple && question.selectionMode === "multi" ? <p aria-hidden className="text-sm text-muted-foreground">Choose any</p> : null}
               <div
-                className="flex flex-col"
+                className={cn("flex flex-col", simple && "gap-2")}
                 role={question.selectionMode === "single" ? "radiogroup" : "group"}
                 aria-labelledby={`${interaction.id}-${question.id}-prompt`}
                 aria-describedby={`${interaction.id}-${question.id}-requirements`}
@@ -1628,7 +1640,16 @@ function AskUserQuestionsCard({
           })}
 
           <DecisionCardFooter leading={footerSlot}>
-            <div className={compact ? "flex flex-wrap items-center justify-end gap-3" : "flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/70 bg-background/75 p-4"}>
+            {simple ? <>
+              {onCancelInteraction ? (
+                <Button variant="ghost" className="text-muted-foreground" disabled={working || cancelling} onClick={() => void handleCancel()}>
+                  {cancelling ? "Cancelling…" : questions.length === 1 ? "Cancel question" : "Cancel questions"}
+                </Button>
+              ) : null}
+              <Button disabled={!onSubmitInteractionAnswers || !canSubmit || !hasAnswer || working || cancelling} onClick={() => void handleSubmit()}>
+                {working ? "Sending…" : interaction.payload.submitLabel ?? (questions.length === 1 ? "Send answer" : "Send answers")}
+              </Button>
+            </> : <div className={compact ? "flex flex-wrap items-center justify-end gap-3" : "flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/70 bg-background/75 p-4"}>
               {!compact ? <div className="text-sm text-muted-foreground">
                 Submit once after you finish the full form.
               </div> : null}
@@ -1666,7 +1687,7 @@ function AskUserQuestionsCard({
                   )}
                 </Button>
               </div>
-            </div>
+            </div>}
           </DecisionCardFooter>
 
           <InteractionActionError message={actionError} />
@@ -2648,6 +2669,7 @@ function ConfirmationActionRow({
   stackActionsOnMobile?: boolean;
 }) {
   const [localRevising, setLocalRevising] = useState(false);
+  const simple = useSimpleDecision();
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   const [localReason, setLocalReason] = useState("");
   const [attempted, setAttempted] = useState(false);
@@ -2675,7 +2697,7 @@ function ConfirmationActionRow({
   const approveButton = (
     <Button
       size="sm"
-      variant={revising ? "outline" : compact && approveVariant === "cta" ? "default" : approveVariant}
+      variant={revising ? "outline" : simple && isDestructiveLabel(approveLabel) ? "destructive" : compact && approveVariant === "cta" ? "default" : approveVariant}
       className={stackActionsOnMobile && !compact ? "col-span-2 w-full sm:col-auto sm:w-auto" : undefined}
       disabled={!canApprove || working !== null || approveDisabled || preparingApproval}
       onClick={onApprove}
@@ -2707,7 +2729,7 @@ function ConfirmationActionRow({
   const rejectButton = !rejectRequiresReason && showReject ? (
     <Button
       size="sm"
-      variant="ghost"
+      variant={simple ? "outline" : "ghost"}
       className={stackActionsOnMobile && !compact ? "w-full sm:w-auto" : undefined}
       disabled={!canReject || working !== null}
       onClick={() => onReject(undefined)}
@@ -2726,7 +2748,7 @@ function ConfirmationActionRow({
   return (
     <div className="space-y-3" data-decision-action-row>
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      <DecisionCardFooter leading={footerSlot} className={coordinatorEnabled && revising ? "hidden" : undefined}>
+      {simple ? (revising ? null : <DecisionCardFooter>{rejectButton}{reviseButton}{approveButton}</DecisionCardFooter>) : <DecisionCardFooter leading={footerSlot} className={coordinatorEnabled && revising ? "hidden" : undefined}>
         <div
           data-testid="confirmation-actions"
           hidden={coordinatorEnabled && revising}
@@ -2741,7 +2763,7 @@ function ConfirmationActionRow({
         >
           {compact ? <>{rejectButton}{reviseButton}{approveButton}</> : <>{approveButton}{reviseButton}{rejectButton}</>}
         </div>
-      </DecisionCardFooter>
+      </DecisionCardFooter>}
 
       {revising ? (
         <div className={compact ? "space-y-3" : "space-y-3 rounded-sm border border-border/70 bg-background/75 p-3"}>
@@ -4390,6 +4412,7 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
+  const simple = useSimpleDecision();
   const compactDecision = presentationVariant === "coordinator-decision";
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`
@@ -4615,7 +4638,7 @@ export function IssueThreadInteractionCard({
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
           {interaction.summary && !summaryIsRepeated && !bodyNamesDecision && !connectionAuthorization && interaction.kind !== "connection_intent" ? <CompactDecisionNote note={interaction.summary} /> : null}
-          {interaction.status === "pending" ? <div className={addressedElsewhere && !audienceStated ? undefined : "sr-only"}><InteractionAudienceLine audience={audience} variant="compact" /></div> : null}
+          {interaction.status === "pending" && !simple ? <div className={addressedElsewhere && !audienceStated ? undefined : "sr-only"}><InteractionAudienceLine audience={audience} variant="compact" /></div> : null}
         </> : <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1 basis-64">
             <div className="flex flex-wrap items-center gap-2">

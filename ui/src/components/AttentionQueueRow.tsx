@@ -7,7 +7,6 @@ import {
   ChevronUp,
   ExternalLink,
   Loader2,
-  MessageCircle,
   UserRound,
 } from "lucide-react";
 import { type Agent, type AttentionDetailImage, type AttentionItem } from "@paperclipai/shared";
@@ -40,6 +39,7 @@ import { DecisionTriageStrip } from "./DecisionTriageStrip";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { AttentionAudienceLine } from "./AttentionViews";
 import { attentionAudienceLineNamesResponders } from "../lib/attention-views";
+import { decisionTone, type DecisionTone } from "../lib/decision-verbs";
 import { AttentionObligationEvidence } from "./AttentionObligationEvidence";
 import { StatusGlyph } from "./StatusGlyph";
 import { Button } from "./ui/button";
@@ -101,10 +101,6 @@ interface AttentionQueueRowProps {
    * as one line each. Pass a stable array; the row is memoized.
    */
   evidence?: readonly AttentionItem[];
-  /** One sentence: what is stuck and what to do (the For you screen). */
-  guidance?: string;
-  /** Adds "Ask about this". Pass one stable callback for every row. */
-  onAskAbout?: (item: AttentionItem) => void;
 }
 
 /**
@@ -135,8 +131,6 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   claiming = false,
   selected = false,
   evidence,
-  guidance,
-  onAskAbout,
 }: AttentionQueueRowProps) {
   const meta = sourceMeta(item.sourceKind);
   // Colour + glyph are borrowed wholesale from the task status system, so a
@@ -181,8 +175,6 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   // travels with the feed item; null for every non-interaction source and for a
   // feed built before the metadata existed (PAP-17287).
   const audience = describeAttentionResolverAudience(item);
-  // "Sent to you" adds nothing beside a sentence that says it waits for you.
-  const sentToViewer = item.audience?.kind === "user" && item.audience.userId === currentUserId && !item.audience.transferredByUserId;
   const audienceLineNamesResponders = attentionAudienceLineNamesResponders(item, currentUserId);
   const showOpen = !inline && !!href;
   // An expanded inline row hands its footer to the resolver, which owns the
@@ -354,20 +346,16 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
         <p className={cn("mt-0.5 line-clamp-2 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>{detailLine}</p>
       </div>
 
-      {guidance && <p className="-mt-2 text-sm text-foreground" data-attention-guidance>{guidance}</p>}
-
       {/* Why this card is here (PAP-749 plan §1, Rule 4): "Why me?", "For
           @name", or why an ownerless card is yours to answer, with Claim. */}
-      {!(guidance && sentToViewer) && (
-        <AttentionAudienceLine
-          item={item}
-          currentUserId={currentUserId}
-          userLabelMap={userLabelMap}
-          onClaim={onClaim}
-          claiming={claiming}
-          className="-mt-2"
-        />
-      )}
+      <AttentionAudienceLine
+        item={item}
+        currentUserId={currentUserId}
+        userLabelMap={userLabelMap}
+        onClaim={onClaim}
+        claiming={claiming}
+        className="-mt-2"
+      />
 
       {/* One card for each obligation (PAP-749 Rule 11): the task waiting on
           this approval, or the work this failed run blocks. */}
@@ -427,19 +415,6 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
           button and its toggle are the same control either way, so it stays
           put rather than crossfading with itself. */}
       {!inline && renderFooter({ compact: false })}
-
-      {onAskAbout && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="-mx-2 -mb-2 self-start text-muted-foreground"
-          onClick={() => onAskAbout(item)}
-        >
-          <MessageCircle className="size-4" />
-          Ask about this
-        </Button>
-      )}
     </div>
   );
 });
@@ -483,7 +458,7 @@ function compactDecisionAction(item: AttentionItem, verbId: string): CompactDeci
  * rightmost — the same place in every row, collapsed or expanded — so the
  * operator's aim never has to move with the verb list.
  */
-const VERB_ORDER: Record<"outline" | "destructive" | "default", number> = {
+const VERB_ORDER: Record<DecisionTone, number> = {
   outline: 0,
   destructive: 1,
   default: 2,
@@ -493,7 +468,7 @@ interface CompactAction {
   action: CompactDecisionAction;
   label: string;
   id: string;
-  description: string;
+  tone: DecisionTone;
 }
 
 /** The compact accept/reject verbs a collapsed row can resolve in place. */
@@ -502,9 +477,9 @@ function collectCompactActions(item: AttentionItem): CompactAction[] {
     .slice(0, 3)
     .flatMap((verb) => {
       const action = compactDecisionAction(item, verb.id);
-      return action ? [{ action, label: verb.label, id: verb.id, description: verb.description ?? "" }] : [];
+      return action ? [{ action, label: verb.label, id: verb.id, tone: decisionTone(verb, item.decisionVerbs) }] : [];
     })
-    .sort((a, b) => VERB_ORDER[decisionVerbVariant(a)] - VERB_ORDER[decisionVerbVariant(b)]);
+    .sort((a, b) => VERB_ORDER[a.tone] - VERB_ORDER[b.tone]);
 }
 
 function CompactDecisionActions({
@@ -566,11 +541,11 @@ function CompactDecisionActions({
 
   return (
     <div className="flex w-full flex-wrap items-center gap-2 @xl:w-auto @xl:justify-end @xl:gap-1" aria-label="Decision actions">
-      {actions.map(({ action, id, label, description }) => (
+      {actions.map(({ action, id, label, tone }) => (
         <Button
           key={id}
           type="button"
-          variant={decisionVerbVariant({ id, label, description })}
+          variant={tone}
           size="xs"
           className={cn(ACTION_BTN, "min-w-0 flex-1 @xl:flex-none")}
           disabled={decision.isPending}
@@ -601,13 +576,6 @@ function compactDecisionSuccessLabel(sourceKind: AttentionItem["sourceKind"], ac
   if (sourceKind === "approval") return `Approval ${decisionLabel(action)}`;
   if (sourceKind === "join_request") return `Join request ${decisionLabel(action)}`;
   return action === "accept" ? "Confirmation accepted" : "Confirmation declined";
-}
-
-function decisionVerbVariant(verb: AttentionItem["decisionVerbs"][number]): "default" | "outline" | "destructive" {
-  const text = `${verb.label} ${verb.description ?? ""}`.toLowerCase();
-  if (/\b(reject|decline|deny|delete|remove)\b/.test(text)) return "destructive";
-  if (/\b(accept|approve|confirm|apply)\b/.test(text)) return "default";
-  return "outline";
 }
 
 /** Square screenshot thumbnails at the right of the description (plan §10). */
@@ -642,7 +610,7 @@ function ThumbnailStack({ images }: { images: AttentionDetailImage[] }) {
  * first three screenshots at a readable size; if more exist, an "n more" tile
  * links through to the issue where the full set lives.
  */
-function ExpandedImages({ images, issueHref }: { images: AttentionDetailImage[]; issueHref: string | null }) {
+export function ExpandedImages({ images, issueHref }: { images: AttentionDetailImage[]; issueHref: string | null }) {
   const visible = images.slice(0, 3);
   const extra = images.length - visible.length;
   return (

@@ -488,6 +488,8 @@ and do not establish provider connectivity or remote stopping.
 | Component | Responsibility | Storybook |
 | --- | --- | --- |
 | `for-you/ForYouSection`, `ForYouNote` | Titled part of the screen and its one-line empty state | Inbox, decisions, and search / Pages / For you |
+| `for-you/ForYouCard` | One waiting card: the question once, one line of context, the answers through the shared resolvers | same, Parts |
+| `SimpleDecision` | Context that gives the compact decision card, footer and panel their plainest form; other pages are unchanged | same, Parts |
 | `for-you/ForYouList`, `ForYouTaskRow` | Bordered list whose whole rows open a task | same, Parts |
 | `for-you/HappeningNow` | Working agents, stuck tasks with who must act, finished tasks | needs the running app |
 | `for-you/AskAgent` | Question field and agent choice; sends through `useStartAgentChat` | needs the running app |
@@ -496,5 +498,5 @@ and do not establish provider connectivity or remote stopping.
 | `NotificationLinks` | Opens a tapped notification inside the running app; renders nothing | none |
 | `SignInAgainLink`, `SignInAgainMessage` | Full page load through the site's login, in the connection banner | same, Signed Out |
 
-`AttentionQueueRow` gained two optional props, `guidance` and `onAskAbout`. Other
-callers are unchanged.
+`AttentionQueueRow` takes its button colours from `lib/decision-verbs.ts`: only the
+harmful choice is red.

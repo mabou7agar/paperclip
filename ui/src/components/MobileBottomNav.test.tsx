@@ -147,8 +147,8 @@ describe("MobileBottomNav", () => {
   });
 
   it.each([
-    [{ coordinator: false, agentChat: true }, ["For you", "Chat", "New Task", "Tasks", "Inbox"], ["For you", "Inbox"]],
-    [{ coordinator: false, agentChat: false }, ["For you", "Agents", "New Task", "Tasks", "Inbox"], ["For you", "Inbox"]],
+    [{ coordinator: false, agentChat: true }, ["For you", "Chat", "New Task", "Tasks", "Inbox"], ["For you"]],
+    [{ coordinator: false, agentChat: false }, ["For you", "Agents", "New Task", "Tasks", "Inbox"], ["For you"]],
     [{ coordinator: false, agentChat: true, combined: true }, ["For you", "Chat", "New Task", "Tasks", "Agents"], ["For you", "Tasks"]],
     [{ coordinator: true, agentChat: true }, ["For you", "Chat", "New Task", "Tasks", "Inbox"], ["For you"]],
     [{ coordinator: false, agentChat: true, responsibilities: true }, ["For you", "Chat", "New Task", "Tasks", "Home"], ["For you"]],
