@@ -45,6 +45,7 @@ import {
   ownerCardFallbackText,
   resolveOwnerCardRecipients,
 } from "./owner-card-push.js";
+import { enqueueInteractionWebPush } from "./web-push/enqueue.js";
 import { logger } from "../middleware/logger.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
 import { clientGroupClient, isClientGroupProvider } from "./chat-channels/client-groups/core.js";
@@ -294,6 +295,7 @@ export async function enqueueIssueInteractionChatPublications(
   if (interaction.kind === "request_confirmation"
     && interaction.payload.target?.type === "custom"
     && interaction.payload.target.key === "native_completion_review") return [];
+  await enqueueInteractionWebPush(db, interaction);
   // An endpoint is one immutable provider bot identity. Never externalize a
   // user/system-authored interaction, or let one agent speak through another
   // agent's endpoint. If the interaction names a source run, verify that run's

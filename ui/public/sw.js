@@ -164,3 +164,125 @@ self.addEventListener("fetch", (event) => {
       })
   );
 });
+
+// --- Notifications ---------------------------------------------------------
+// The server decides who is told what (server/src/services/web-push). This
+// part only shows the message, opens its page and keeps the subscription
+// alive. It stores nothing: message content never reaches a cache.
+
+const OPEN_NOTIFICATION_MESSAGE = "paperclip:open-notification";
+const OPEN_ACKNOWLEDGEMENT_MS = 1_500;
+
+function pushMessage(event) {
+  try {
+    const message = event.data?.json();
+    if (message && typeof message === "object") return message;
+  } catch { /* Not JSON: the generic notice below still has to be shown. */ }
+  return {};
+}
+
+/** Only a path on this site may be opened; anything else opens the app itself. */
+function notificationPath(value) {
+  if (typeof value !== "string" || !value.startsWith("/")) return "/";
+  try {
+    const url = new URL(value, self.location.origin);
+    return url.origin === self.location.origin ? `${url.pathname}${url.search}${url.hash}` : "/";
+  } catch {
+    return "/";
+  }
+}
+
+async function closeNotifications(tags) {
+  if (!Array.isArray(tags)) return;
+  for (const tag of tags.slice(0, 50)) {
+    if (typeof tag !== "string" || !tag) continue;
+    for (const notification of await self.registration.getNotifications({ tag })) notification.close();
+  }
+}
+
+async function showPushMessage(message) {
+  const text = (value) => (typeof value === "string" && value ? value : undefined);
+  // iOS stops delivering to an app that receives a push without showing
+  // something, so every push shows a notification, even one that cannot be read.
+  // Close answered cards first: reading the list right after showing one makes
+  // Chromium drop the new notification.
+  await closeNotifications(message.close).catch(() => {});
+  await self.registration.showNotification(text(message.title) ?? "Paperclip needs you", {
+    body: text(message.body) ?? "Open Paperclip to see what is waiting.",
+    tag: text(message.tag),
+    icon: "/android-chrome-192x192.png",
+    data: { path: notificationPath(message.url), receivedAt: Date.now() },
+  });
+  if (Number.isInteger(message.badge) && message.badge >= 0) {
+    await self.navigator?.setAppBadge?.(message.badge)?.catch(() => {});
+  }
+}
+
+self.addEventListener("push", (event) => {
+  event.waitUntil(showPushMessage(pushMessage(event)));
+});
+
+/** Ask an open window to go there itself, which keeps its unsaved text. False when it does not answer. */
+function openInWindow(client, path) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => resolve(false), OPEN_ACKNOWLEDGEMENT_MS);
+    channel.port1.onmessage = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    client.postMessage({ type: OPEN_NOTIFICATION_MESSAGE, path }, [channel.port2]);
+  });
+}
+
+async function openNotification(path) {
+  const windows = (await self.clients.matchAll({ type: "window", includeUncontrolled: true }))
+    .filter((client) => new URL(client.url).origin === self.location.origin);
+  const target = windows.find((client) => client.focused)
+    ?? windows.find((client) => client.visibilityState === "visible")
+    ?? windows[0];
+  if (target) {
+    try {
+      const focused = await target.focus();
+      if (await openInWindow(focused ?? target, path)) return;
+      if (await (focused ?? target).navigate(path)) return;
+    } catch { /* The window closed, or this worker does not control it. */ }
+  }
+  await self.clients.openWindow(path);
+}
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(openNotification(notificationPath(event.notification.data?.path)));
+});
+
+function applicationServerKey(value) {
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "=")), (char) => char.charCodeAt(0));
+}
+
+/** The browser replaced this device's address: tell the server, which knows the device by its old one. */
+async function renewSubscription(event) {
+  const previousEndpoint = event.oldSubscription?.endpoint;
+  if (!previousEndpoint) return;
+  const status = await fetch("/api/web-push", { credentials: "include", cache: "no-store" });
+  if (!status.ok) return;
+  const { enabled, publicKey } = await status.json();
+  if (!enabled || !publicKey) return;
+  const subscription = event.newSubscription ?? await self.registration.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: applicationServerKey(publicKey),
+  });
+  const { endpoint, keys } = subscription.toJSON();
+  await fetch("/api/web-push/renew", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ previousEndpoint, subscription: { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } } }),
+  });
+}
+
+self.addEventListener("pushsubscriptionchange", (event) => {
+  // Offline or signed out: the app offers to turn notifications on again when it next opens.
+  event.waitUntil(renewSubscription(event).catch(() => {}));
+});

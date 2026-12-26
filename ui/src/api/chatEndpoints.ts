@@ -229,9 +229,9 @@ function rows<T>(response: ListResponse<T>): T[] {
 export const chatEndpointsApi = {
   /** The Chats view: one row per chat (group, thread or direct contact). */
   listChats: (companyId: string) =>
-    api.get<import("@paperclipai/shared").ChatSummaryRow[]>(`/companies/${companyId}/chats`),
+    api.get<import("@paperclipai/shared").ChatSummaryRow[]>(`/companies/${companyId}/channel-chats`),
   chatDetail: (companyId: string, chatKey: string) =>
-    api.get<import("@paperclipai/shared").ChatDetail>(`/companies/${companyId}/chats/${encodeURIComponent(chatKey)}`),
+    api.get<import("@paperclipai/shared").ChatDetail>(`/companies/${companyId}/channel-chats/${encodeURIComponent(chatKey)}`),
   list: async (companyId: string) =>
     rows(
       await api.get<ListResponse<ChatEndpoint>>(

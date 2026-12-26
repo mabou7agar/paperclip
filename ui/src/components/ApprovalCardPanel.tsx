@@ -7,6 +7,7 @@ import { approvalsApi } from "../api/approvals";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 import { queryKeys } from "../lib/queryKeys";
 import { formatCents } from "../lib/utils";
+import { useSimpleDecision } from "./SimpleDecision";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 
 function payloadString(payload: Record<string, unknown> | undefined, key: string): string | null {
@@ -32,6 +33,7 @@ export function ApprovalCardPanel({ item, companyId, artifactRow, onViewDetails 
   artifactRow?: ReactNode;
   onViewDetails?: () => void;
 }) {
+  const simple = useSimpleDecision();
   const hire = item.subject.metadata?.type === "hire_agent";
   // The feed carries no payload; the side panel reads the same query.
   const approval = useQuery({ queryKey: queryKeys.approvals.detail(item.subject.id), queryFn: () => approvalsApi.get(item.subject.id), enabled: !artifactRow });
@@ -60,6 +62,13 @@ export function ApprovalCardPanel({ item, companyId, artifactRow, onViewDetails 
   const kind = APPROVAL_KIND_LABELS[String(item.subject.metadata?.type ?? "")] ?? "Approval request";
   const recommended = payloadString(payload, "recommendedAction");
   const next = payloadString(payload, "nextActionOnApproval");
+  if (simple) {
+    return <NeedsYouPanel>
+      {recommended ? <p className="text-sm text-muted-foreground">{recommended}</p> : null}
+      {next ? <p className="text-sm text-muted-foreground">If you approve: {next}</p> : null}
+      <NeedsYouPanelRow icon={<FileText />} title="See the full request" href={item.subject.href ?? undefined} onOpen={onViewDetails} />
+    </NeedsYouPanel>;
+  }
   return <NeedsYouPanel>
     <NeedsYouPanelRow icon={<FileText />} title={recommended ?? kind} meta={recommended ? kind : undefined} href={item.subject.href ?? undefined} onOpen={onViewDetails} label="View details" />
     {next ? <NeedsYouPanelNote>{`On approval: ${next}`}</NeedsYouPanelNote> : null}

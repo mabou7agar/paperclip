@@ -1,5 +1,6 @@
 import { assertCredentialDestination, assertSignInServer, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
+import { enqueueInteractionWebPush } from "../../web-push/enqueue.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { credentialScope, managedConnectorIssuer, managedConnectorProfile } from "./client-settings.js";
 import { assertOAuthClientBindingUnchanged, createOAuthClientRegistration } from "./client-registration.js";
@@ -799,6 +800,9 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
               })
               .returning();
         if (interaction) {
+          await enqueueInteractionWebPush(tx, interaction, {
+            reopened: Boolean(existingInteraction && existingInteraction.status !== "pending"),
+          });
           await tx
             .update(toolOauthStates)
             .set({ interactionId: interaction.id })

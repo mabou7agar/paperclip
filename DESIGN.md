@@ -245,6 +245,38 @@ attachment-preparation marker and links to the image, author, and originating ru
 independent of receipt wording or image title. Older receipts use their exact
 historical preparation sentence as a fallback. Authored progress text stays visible.
 
+### For you, the phone home
+
+`pages/ForYou.tsx` (`/for-you`) answers one question for a person who is not a
+developer: what needs me? It is one column, `max-w-3xl`, in a fixed order:
+Waiting for you, Ask, Happening now, Waiting for anyone (three, then **Show all**),
+Stuck, Finished recently. An empty Waiting part says "Nothing is waiting for you.";
+Stuck and Waiting for anyone are left out when empty. On a phone the bar names the
+page, so the page heading shows from `md` up only.
+
+A waiting card (`for-you/ForYouCard`) reads top to bottom: task number and age, the
+question once, one line of context, the answers. No card inside a card, and no record
+labels such as "Confirmation / Pending". A stuck task says "PAP-5 is stuck", what it
+waits for and what to do, never a count of zero. Answers that are one row of buttons
+show at once; longer forms open one at a time. The answers are the shared resolvers
+inside `SimpleDecision`, which gives the compact decision card its plainest form. Do
+not build a second resolver for this screen.
+
+The main action comes first and fills the row on a phone; the others follow, quieter.
+Red marks only the choice that removes something (`lib/decision-verbs.ts`, also used
+by the Decisions rows); the safe choice is neutral. Agents write in any language, so
+the question and each option take `dir="auto"`.
+
+It leads the bottom navigation in every mix, with the shared waiting count; Inbox
+beside it carries no count. The bar
+has five items at most and always keeps New Task; the menu holds the rest. The app
+installed on a phone opens here. Browsers and wide windows keep the company home.
+
+Controls are at least 44px tall on touch screens (`data-touch-cards`). Ask for notification
+permission only after a tap, and say in plain words what to do when the device, the
+browser or the server cannot send them. When the site's login ended, the connection
+banner shows at once, with **Sign in again** as a full page load.
+
 ## Contextual feedback
 
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**

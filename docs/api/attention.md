@@ -154,3 +154,26 @@ requests per minute. HTTP 429 includes a `Retry-After` header in seconds.
 A closed-source conflict includes `code: attention_already_closed` and the
 recorded resolver when known. Clients should refresh the feed and show that
 outcome instead of retrying a decision automatically.
+
+## Notifications on a person's devices
+
+A person's browsers can receive a notification when a card starts to wait for them.
+These routes need a signed-in board user and only reach that user's own devices.
+Board API keys and MCP sign-ins get `403`.
+
+```text
+GET    /api/web-push
+POST   /api/web-push/renew
+POST   /api/companies/{companyId}/web-push/devices
+DELETE /api/companies/{companyId}/web-push/devices/{deviceId}
+POST   /api/companies/{companyId}/web-push/devices/{deviceId}/test
+```
+
+`GET` returns `enabled`, the `publicKey` to subscribe with, and `devices`. A device
+carries a label, a SHA-256 `fingerprint` of its push address, and its last success and
+failure; the address and keys are never returned. Adding a device takes the browser's
+`subscription` (`endpoint`, `keys.p256dh`, `keys.auth`) and a `deviceLabel`; only the
+Google, Apple, Mozilla and Windows push services are accepted. Without server keys,
+adding and testing answer `422`. A test is limited to one every 10 seconds (`429`).
+`renew` is for the service worker, when the browser replaces a subscription. See
+[Phone app and notifications](/guides/board-operator/phone-app).

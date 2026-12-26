@@ -39,6 +39,7 @@ import { DecisionTriageStrip } from "./DecisionTriageStrip";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { AttentionAudienceLine } from "./AttentionViews";
 import { attentionAudienceLineNamesResponders } from "../lib/attention-views";
+import { decisionTone, type DecisionTone } from "../lib/decision-verbs";
 import { AttentionObligationEvidence } from "./AttentionObligationEvidence";
 import { StatusGlyph } from "./StatusGlyph";
 import { Button } from "./ui/button";
@@ -457,7 +458,7 @@ function compactDecisionAction(item: AttentionItem, verbId: string): CompactDeci
  * rightmost — the same place in every row, collapsed or expanded — so the
  * operator's aim never has to move with the verb list.
  */
-const VERB_ORDER: Record<"outline" | "destructive" | "default", number> = {
+const VERB_ORDER: Record<DecisionTone, number> = {
   outline: 0,
   destructive: 1,
   default: 2,
@@ -467,7 +468,7 @@ interface CompactAction {
   action: CompactDecisionAction;
   label: string;
   id: string;
-  description: string;
+  tone: DecisionTone;
 }
 
 /** The compact accept/reject verbs a collapsed row can resolve in place. */
@@ -476,9 +477,9 @@ function collectCompactActions(item: AttentionItem): CompactAction[] {
     .slice(0, 3)
     .flatMap((verb) => {
       const action = compactDecisionAction(item, verb.id);
-      return action ? [{ action, label: verb.label, id: verb.id, description: verb.description ?? "" }] : [];
+      return action ? [{ action, label: verb.label, id: verb.id, tone: decisionTone(verb, item.decisionVerbs) }] : [];
     })
-    .sort((a, b) => VERB_ORDER[decisionVerbVariant(a)] - VERB_ORDER[decisionVerbVariant(b)]);
+    .sort((a, b) => VERB_ORDER[a.tone] - VERB_ORDER[b.tone]);
 }
 
 function CompactDecisionActions({
@@ -540,11 +541,11 @@ function CompactDecisionActions({
 
   return (
     <div className="flex w-full flex-wrap items-center gap-2 @xl:w-auto @xl:justify-end @xl:gap-1" aria-label="Decision actions">
-      {actions.map(({ action, id, label, description }) => (
+      {actions.map(({ action, id, label, tone }) => (
         <Button
           key={id}
           type="button"
-          variant={decisionVerbVariant({ id, label, description })}
+          variant={tone}
           size="xs"
           className={cn(ACTION_BTN, "min-w-0 flex-1 @xl:flex-none")}
           disabled={decision.isPending}
@@ -575,13 +576,6 @@ function compactDecisionSuccessLabel(sourceKind: AttentionItem["sourceKind"], ac
   if (sourceKind === "approval") return `Approval ${decisionLabel(action)}`;
   if (sourceKind === "join_request") return `Join request ${decisionLabel(action)}`;
   return action === "accept" ? "Confirmation accepted" : "Confirmation declined";
-}
-
-function decisionVerbVariant(verb: AttentionItem["decisionVerbs"][number]): "default" | "outline" | "destructive" {
-  const text = `${verb.label} ${verb.description ?? ""}`.toLowerCase();
-  if (/\b(reject|decline|deny|delete|remove)\b/.test(text)) return "destructive";
-  if (/\b(accept|approve|confirm|apply)\b/.test(text)) return "default";
-  return "outline";
 }
 
 /** Square screenshot thumbnails at the right of the description (plan §10). */
@@ -616,7 +610,7 @@ function ThumbnailStack({ images }: { images: AttentionDetailImage[] }) {
  * first three screenshots at a readable size; if more exist, an "n more" tile
  * links through to the issue where the full set lives.
  */
-function ExpandedImages({ images, issueHref }: { images: AttentionDetailImage[]; issueHref: string | null }) {
+export function ExpandedImages({ images, issueHref }: { images: AttentionDetailImage[]; issueHref: string | null }) {
   const visible = images.slice(0, 3);
   const extra = images.length - visible.length;
   return (

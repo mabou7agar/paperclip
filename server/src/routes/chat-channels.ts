@@ -206,15 +206,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   // The Chats view: one row per chat (group, thread or direct contact) with
   // its sessions. Human-facing; each row needs its latest task to be readable.
+  // `/chats` belongs to agent chat, whose routes are mounted after these.
   const chatsView = chatsViewService(db);
-  router.get("/companies/:companyId/chats", async (req, res) => {
+  router.get("/companies/:companyId/channel-chats", async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const rawLimit = typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit) ? Number(req.query.limit) : undefined;
     res.json(await chatsView.listChats(companyId, { readCondition: await issueReadSqlCondition(db, req.actor), limit: rawLimit }));
   });
-  router.get("/companies/:companyId/chats/:chatKey", async (req, res) => {
+  router.get("/companies/:companyId/channel-chats/:chatKey", async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);

@@ -40,6 +40,8 @@ interface AttentionInteractionResolverProps {
   presentation?: "default" | "coordinator-decision";
   /** The card's audience line already names who may answer (PAP-767). */
   audienceStated?: boolean;
+  /** Shown while the request loads, or when it cannot be read. */
+  placeholder?: ReactNode;
   /** Called synchronously when a terminal resolution mutation starts, for optimistic UI. */
   onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
   /** Called if an optimistic resolution mutation fails so the card can roll back. */
@@ -149,6 +151,7 @@ export function AttentionInteractionResolver({
   audienceStated,
   footerSlot,
   artifactRow,
+  placeholder,
   shareReviseDraft,
   onResolving,
   onResolveFailed,
@@ -283,7 +286,8 @@ export function AttentionInteractionResolver({
 
   if (!interaction && isLoading) {
     return (
-      <div className="space-y-3 py-3">
+      <div className={placeholder ? "space-y-3" : "space-y-3 py-3"}>
+        {placeholder}
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading decision…
         </div>
@@ -294,7 +298,8 @@ export function AttentionInteractionResolver({
 
   if (!interaction) {
     return (
-      <div className="space-y-3 py-3">
+      <div className={placeholder ? "space-y-3" : "space-y-3 py-3"}>
+        {placeholder}
         <p className="text-xs text-muted-foreground">
           This decision is no longer available — it may have been resolved elsewhere.
         </p>

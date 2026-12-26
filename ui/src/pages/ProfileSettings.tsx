@@ -11,6 +11,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
 import { InboxAgentPolicyControl } from "@/components/InboxAgentPolicyControl";
+import { NotificationDevices } from "@/components/NotificationDevices";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -291,6 +292,8 @@ export function ProfileSettings() {
             </Button>
           </div>
         </form>
+
+        <NotificationDevices companyId={selectedCompanyId} />
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
       </section>

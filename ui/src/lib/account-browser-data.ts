@@ -1,6 +1,7 @@
 import { hashKey, type QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
+import { stopNotificationsOfOtherAccount, stopNotificationsOnThisDevice } from "./push-notifications";
 import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
 import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
 
@@ -96,7 +97,7 @@ export async function clearBrowserDataForSignOut(): Promise<void> {
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
   const deleting = clearSharedAccountData(null, read("localStorage", BROWSER_DATA_OWNER_KEY));
   write("localStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
-  await deleting;
+  await Promise.all([deleting, stopNotificationsOnThisDevice()]);
 }
 
 /**
@@ -114,6 +115,8 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
 
   if (tab !== next) clearAccountKeys("sessionStorage");
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, next);
+  // An expired sign-in keeps them: the same person still wants to be told.
+  if (userId) void stopNotificationsOfOtherAccount(userId);
 
   if (shared === next) return;
   const deleting = clearSharedAccountData(userId, shared);

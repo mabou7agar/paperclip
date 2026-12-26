@@ -8,7 +8,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
 
-const flags = vi.hoisted(() => ({ agentChat: false, coordinator: true }));
+const flags = vi.hoisted(() => ({ agentChat: false, coordinator: true, combined: false, responsibilities: false }));
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { issuePrefix: "PAP" } }),
@@ -27,7 +27,7 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({
-  useCombinedInboxTasksEnabled: () => ({ enabled: false }),
+  useCombinedInboxTasksEnabled: () => ({ enabled: flags.combined }),
 }));
 
 vi.mock("@/hooks/useCompanyHomePath", () => ({
@@ -35,7 +35,7 @@ vi.mock("@/hooks/useCompanyHomePath", () => ({
 }));
 
 vi.mock("@/hooks/useResponsibilitiesEnabled", () => ({
-  useResponsibilitiesEnabled: () => ({ enabled: false }),
+  useResponsibilitiesEnabled: () => ({ enabled: flags.responsibilities }),
 }));
 
 vi.mock("../hooks/useInboxBadge", () => ({
@@ -55,6 +55,8 @@ describe("MobileBottomNav", () => {
     client = new QueryClient();
     flags.agentChat = false;
     flags.coordinator = true;
+    flags.combined = false;
+    flags.responsibilities = false;
     container = document.createElement("div");
     document.body.appendChild(container);
   });
@@ -142,5 +144,21 @@ describe("MobileBottomNav", () => {
     expect(badge?.textContent).toBe("96");
     expect(badge?.className).toContain("left-3");
     expect(badge?.className).not.toContain("-right-2");
+  });
+
+  it.each([
+    [{ coordinator: false, agentChat: true }, ["For you", "Chat", "New Task", "Tasks", "Inbox"], ["For you"]],
+    [{ coordinator: false, agentChat: false }, ["For you", "Agents", "New Task", "Tasks", "Inbox"], ["For you"]],
+    [{ coordinator: false, agentChat: true, combined: true }, ["For you", "Chat", "New Task", "Tasks", "Agents"], ["For you", "Tasks"]],
+    [{ coordinator: true, agentChat: true }, ["For you", "Chat", "New Task", "Tasks", "Inbox"], ["For you"]],
+    [{ coordinator: false, agentChat: true, responsibilities: true }, ["For you", "Chat", "New Task", "Tasks", "Home"], ["For you"]],
+  ])("leads with For you and its count, five tabs at most: %o", (mix, tabs, counted) => {
+    Object.assign(flags, mix);
+    renderNav();
+    const items = [...container.querySelectorAll("nav a, nav button")];
+    const name = (item: Element) => item.querySelector("span.truncate")!.textContent;
+    expect(items.map(name)).toEqual(tabs);
+    expect(items.filter((item) => item.querySelector('[data-slot="mobile-nav-badge"]')).map(name)).toEqual(counted);
+    expect(items[0]!.getAttribute("aria-label")).toBe("For you, 96 waiting");
   });
 });

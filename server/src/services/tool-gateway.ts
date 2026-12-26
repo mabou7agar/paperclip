@@ -22,6 +22,7 @@ import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, 
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
+import { enqueueInteractionWebPush } from "./web-push/enqueue.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
@@ -5992,7 +5993,7 @@ export function createToolGatewayService(
       },
     });
     const [existing] = await db
-      .select({ id: issueThreadInteractions.id })
+      .select({ id: issueThreadInteractions.id, status: issueThreadInteractions.status })
       .from(issueThreadInteractions)
       .where(
         and(
@@ -6019,9 +6020,10 @@ export function createToolGatewayService(
           updatedAt: new Date(),
         })
         .where(eq(issueThreadInteractions.id, existing.id));
+      await enqueueInteractionWebPush(db, { id: existing.id, companyId: session.companyId }, { reopened: existing.status !== "pending" });
       return;
     }
-    await db.insert(issueThreadInteractions).values({
+    const [created] = await db.insert(issueThreadInteractions).values({
       companyId: session.companyId,
       issueId: session.issueId,
       kind: "request_confirmation",
@@ -6044,7 +6046,8 @@ export function createToolGatewayService(
       createdByAgentId: session.agentId,
       addresseeUserId: userId,
       payload,
-    });
+    }).returning({ id: issueThreadInteractions.id });
+    if (created) await enqueueInteractionWebPush(db, { id: created.id, companyId: session.companyId });
   }
 
   /**

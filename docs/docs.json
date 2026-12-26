@@ -42,6 +42,7 @@
             "group": "User guides",
             "pages": [
               "guides/board-operator/dashboard",
+              "guides/board-operator/phone-app",
               "guides/board-operator/creating-a-company",
               "guides/board-operator/editing-first-task-texts",
               "guides/board-operator/managing-agents",

@@ -1,3 +1,4 @@
+import { enqueueInteractionWebPush } from "./web-push/enqueue.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -226,6 +227,7 @@ export function createSecretProposalsService(db: Db) {
         },
       })
       .returning();
+    await enqueueInteractionWebPush(txDb, interaction);
 
     const [linked] = await txDb
       .update(companySecretProposals)

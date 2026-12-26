@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { SignInAgainLink } from "@/components/SignInAgainLink";
 import { useConnectivity, type ConnectivityStatus } from "@/lib/connectivity";
 
 /** Trouble must last this long before the banner appears, so one blip never flickers. */
@@ -67,7 +68,7 @@ export function useSuppressConnectionBanner(active = true) {
  * screen and this banner explains why nothing is updating.
  */
 export function ConnectionStatusBanner() {
-  const { status, troubleSince, recoveredAt, pendingWrites } = useConnectivity();
+  const { status, troubleSince, recoveredAt, pendingWrites, signInRequired } = useConnectivity();
   const [now, setNow] = useState(() => Date.now());
   const shownForOutage = useRef(false);
   const suppressed = useSyncExternalStore(subscribeSuppression, () => suppressors > 0, () => false);
@@ -98,6 +99,8 @@ export function ConnectionStatusBanner() {
     if (view === "hidden" && status === "online") shownForOutage.current = false;
   }, [view, status]);
 
+  // Waiting cannot fix this one, so it shows at once, on every screen.
+  if (signInRequired) return <SignInAgainMessage pendingWrites={pendingWrites} />;
   if (view === "hidden" || suppressed) return null;
   return <ConnectionStatusMessage view={view} pendingWrites={pendingWrites} />;
 }
@@ -130,6 +133,25 @@ export function ConnectionStatusMessage({
       >
         {message}
         {pending ? <> {pending}</> : null}
+      </div>
+    </div>
+  );
+}
+
+/** The site's access login ended: say so, with the way back in. */
+export function SignInAgainMessage({ pendingWrites = 0 }: { pendingWrites?: number }) {
+  const pending = pendingWrites > 0
+    ? `${pendingWrites === 1 ? "1 change was" : `${pendingWrites} changes were`} not sent.`
+    : null;
+  return (
+    <div className="fixed inset-x-0 top-(--connection-banner-top) z-(--z-120) flex justify-center px-2">
+      <div
+        role="alert"
+        data-connection-status="sign_in_required"
+        className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-xl border border-border bg-card px-4 py-2 text-sm text-foreground shadow-sm"
+      >
+        <span>You were signed out. {pending}</span>
+        <SignInAgainLink />
       </div>
     </div>
   );

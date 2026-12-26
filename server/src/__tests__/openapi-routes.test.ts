@@ -130,6 +130,7 @@ const apiPrefixes: Record<string, string> = {
   "tool-timings.ts": "/api",
   "user-profiles.ts": "/api",
   "workspace-preferences.ts": "/api",
+  "web-push.ts": "/api",
   "workload-identity.ts": "/api",
   "agent-setup-progress.ts": "/api",
 };

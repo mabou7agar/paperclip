@@ -4,6 +4,7 @@ import { attentionCardKind, attentionCardType, type AttentionCardType, type Atte
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { useSimpleDecision } from "@/components/SimpleDecision";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 export function isPlainPrimaryClick(event: ReactMouseEvent): boolean {
@@ -97,7 +98,8 @@ export function needsYouSection(item: AttentionItem): NeedsYouSection {
 
 /** The inset panel under the ask: what the decision is about. */
 export function NeedsYouPanel({ children, className }: { children: ReactNode; className?: string }) {
-  return <div data-needs-you-panel className={cn("flex min-w-0 flex-col gap-2 rounded-md bg-background p-3", className)}>{children}</div>;
+  const simple = useSimpleDecision();
+  return <div data-needs-you-panel className={cn("flex min-w-0 flex-col gap-2", !simple && "rounded-md bg-background p-3", className)}>{children}</div>;
 }
 
 /**

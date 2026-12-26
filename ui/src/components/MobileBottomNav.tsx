@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { NavLink, useLocation } from "@/lib/router";
 import {
+  Bell,
   House,
   CircleCheck,
   SquarePen,
@@ -19,6 +20,7 @@ import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
 import { useCachedUnreadChatCount } from "@/hooks/useCachedUnreadChatCount";
+import { FOR_YOU_PATH } from "@/lib/for-you";
 import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { Badge } from "@/components/ui/badge";
@@ -52,6 +54,13 @@ function chatTab(unread: number): MobileNavLinkItem {
   };
 }
 
+function forYouTab(waiting: number): MobileNavLinkItem {
+  return {
+    type: "link", to: FOR_YOU_PATH, label: "For you", icon: Bell, badge: waiting,
+    ariaLabel: waiting > 0 ? `For you, ${waiting} waiting` : undefined,
+  };
+}
+
 export function MobileBottomNav({ visible }: MobileBottomNavProps) {
   const location = useLocation();
   const { selectedCompanyId } = useCompany();
@@ -61,54 +70,30 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
   const unreadChats = useCachedUnreadChatCount(selectedCompanyId);
   const inboxBadge = useInboxBadge(coordinatorWorkspaceEnabled ? null : selectedCompanyId);
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
-  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, coordinatorWorkspaceEnabled);
-  // Home is the company home (Responsibilities when that experiment is on).
-  // Coordinator has no Home tab; it gains one only while Responsibilities is home.
+  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId);
   const { path: homePath } = useCompanyHomePath();
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
 
-  // PAP-670: with both flags off the bar is the original Home · Tasks · + ·
-  // Agents · Inbox. Agent Chat adds Chat in the second slot (Home · Chat · + ·
-  // Tasks · Agents). Combined Inbox + Task List drops Inbox as a destination —
-  // it is a view inside Tasks, so its unread badge rides on Tasks. The grid
-  // tracks the live count, so the bar stays evenly divided in every mix.
-  const items = useMemo<MobileNavItem[]>(
-    () => coordinatorWorkspaceEnabled ? [
-      ...(responsibilitiesHome
-        ? [{ type: "link", to: homePath, label: "Home", icon: House } as MobileNavItem]
-        : []),
-      chatTab(unreadChats),
-      { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
-      { type: "link", to: "/decisions", label: "Inbox", icon: Inbox, badge: attentionCount },
-      { type: "action", label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
-    ] : !agentChatEnabled && !combinedInboxTasksEnabled ? [
-      { type: "link", to: homePath, label: "Home", icon: House },
-      { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
+  // Five tabs at most. For you leads in every mix, with the waiting count. The
+  // last slot goes to the page a mix cannot do without: Home while
+  // Responsibilities is home, else Inbox, else Agents when Inbox lives inside
+  // Tasks (whose badge it then carries). Everything else is in the menu.
+  const items = useMemo<MobileNavItem[]>(() => {
+    const tasksHoldInbox = combinedInboxTasksEnabled && !coordinatorWorkspaceEnabled;
+    const home: MobileNavItem = { type: "link", to: homePath, label: "Home", icon: House };
+    const agents: MobileNavItem = { type: "link", to: "/agents/all", label: "Agents", icon: Users };
+    // No count: For you already counts what needs an answer. Inbox marks its own unread tasks.
+    const inbox: MobileNavItem = coordinatorWorkspaceEnabled
+      ? { type: "link", to: "/decisions", label: "Inbox", icon: Inbox }
+      : { type: "link", to: "/inbox", label: "Inbox", icon: Inbox };
+    return [
+      forYouTab(attentionCount),
+      coordinatorWorkspaceEnabled || agentChatEnabled ? chatTab(unreadChats) : agents,
       { type: "action", label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
-      { type: "link", to: "/agents/all", label: "Agents", icon: Users },
-      {
-        type: "link",
-        to: "/inbox",
-        label: "Inbox",
-        icon: Inbox,
-        badge: inboxBadge.inbox,
-      },
-    ] : [
-      { type: "link", to: homePath, label: "Home", icon: House },
-      ...(agentChatEnabled ? [chatTab(unreadChats)] : []),
-      { type: "action", label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
-      {
-        type: "link",
-        to: "/issues",
-        label: "Tasks",
-        icon: CircleCheck,
-        badge: combinedInboxTasksEnabled ? inboxBadge.inbox : undefined,
-      },
-      { type: "link", to: "/agents/all", label: "Agents", icon: Users },
-      ...(!combinedInboxTasksEnabled
-        ? [{ type: "link", to: "/inbox", label: "Inbox", icon: Inbox, badge: inboxBadge.inbox } as MobileNavItem]
-        : []),
-    ],
+      { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck, badge: tasksHoldInbox ? inboxBadge.inbox : undefined },
+      responsibilitiesHome ? home : tasksHoldInbox ? agents : inbox,
+    ];
+  },
     [unreadChats, openNewIssue, inboxBadge.inbox, agentChatEnabled, combinedInboxTasksEnabled, coordinatorWorkspaceEnabled, attentionCount, homePath, responsibilitiesHome],
   );
 

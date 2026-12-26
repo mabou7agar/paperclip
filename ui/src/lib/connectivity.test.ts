@@ -275,6 +275,21 @@ describe("probeServerHealth", () => {
     expect((await probeServerHealth()).reachable).toBe(reachable);
   });
 
+  it("asks to sign in again when an access proxy redirects to its login, until health answers", async () => {
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => ({ type: "opaqueredirect" }) as Response);
+    vi.stubGlobal("fetch", fetch);
+    expect(await probeServerHealth()).toEqual({ reachable: false, retryAfterMs: null, signInRequired: true });
+    expect(fetch.mock.calls[0]![1]).toMatchObject({ redirect: "manual" });
+
+    const store = createConnectivityStore({ browserOnline: true });
+    store.reportError(new TypeError("Failed to fetch"));
+    await vi.waitFor(() => expect(store.getSnapshot()).toMatchObject({ status: "reconnecting", signInRequired: true }));
+    fetch.mockImplementation(async () => Response.json({ status: "ok" }));
+    store.probeNow();
+    await vi.waitFor(() => expect(store.getSnapshot()).toMatchObject({ status: "online", signInRequired: false }));
+    store.dispose();
+  });
+
   it("passes Retry-After through", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(
       { error: "tenant_app_unavailable" },

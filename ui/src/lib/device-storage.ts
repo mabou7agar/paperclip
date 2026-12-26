@@ -17,6 +17,8 @@ export const DEVICE_STORAGE_KEYS = {
   sharedPollPrefix: "paperclip:shared-poll:",
   uiRefresh: "paperclip.ui-refresh",
   theme: "paperclip.theme",
+  // The account whose notifications this browser receives, kept past an expired sign-in.
+  notificationsOwner: "paperclip.notificationsOwner",
   analyticsConsent: "paperclip.analyticsConsent",
   // This browser's sign-in to a local board as the operator of this computer.
   localOperatorToken: "paperclip.localOperatorToken",
