@@ -943,6 +943,166 @@ describeEmbeddedPostgres(
       ).resolves.toEqual([]);
     });
 
+    /** Cards that Telegram answers with a wizard or a reason, and cards it must leave in Paperclip. */
+    const crossProviderCards = () => {
+      const single = { id: "env", prompt: "Which environment?", selectionMode: "single" as const, options: [{ id: "a", label: "Staging" }, { id: "b", label: "Production" }] };
+      const multi = { id: "checks", prompt: "Which checks?", selectionMode: "multi" as const, options: [{ id: "u", label: "Unit" }] };
+      const text = { id: "name", prompt: "Which name?", selectionMode: "single" as const, options: [{ id: "t", label: "Text", freeText: true }] };
+      const questions = (...items: Array<typeof single | typeof multi | typeof text | (typeof single & { allowOther: boolean })>) =>
+        ({ kind: "ask_user_questions", payload: { version: 1, title: "Questions", questions: items } });
+      const confirmation = (payload: object) =>
+        ({ kind: "request_confirmation", payload: { version: 1, prompt: "Go ahead?", ...payload } });
+      const documentTarget = { type: "issue_document", issueId: randomUUID(), documentId: randomUUID(), key: "notes", revisionId: randomUUID(), revisionNumber: 1 };
+      const reason = { rejectRequiresReason: true };
+      return {
+        answerable: {
+          severalQuestions: questions(single, multi, text),
+          ownAnswer: questions({ ...single, allowOther: true }),
+          textOnly: questions(text),
+          reasonNeeded: confirmation(reason),
+          plainConfirmation: confirmation({}),
+        },
+        paperclipOnly: {
+          toolAction: confirmation({ ...reason, toolAction: { version: 1 } }),
+          secretProposal: confirmation({ ...reason, secretProposal: { version: 1 } }),
+          connectionAuthorization: confirmation({ ...reason, connectionAuthorization: { version: 1 } }),
+          documentTarget: confirmation({ ...reason, target: documentTarget }),
+          projectGitAccess: confirmation({ ...reason, projectGitAuthorization: { version: 1, projectId: randomUUID() } }),
+          projectGitAccessWithoutReason: confirmation({ projectGitAuthorization: { version: 1, projectId: randomUUID() } }),
+          tooLongConfirmation: confirmation({ detailsMarkdown: "Read all of this. ".repeat(250) }),
+          tooLongChecks: { kind: "request_checkbox_confirmation", payload: { version: 1, prompt: "Checks", detailsMarkdown: "Read all of this. ".repeat(250), options: [{ id: "c", label: "Check" }] } },
+          qualityReview: confirmation({ ...reason, qualityReview: { version: 1 } }),
+          itemVerdicts: { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review", items: [{ id: "i", label: "Item" }] } },
+          decisionView: { kind: "request_decision_view", payload: { version: 1, prompt: "Decide" } },
+          checksWithReason: { kind: "request_checkbox_confirmation", payload: { version: 1, prompt: "Checks", rejectRequiresReason: true, options: [{ id: "c", label: "Check" }] } },
+        },
+      };
+    };
+
+    /** Publishes stored cards directly: this is about what each provider is sent. */
+    async function publishRaw(
+      fixture: Awaited<ReturnType<typeof seedBoundIssue>>,
+      card: { kind: string; payload: object },
+    ) {
+      const interaction = {
+        id: randomUUID(), companyId: fixture.companyId, issueId: fixture.issueId, status: "pending",
+        continuationPolicy: "none", createdByAgentId: fixture.agentId, createdAt: new Date(), updatedAt: new Date(), ...card,
+      } as never;
+      const rows = await enqueueIssueInteractionChatPublications(db, interaction);
+      const ledger = rows.length ? await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId)) : [];
+      return new Map(rows.map((row) => [
+        Object.entries(fixture.endpointIds).find(([, id]) => id === row.endpointId)![0],
+        {
+          payload: row.payload,
+          kinds: [...new Set(ledger.filter((action) => action.payload.publicationId === row.id).map((action) => action.kind))].sort(),
+        },
+      ]));
+    }
+
+    it("sends the new Telegram cards without changing what any other provider receives", async () => {
+      const providers = ["telegram", "slack", "whatsapp", "discord", "microsoft-teams", "imessage-photon"] as ChatProvider[];
+      const fixture = await seedBoundIssue(providers);
+      const received: Record<string, Record<string, string>> = {};
+      for (const [name, card] of Object.entries(crossProviderCards().answerable)) {
+        const sent = await publishRaw(fixture, card);
+        received[name] = Object.fromEntries(providers.map((provider) => {
+          const { payload, kinds } = sent.get(provider)!;
+          const controls = [
+            ...(payload.card?.selection?.options ?? []).map((option) => `[${option.label}]`),
+            ...(payload.card?.actions ?? []).map((action) => action.type === "link" ? `<${action.label}>` : action.label),
+          ];
+          return [provider, `${controls.join(", ")} (${kinds.join(", ")})`];
+        }));
+      }
+      expect(received).toMatchInlineSnapshot(`
+        {
+          "ownAnswer": {
+            "discord": "<Open in Paperclip> ()",
+            "imessage-photon": "<Open in Paperclip> (photon_interaction)",
+            "microsoft-teams": "<Open in Paperclip> ()",
+            "slack": "<Open in Paperclip> ()",
+            "telegram": "[Staging], [Production], Write my own answer, <Open in Paperclip> (telegram_card_control, telegram_reply_question)",
+            "whatsapp": "<Open in Paperclip> ()",
+          },
+          "plainConfirmation": {
+            "discord": "<Review in Paperclip> ()",
+            "imessage-photon": "<Review in Paperclip> (photon_interaction)",
+            "microsoft-teams": "<Review in Paperclip> ()",
+            "slack": "Accept, Reject (confirmation_response)",
+            "telegram": "Accept, Reject, <Open in Paperclip> (confirmation_response)",
+            "whatsapp": "Accept, Reject (confirmation_response)",
+          },
+          "reasonNeeded": {
+            "discord": "<Review in Paperclip> ()",
+            "imessage-photon": "<Review in Paperclip> (photon_interaction)",
+            "microsoft-teams": "<Review in Paperclip> ()",
+            "slack": "<Review in Paperclip> ()",
+            "telegram": "Accept, Reject, <Open in Paperclip> (confirmation_response, telegram_card_control)",
+            "whatsapp": "<Review in Paperclip> ()",
+          },
+          "severalQuestions": {
+            "discord": "<Open in Paperclip> ()",
+            "imessage-photon": "<Open in Paperclip> (photon_interaction)",
+            "microsoft-teams": "<Open in Paperclip> ()",
+            "slack": "<Open in Paperclip> ()",
+            "telegram": "[Staging], [Production], <Open in Paperclip> (telegram_card_control, telegram_reply_question)",
+            "whatsapp": "<Open in Paperclip> ()",
+          },
+          "textOnly": {
+            "discord": "Respond (question_form_open, question_form_submit)",
+            "imessage-photon": "<Open in Paperclip> (photon_interaction)",
+            "microsoft-teams": "Respond (question_form_open, question_form_submit)",
+            "slack": "Respond (question_form_open, question_form_submit)",
+            "telegram": "<Open in Paperclip> (telegram_reply_question)",
+            "whatsapp": "<Open in Paperclip> ()",
+          },
+        }
+      `);
+    });
+
+    it("makes a long single question a link in Telegram only", async () => {
+      const others = ["slack", "whatsapp", "discord", "microsoft-teams", "imessage-photon"] as ChatProvider[];
+      const fixture = await seedBoundIssue(["telegram", ...others]);
+      const helpText = "Read all of this. ".repeat(200);
+      const send = (question: object) => publishRaw(fixture, { kind: "ask_user_questions", payload: { version: 1, title: "One", questions: [{
+        id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }], ...question,
+      }] } });
+      const [short, long] = [await send({}), await send({ helpText })];
+      const labels = (sent: typeof short, provider: string) => sent.get(provider)!.payload.card?.actions?.map((action) => action.label);
+      expect(labels(short, "telegram")).toEqual(["A", "B", "Open in Paperclip"]);
+      expect(labels(long, "telegram")).toEqual(["Open in Paperclip"]);
+      expect(long.get("telegram")!.kinds).toEqual([]);
+      for (const provider of others) {
+        expect(labels(long, provider), provider).toEqual(labels(short, provider));
+        expect(long.get(provider)!.kinds, provider).toEqual(short.get(provider)!.kinds);
+        expect(long.get(provider)!.payload.card?.body, provider).toContain(helpText.trim());
+      }
+    });
+
+    it("keeps every Paperclip-only card a link in Telegram", async () => {
+      const fixture = await seedBoundIssue(["telegram"]);
+      for (const [name, card] of Object.entries(crossProviderCards().paperclipOnly)) {
+        const { payload, kinds } = (await publishRaw(fixture, card)).get("telegram")!;
+        expect(payload.card?.actions, name).toEqual([expect.objectContaining({ type: "link" })]);
+        expect(payload.card?.selection, name).toBeUndefined();
+        expect(kinds, name).toEqual([]);
+      }
+      // Accepted in Paperclip only, and not announced in chat at all.
+      for (const kind of ["suggest_routine", "propose_responsibility_bar", "propose_automation", "propose_dashboard_changes"]) {
+        expect((await publishRaw(fixture, { kind, payload: { version: 1 } })).size, kind).toBe(0);
+      }
+      // Too long to read in one message, or too large: not answered from a part of it.
+      const question = { id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }] };
+      for (const questions of [
+        [question, { ...question, id: "long", prompt: "Read all of this. ".repeat(210) }],
+        Array.from({ length: 21 }, (_, index) => ({ ...question, id: `q${index}` })),
+      ]) {
+        const { payload, kinds } = (await publishRaw(fixture, { kind: "ask_user_questions", payload: { version: 1, title: "Big", questions } })).get("telegram")!;
+        expect(payload.card?.actions).toEqual([expect.objectContaining({ type: "link", label: "Open in Paperclip" })]);
+        expect(kinds).toEqual([]);
+      }
+    });
+
     it("settles native and link-only confirmation cards without inventing controls", async () => {
       const fixture = await seedBoundIssue();
       const service = issueThreadInteractionService(db);
@@ -975,6 +1135,7 @@ describeEmbeddedPostgres(
         ).toEqual([
           expect.objectContaining({ type: "callback" }),
           expect.objectContaining({ type: "callback" }),
+          expect.objectContaining({ type: "link", label: "Open in Paperclip" }),
         ]);
 
         if (outcome === "accept") {

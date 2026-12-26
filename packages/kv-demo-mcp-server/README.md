@@ -93,11 +93,20 @@ process supervision to you (just `Ctrl+C` the server when you are done).
 5. Pick the profile defaults (read/write/destructive) and finish. Paperclip
    imports the four tools and quarantines `kv_delete`.
 
+Board calls send the key to curl on stdin through `board_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+board_curl() { # curl with the BOARD_API_KEY sent on stdin, never in an argument
+  ( set +x
+    case "$BOARD_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$BOARD_API_KEY" | curl -q -K - "$@" )
+}
+```
+
 The wizard hits this API under the hood:
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/apps/connect" \
   -d '{
@@ -190,8 +199,7 @@ records stay intact unless you also archive the connection.
   stops trying to reach the now-stopped server:
 
   ```sh
-  curl -fsS -X PATCH \
-    -H "Authorization: Bearer $BOARD_API_KEY" \
+  board_curl -fsS -X PATCH \
     -H "Content-Type: application/json" \
     "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID" \
     -d '{ "enabled": false, "status": "disabled" }'
@@ -200,8 +208,7 @@ records stay intact unless you also archive the connection.
   retained, but no new calls can land:
 
   ```sh
-  curl -fsS -X PATCH \
-    -H "Authorization: Bearer $BOARD_API_KEY" \
+  board_curl -fsS -X PATCH \
     -H "Content-Type: application/json" \
     "$PAPERCLIP_URL/api/tool-applications/$APPLICATION_ID" \
     -d '{ "status": "archived" }'

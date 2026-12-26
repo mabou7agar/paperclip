@@ -15,10 +15,13 @@ import {
   companyMemberships,
   companySchemas,
   createDb,
+  documentRevisions,
+  documents,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueCreateIdempotencyKeys,
+  issueDocuments,
   issueLabels,
   issueRelations,
   issues,
@@ -464,11 +467,16 @@ describeEmbeddedPostgres(
         workerAgentId,
       );
 
+      // A review handoff names what is under review (R-1).
+      const [documentId, documentRevisionId] = [randomUUID(), randomUUID()];
+      await db.insert(documents).values({ id: documentId, companyId, latestBody: "Audit" });
+      await db.insert(documentRevisions).values({ id: documentRevisionId, companyId, documentId, revisionNumber: 1, body: "Audit" });
+      await db.insert(issueDocuments).values({ companyId, issueId: stagedRes.body.id, documentId, key: "audit" });
       const yieldToReviewRes = await request(app)
         .patch(`/api/issues/${stagedRes.body.id}`)
         .set("Authorization", `Bearer ${workerToken}`)
         .set("x-paperclip-run-id", stagedRun.id)
-        .send({ status: "done", comment: "Ready for review stage." })
+        .send({ status: "done", comment: "Ready for review stage.", documentRevisionId })
         .expect(200);
       expect(yieldToReviewRes.body.status).toBe("in_review");
 

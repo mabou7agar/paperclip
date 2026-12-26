@@ -5,6 +5,7 @@ import {
   buildExecutionStageDecisionUpdate,
   getPendingExecutionStageForUser,
 } from "../lib/issue-execution-policy";
+import { reviewedCandidateEcho } from "../lib/review-candidate";
 import { cn } from "../lib/utils";
 import { DecisionCardFooter } from "./DecisionCardFooter";
 import { Button } from "./ui/button";
@@ -13,7 +14,8 @@ import { Textarea } from "./ui/textarea";
 export interface ExecutionStageDecisionCardProps {
   issue: Pick<Issue, "id" | "status" | "executionState">;
   currentUserId: string | null | undefined;
-  onSubmit: (data: Record<string, unknown>) => Promise<boolean> | boolean;
+  /** `false` or `{ ok: false, reason }` keeps the card open; a reason is shown under the note. */
+  onSubmit: (data: Record<string, unknown>) => Promise<boolean | { ok: false; reason: string }> | boolean;
   noteRef?: Ref<HTMLTextAreaElement>;
   variant?: "card" | "compact";
   className?: string;
@@ -39,6 +41,7 @@ export function ExecutionStageDecisionCard({
   const noteId = useId();
   const [note, setNote] = useState("");
   const [submittingAction, setSubmittingAction] = useState<"approve" | "request_changes" | null>(null);
+  const [refusalReason, setRefusalReason] = useState<string | null>(null);
   const [submittedStageKey, setSubmittedStageKey] = useState<string | null>(null);
   const inFlightStageKeyRef = useRef<string | null>(null);
   const activeStageKeyRef = useRef<string | null>(stageKey);
@@ -46,6 +49,7 @@ export function ExecutionStageDecisionCard({
 
   useEffect(() => {
     setNote("");
+    setRefusalReason(null);
     setSubmittingAction(null);
     setSubmittedStageKey(null);
     inFlightStageKeyRef.current = null;
@@ -58,12 +62,15 @@ export function ExecutionStageDecisionCard({
   const locked = submittedStageKey === stageKey;
   const isApproval = pendingStage.stageType === "approval";
   const compact = variant === "compact";
+  const candidate = issue.executionState?.candidate ?? null;
+  const candidateEcho = reviewedCandidateEcho(candidate);
 
   const handleSubmit = async (decision: "approve" | "request_changes") => {
     if (noteEmpty || inFlightStageKeyRef.current === stageKey || submittedStageKey === stageKey) {
       return;
     }
     inFlightStageKeyRef.current = stageKey;
+    setRefusalReason(null);
     setSubmittedStageKey(stageKey);
     setSubmittingAction(decision);
     try {
@@ -73,9 +80,12 @@ export function ExecutionStageDecisionCard({
           stageAttemptId: pendingStage.stageAttemptId,
           decision,
           comment: trimmedNote,
+          reviewedCandidate: candidateEcho,
         }),
       );
-      if (!ok && activeStageKeyRef.current === stageKey) {
+      const accepted = ok === true;
+      if (!accepted && activeStageKeyRef.current === stageKey) {
+        if (typeof ok === "object" && ok) setRefusalReason(ok.reason);
         inFlightStageKeyRef.current = null;
         setSubmittedStageKey(null);
         setSubmittingAction(null);
@@ -116,6 +126,22 @@ export function ExecutionStageDecisionCard({
         </div>
       </div>
 
+      <div className="text-xs text-muted-foreground" data-testid="execution-stage-candidate">
+        {candidate?.kind === "git_commit" && candidate.sha ? (
+          <>
+            Commit under review: <code className="break-all font-mono text-foreground">{candidate.sha}</code>
+            {candidate.repositoryId ? <> in {candidate.repositoryId}</> : null}
+          </>
+        ) : candidate?.kind === "document_revision" && candidate.documentRevisionId ? (
+          <>
+            Document revision under review:{" "}
+            <code className="break-all font-mono text-foreground">{candidate.documentRevisionId}</code>
+          </>
+        ) : (
+          "No commit or document revision is attached to this review."
+        )}
+      </div>
+
       <div className="flex flex-col gap-1.5">
         <label htmlFor={noteId} className="sr-only">
           Decision note
@@ -134,6 +160,12 @@ export function ExecutionStageDecisionCard({
           disabled={locked}
         />
       </div>
+
+      {refusalReason ? (
+        <p role="alert" className="text-xs text-destructive" data-testid="execution-stage-refusal">
+          {refusalReason}
+        </p>
+      ) : null}
 
       <DecisionCardFooter>
         {pendingStage.canRequestChanges ? (

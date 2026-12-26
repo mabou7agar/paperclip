@@ -100,6 +100,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ReviewCandidateForm } from "./ReviewCandidateForm";
 import { IssuePropertiesPlansTab } from "./IssuePropertiesPlansTab";
 import { IssuePropertiesArtifactsTab } from "./IssuePropertiesArtifactsTab";
 import { User, ArrowUpRight, Plus, X, GitBranch, FolderOpen, HardDrive, Check, Clock, RotateCcw, Loader2, CheckCircle2, ArchiveRestore, ChevronLeft } from "lucide-react";
@@ -223,6 +224,8 @@ interface IssuePropertiesProps {
   onUpdate: (data: Record<string, unknown>) => void;
   onFocusExecutionDecision?: () => void;
   onSubmitExecutionDecision?: (data: Record<string, unknown>) => Promise<boolean>;
+  /** Sends a submit-for-review PATCH and rejects with the server's refusal, so the form can show it. */
+  onSubmitForReview?: (data: Record<string, unknown>) => Promise<unknown>;
   inline?: boolean;
   /** Whether an agent run is currently in flight on this issue, so the assignee
    * picker can warn that reassigning will interrupt it. */
@@ -277,6 +280,7 @@ export function IssueProperties({
   onUpdate,
   onFocusExecutionDecision,
   onSubmitExecutionDecision,
+  onSubmitForReview,
   inline,
   hasActiveRun = false,
   externalObjects,
@@ -1139,15 +1143,25 @@ export function IssueProperties({
     if (approverValues.length > 0) return "approval";
     return null;
   })();
+  const [candidateFormStage, setCandidateFormStage] = useState<"review" | "approval" | null>(null);
   const runExecutionButton = (stageType: "review" | "approval") => (
     <PropertyRow label="">
-      <button
-        type="button"
-        className="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-        onClick={() => onUpdate({ status: "in_review" })}
-      >
-        {stageType === "review" ? "Run review now" : "Run approval now"}
-      </button>
+      {candidateFormStage === stageType ? (
+        <ReviewCandidateForm
+          issue={issue}
+          stageType={stageType}
+          onSubmit={onSubmitForReview ?? (async (data) => { onUpdate(data); })}
+          onCancel={() => setCandidateFormStage(null)}
+        />
+      ) : (
+        <button
+          type="button"
+          className="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+          onClick={() => setCandidateFormStage(stageType)}
+        >
+          {stageType === "review" ? "Run review now" : "Run approval now"}
+        </button>
+      )}
     </PropertyRow>
   );
   const currentExecutionLabel = (() => {

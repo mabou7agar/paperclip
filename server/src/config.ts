@@ -475,3 +475,25 @@ export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
 
 /** Optional Linux controller policy. The default keeps existing installations unchanged. */
 export const adaptiveAdmissionEnabled = () => process.env.PAPERCLIP_ADAPTIVE_ADMISSION === "true";
+
+export interface AdaptiveAdmissionPolicy {
+  /** Host processors kept free before more than `minRunning` runs start. */
+  cpuReserve: number;
+  /** Runs that may be active whatever the processor load. Memory still limits them. */
+  minRunning: number;
+  /** Replaces the limit derived from the processor count. Memory still applies. */
+  maxRunning: number | null;
+}
+
+function wholeNumberEnv(name: string, minimum: number): number | null {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d{1,4}$/.test(raw)) return null;
+  const value = Number(raw);
+  return value >= minimum ? value : null;
+}
+
+export const adaptiveAdmissionPolicy = (): AdaptiveAdmissionPolicy => ({
+  cpuReserve: wholeNumberEnv("PAPERCLIP_ADMISSION_CPU_RESERVE", 0) ?? 2,
+  minRunning: wholeNumberEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", 0) ?? 4,
+  maxRunning: wholeNumberEnv("PAPERCLIP_ADMISSION_MAX_RUNNING", 1),
+});

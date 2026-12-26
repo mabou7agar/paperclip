@@ -5016,24 +5016,32 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
     await service.processPendingPublications();
     const guardedPublication = await readChatPublicationsByIdempotencyKey(`interaction:${governed.id}:${endpoint.id}`)
       .then((rows) => rows[0]);
-    expect(
-      guardedPublication.payload.card?.actions?.some(
-        (action) => action.type === "callback",
-      ) ?? false,
-    ).toBe(false);
-    expect(
-      await db
-        .select()
-        .from(chatActions)
-        .where(
-          and(
-            eq(chatActions.kind, "confirmation_response"),
-            eq(
-              sql<string>`${chatActions.payload}->>'interactionId'`,
-              governed.id,
-            ),
-          ),
+    // Reject asks for the reason first. The button that would settle the card
+    // without one is never sent to Telegram.
+    const reasonActions = await db
+      .select()
+      .from(chatActions)
+      .where(
+        eq(
+          sql<string>`${chatActions.payload}->>'interactionId'`,
+          governed.id,
         ),
-    ).toHaveLength(0);
+      );
+    const settling = (decision: string) =>
+      reasonActions.find((action) => action.payload.decision === decision)!
+        .providerActionId;
+    const asksForReason = reasonActions.find(
+      (action) => action.payload.control === "reject_reason",
+    )!;
+    expect(guardedPublication.payload.card?.actions).toEqual([
+      expect.objectContaining({ type: "callback", actionId: settling("accept") }),
+      expect.objectContaining({
+        type: "callback",
+        actionId: asksForReason.providerActionId,
+      }),
+    ]);
+    expect(JSON.stringify(guardedPublication.payload)).not.toContain(
+      settling("reject"),
+    );
   });
 });

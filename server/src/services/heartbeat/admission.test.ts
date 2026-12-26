@@ -8,12 +8,14 @@ import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/he
 import { createHeartbeatQueue } from "./queue.js";
 import * as capacity from "./admission-capacity.js";
 import { reserveAdmission } from "./admission.js";
+import { adaptiveAdmissionPolicy } from "../../config.js";
 
 const GiB = 1024 ** 3;
 const free = { hostTotal: 48 * GiB, hostCpus: 12, idleCpus: 11, cpuLimit: 10, cpuUsed: 1,
   hostAvailable: 30 * GiB, memoryLimit: 20 * GiB, memoryUsed: 4 * GiB };
 it("reserves host and container headroom and shares burst capacity", async () => {
-  const ceiling = (patch: Partial<typeof free>) => capacity.admissionCeiling({ ...free, ...patch }, 2);
+  const ceiling = (patch: Partial<typeof free>) => capacity.admissionCeiling({ ...free, ...patch }, 2, 0,
+    { cpuReserve: 2, minRunning: 0, maxRunning: null });
   expect(ceiling({})).toBe(10);
   expect(ceiling({ hostTotal: 8 * GiB, hostAvailable: 8 * GiB, memoryLimit: Infinity })).toBe(6);
   expect(ceiling({ idleCpus: 2 })).toBe(2);
@@ -24,6 +26,61 @@ it("reserves host and container headroom and shares burst capacity", async () =>
   const sample = capacity.capacitySampler(async () => ({ ...free, hostAvailable: 3 * GiB }));
   expect((await sample())(2)).toBe(true);
   expect((await sample())(3)).toBe(false);
+});
+
+it("keeps a minimum of runs active under processor load, but never without memory", () => {
+  const policy = { cpuReserve: 2, minRunning: 4, maxRunning: null };
+  const busy = { ...free, idleCpus: 0, cpuUsed: 10 };
+  const at = (running: number, patch = {}, p = {}) =>
+    capacity.admissionCeiling({ ...busy, ...patch }, running, 0, { ...policy, ...p });
+  expect(at(0)).toBe(4);
+  expect(at(3)).toBe(4);
+  expect(at(4)).toBe(4);
+  // Above the minimum, processor load holds new starts and stops no active run.
+  expect(at(6)).toBe(6);
+  // Memory on the host or in the controller still wins.
+  expect(at(1, { hostAvailable: 2 * GiB })).toBe(1);
+  expect(at(1, { memoryUsed: 18 * GiB })).toBe(1);
+  // Three recent starts may not have used their memory yet.
+  expect(capacity.admissionCeiling({ ...busy, hostAvailable: 5 * GiB }, 3, 3, policy)).toBe(3);
+  // A small controller cannot be pushed past its own size.
+  expect(at(0, { cpuLimit: 1 })).toBe(1);
+  // Missing metrics hold every start.
+  expect(at(0, { idleCpus: NaN })).toBe(0);
+  expect(at(0, { memoryUsed: NaN })).toBe(0);
+});
+
+it("applies the configured reserve, minimum and maximum, and ignores invalid values", () => {
+  try {
+    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 2, minRunning: 4, maxRunning: null });
+    vi.stubEnv("PAPERCLIP_ADMISSION_CPU_RESERVE", "0");
+    vi.stubEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", "6");
+    vi.stubEnv("PAPERCLIP_ADMISSION_MAX_RUNNING", "14");
+    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 0, minRunning: 6, maxRunning: 14 });
+    expect(capacity.admissionCeiling({ ...free, idleCpus: 0 }, 0)).toBe(6);
+    expect(capacity.admissionCeiling({ ...free, idleCpus: 12, cpuUsed: 0 }, 9)).toBe(14);
+    vi.stubEnv("PAPERCLIP_ADMISSION_CPU_RESERVE", "-1");
+    vi.stubEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", "many");
+    vi.stubEnv("PAPERCLIP_ADMISSION_MAX_RUNNING", "0");
+    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 2, minRunning: 4, maxRunning: null });
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("averages processor use over fifteen seconds instead of one moment", async () => {
+  let at = 1000, idle = 0, total = 0, usage = 0;
+  const pass = (ms: number, idleShare: number) => { at += ms; total += ms; idle += ms * idleShare; usage += ms * 1000; };
+  const read = capacity.cpuUsageWindow(async () => ({ at, idle, total, usage }), () => at, async ms => pass(ms, 0));
+  // The first reading has no history and waits for a short span.
+  expect((await read()).idleShare).toBe(0);
+  for (let i = 0; i < 9; i += 1) { pass(1000, 1); await read(); }
+  pass(1000, 0);
+  // One busy second after nine idle ones is not a busy host.
+  const { idleShare, cpuUsed } = await read();
+  expect(idleShare).toBeGreaterThan(0.85);
+  expect(cpuUsed).toBeCloseTo(1);
+  // Readings older than the window no longer count.
+  pass(16_000, 1);
+  expect((await read()).idleShare).toBe(0);
 });
 
 it("does not spend startup headroom twice when telemetry lags a batch", async () => {
@@ -161,6 +218,7 @@ it("automatically resumes the original queued rows once, then sleeps", async () 
   const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true,
     onError: e => errors.push(e) });
   vi.stubEnv("PAPERCLIP_ADAPTIVE_ADMISSION", "true");
+  vi.stubEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", "0");
   let busy = true;
   const sample = vi.spyOn(capacity, "sampleAdmission").mockImplementation(async () =>
     capacity.capacitySampler(async () => ({ ...free, idleCpus: busy ? 2 : 10 }))());
@@ -212,4 +270,24 @@ it("skips a stale parent completion even when status changed back before claim",
   expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
     .toMatchObject({ status: "cancelled", errorCode: "stale_parent_completion" });
   expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0].status).toBe("skipped");
+});
+
+it("offers scarce capacity to the agent with the most urgent task first", async () => {
+  const low = await seed("LOW", 1, 1);
+  const urgent = await seed("URG", 1, 1);
+  const old = await seed("OLD", 1, 1);
+  await db.update(issues).set({ priority: "low" }).where(eq(issues.id, low.runs[0].issueId!));
+  await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, urgent.runs[0].issueId!));
+  await db.update(issues).set({ priority: "low" }).where(eq(issues.id, old.runs[0].issueId!));
+  await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 2 * 60 * 60_000) })
+    .where(eq(heartbeatRuns.id, old.runs[0].id));
+  const byId = new Map([low, urgent, old].map(f => [f.agent.id, f.agent]));
+  const deps = createHeartbeatQueueTestDependencies(db);
+  deps.getAgent.mockImplementation(async (id: string) => byId.get(id)!);
+  const started: string[] = [];
+  deps.executeRun.mockImplementation(async (id: string) => { started.push(id); });
+  await createHeartbeatQueue(db, deps).resumeQueuedRunsAfterDrain();
+  await vi.waitFor(() => expect(started.length).toBeGreaterThanOrEqual(3));
+  const mine = started.filter(id => [low, urgent, old].some(f => f.runs[0].id === id));
+  expect(mine).toEqual([urgent, old, low].map(f => f.runs[0].id));
 });

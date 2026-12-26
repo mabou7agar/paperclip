@@ -308,3 +308,19 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
   }
   return result;
 }
+
+/**
+ * The order in which agents are offered shared capacity: by their most urgent
+ * queued run, then by the longest wait. A run past the aging bound counts as at
+ * least high priority, so newer work cannot keep it waiting behind it forever.
+ */
+export function orderAgentsForDispatch(
+  runs: readonly { agentId: string; createdAt: Date; priorityRank: number }[],
+  now: Date,
+): string[] {
+  const AGED_RANK = 1;
+  const ranked = runs.map(run => ({ agentId: run.agentId, at: run.createdAt.getTime(),
+    rank: hasQueuedRunAged(run, now) ? Math.min(run.priorityRank, AGED_RANK) : run.priorityRank }));
+  ranked.sort((left, right) => left.rank - right.rank || left.at - right.at);
+  return [...new Set(ranked.map(run => run.agentId))];
+}

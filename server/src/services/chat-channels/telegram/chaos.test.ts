@@ -674,6 +674,7 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     const payload = {
       text: "Pick options",
       card: {
+        title: "Options",
         body: "Pick options",
         selection: {
           multiple: true,
@@ -821,6 +822,7 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     const payload = {
       text: "Pick options",
       card: {
+        title: "Options",
         body: "Pick options",
         selection: {
           multiple: true,
