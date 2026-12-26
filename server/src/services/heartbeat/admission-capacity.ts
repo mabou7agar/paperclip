@@ -27,8 +27,9 @@ const fits = (running: number, starting: number, free: number) => running + Math
  * controller, and budget 1 GiB per start.
  */
 export function memoryCeiling(r: Resources, running: number, starting = 0) {
-  // Processor telemetry comes from the same sample. Without it the sample is not trusted.
-  if (!Number.isFinite(r.idleCpus) || !Number.isFinite(r.cpuUsed)) return 0;
+  // Processor telemetry comes from the same sample. Without it the sample is not
+  // trusted. An unlimited container has a cpuLimit of Infinity, which is a value.
+  if ([r.idleCpus, r.cpuUsed, r.hostCpus, r.cpuLimit].some(Number.isNaN)) return 0;
   const memoryTotal = Math.min(r.hostTotal, r.memoryLimit) / GiB - 2;
   const memoryFree = Math.min(r.hostAvailable, r.memoryLimit - r.memoryUsed) / GiB - 2;
   return whole(Math.min(memoryTotal, fits(running, starting, memoryFree)));

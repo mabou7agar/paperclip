@@ -163,6 +163,7 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { isFastLane } from "../services/heartbeat/timer-policy.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -2143,7 +2144,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return normalizeLegacyRunnerProvider(next);
   }
 
-  function assertProviderTraceSettingTransition(
+  function assertInstanceAdminRuntimeSettings(
     req: Request,
     nextRuntimeConfig: unknown,
     previousRuntimeConfig?: unknown,
@@ -2152,7 +2153,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       asRecord(asRecord(previousRuntimeConfig)?.debug)?.providerTrace === "raw";
     const nextRaw =
       asRecord(asRecord(nextRuntimeConfig)?.debug)?.providerTrace === "raw";
-    if (previousRaw !== nextRaw) assertInstanceAdmin(req);
+    // The fast lane has a few places for the whole instance. Agents may edit
+    // their own settings, so without this any of them could take those places.
+    if (previousRaw !== nextRaw || isFastLane(previousRuntimeConfig) !== isFastLane(nextRuntimeConfig)) assertInstanceAdmin(req);
   }
 
   async function assertAgentDefaultEnvironmentSelection(
@@ -4773,7 +4776,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (typeof rollbackConfig.budgetMonthlyCents === "number" && rollbackConfig.budgetMonthlyCents !== existing.budgetMonthlyCents) {
       assertBoard(req, agentBudgetPage(existing.id));
     }
-    assertProviderTraceSettingTransition(
+    assertInstanceAdminRuntimeSettings(
       req,
       rollbackConfig.runtimeConfig,
       existing.runtimeConfig,
@@ -4984,7 +4987,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
-    assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
+    assertInstanceAdminRuntimeSettings(req, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
@@ -5018,7 +5021,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
-    assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
+    assertInstanceAdminRuntimeSettings(req, hireInput.runtimeConfig);
     await assertFreshPaperclipRunnerProvider(
       companyId,
       hireInput.adapterType,
@@ -5363,7 +5366,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if ((createInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
       await assertCloudTrialInferenceEligible(db, companyId);
     }
-    assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
+    assertInstanceAdminRuntimeSettings(req, createInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedCreateConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
@@ -5373,7 +5376,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
-    assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
+    assertInstanceAdminRuntimeSettings(req, createInput.runtimeConfig);
     if (!setupId) await assertFreshPaperclipRunnerProvider(
       companyId,
       createInput.adapterType,
@@ -6194,12 +6197,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(422).json({ error: "runtimeConfig must be an object" });
         return;
       }
-      assertProviderTraceSettingTransition(
-        req,
-        runtimeConfig,
-        existing.runtimeConfig,
-      );
       requestedRuntimeConfig = req.actor.source === "mcp_oauth" ? { ...existing.runtimeConfig, ...runtimeConfig } : runtimeConfig;
+      assertInstanceAdminRuntimeSettings(req, requestedRuntimeConfig, existing.runtimeConfig);
       const wasCloudTrial = (existing.runtimeConfig as Record<string, unknown> | null)?.cloudTrialInference === true;
       if (requestedRuntimeConfig.cloudTrialInference === true && !wasCloudTrial) {
         await assertCloudTrialInferenceEligible(db, existing.companyId);

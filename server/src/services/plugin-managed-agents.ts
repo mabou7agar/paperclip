@@ -1,3 +1,4 @@
+import { withExistingFastLane } from "./heartbeat/timer-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 import { and, eq, isNull, ne } from "drizzle-orm";
@@ -111,7 +112,7 @@ function selectPreferredAdapterType(
   return selected?.adapterType ?? fallback;
 }
 
-function declarationPatch(declaration: PluginManagedAgentDeclaration, input: { adapterType?: string } = {}) {
+function declarationPatch(declaration: PluginManagedAgentDeclaration, input: { adapterType?: string; existingRuntimeConfig?: unknown } = {}) {
   return {
     name: declaration.displayName,
     role: declaration.role ?? "general",
@@ -120,7 +121,7 @@ function declarationPatch(declaration: PluginManagedAgentDeclaration, input: { a
     capabilities: declaration.capabilities ?? null,
     adapterType: input.adapterType ?? fallbackAdapterType(declaration),
     adapterConfig: declaration.adapterConfig ?? {},
-    runtimeConfig: declaration.runtimeConfig ?? {},
+    runtimeConfig: withExistingFastLane(declaration.runtimeConfig ?? {}, input.existingRuntimeConfig),
     permissions: declaration.permissions ?? {},
     budgetMonthlyCents: declaration.budgetMonthlyCents ?? 0,
   };
@@ -649,7 +650,7 @@ export function pluginManagedAgentService(
         ? reconciled.agent.metadata
         : {};
       const adapterType = await resolveManagedAdapterType(companyId, declaration);
-      const defaults = declarationPatch(declaration, { adapterType });
+      const defaults = declarationPatch(declaration, { adapterType, existingRuntimeConfig: reconciled.agent.runtimeConfig });
       const sameCodexHarness = adapterType === "codex_local" && agentHarnessType(reconciled.agent.adapterType, reconciled.agent.adapterConfig) === adapterType;
       const retainedNative = sameCodexHarness && reconciled.agent.adapterType === "paperclip_runner";
       const resetAdapterConfig = { ...defaults.adapterConfig };

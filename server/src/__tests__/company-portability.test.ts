@@ -3678,7 +3678,7 @@ describe("company portability", () => {
       ...agent,
       runtimeConfig: {
         ...((agent.runtimeConfig ?? {}) as Record<string, unknown>),
-        heartbeat: { enabled: true, maxConcurrentRuns: 20 },
+        heartbeat: { enabled: true, maxConcurrentRuns: 20, fastLane: true },
         debug: { providerTrace: "raw", retainedDebugSetting: true },
       },
     })));
@@ -3724,6 +3724,7 @@ describe("company portability", () => {
       | Record<string, unknown>
       | undefined;
     expect(createdRuntimeConfig?.debug).not.toHaveProperty("providerTrace");
+    expect(createdRuntimeConfig?.heartbeat).not.toHaveProperty("fastLane");
   });
 
   it("imports only selected files and leaves unchecked company metadata alone", async () => {
