@@ -17,22 +17,38 @@ export interface Resources {
   memoryUsed: number;
 }
 
-export function admissionCeiling(r: Resources, running: number, starting = 0,
-  policy: AdaptiveAdmissionPolicy = adaptiveAdmissionPolicy()) {
-  // Memory is a hard bound: keep 2 GiB on the host and 2 GiB inside the
-  // application cgroup for the controller, and budget 1 GiB per start.
+// A missing metric is NaN and holds every start.
+const whole = (ceiling: number) => Number.isFinite(ceiling) ? Math.max(0, Math.floor(ceiling)) : 0;
+const fits = (running: number, starting: number, free: number) => running + Math.max(0, free - starting);
+
+/**
+ * Runs that fit in memory, whatever the processor load. Memory is a hard bound:
+ * keep 2 GiB on the host and 2 GiB inside the application cgroup for the
+ * controller, and budget 1 GiB per start.
+ */
+export function memoryCeiling(r: Resources, running: number, starting = 0) {
+  // Processor telemetry comes from the same sample. Without it the sample is not trusted.
+  if (!Number.isFinite(r.idleCpus) || !Number.isFinite(r.cpuUsed)) return 0;
   const memoryTotal = Math.min(r.hostTotal, r.memoryLimit) / GiB - 2;
   const memoryFree = Math.min(r.hostAvailable, r.memoryLimit - r.memoryUsed) / GiB - 2;
+  return whole(Math.min(memoryTotal, fits(running, starting, memoryFree)));
+}
+
+export function admissionCeiling(r: Resources, running: number, starting = 0,
+  policy: AdaptiveAdmissionPolicy = adaptiveAdmissionPolicy()) {
   // Processor load is a soft bound. Runs mostly wait on a provider, so load
   // from other work on the host may slow starts but must not stop them all.
   const cpuTotal = policy.maxRunning ?? Math.min(r.hostCpus - policy.cpuReserve, r.cpuLimit);
   const cpuFree = Math.min(r.idleCpus - policy.cpuReserve, r.cpuLimit - r.cpuUsed);
-  const fits = (free: number) => running + Math.max(0, free - starting);
-  const ceiling = Math.floor(Math.min(memoryTotal, fits(memoryFree), cpuTotal,
-    Math.max(policy.minRunning, fits(cpuFree))));
-  // A missing metric is NaN and holds every start.
-  return Number.isFinite(ceiling) ? Math.max(0, ceiling) : 0;
+  return whole(Math.min(memoryCeiling(r, running, starting), cpuTotal,
+    Math.max(policy.minRunning, fits(running, starting, cpuFree))));
 }
+
+/**
+ * Whether one more run fits. `fastLaneRunning` is set only for a run of a
+ * fast-lane agent: the number of such runs already active on this instance.
+ */
+export type AdmissionCheck = (running: number, starting?: number, fastLaneRunning?: number) => boolean;
 
 const read = (file: string) => readFile(file, "utf8");
 const group = (file: string) => read("/sys/fs/cgroup/" + file);
@@ -109,14 +125,20 @@ async function sample() {
 // Coalesce bursts. The first claim pins the absolute ceiling for this sample.
 // Subsequent claims cannot spend the same available memory again.
 export function capacitySampler(measure: () => Promise<Resources>) {
-  let cached: Promise<(running: number, starting?: number) => boolean> | undefined;
+  let cached: Promise<AdmissionCheck> | undefined;
   let expires = 0;
   return () => {
     if (!cached || performance.now() >= expires) {
       expires = Infinity;
       cached = measure().then(resources => {
-        let ceiling: number | undefined;
-        return (running: number, starting = 0) => running < (ceiling ??= admissionCeiling(resources, running, starting));
+        let ceiling: number | undefined, memory: number | undefined;
+        return (running: number, starting = 0, fastLaneRunning?: number) => {
+          // Both limits are pinned by the first claim, whichever lane it is in.
+          ceiling ??= admissionCeiling(resources, running, starting);
+          memory ??= memoryCeiling(resources, running, starting);
+          return running < ceiling || (fastLaneRunning !== undefined
+            && fastLaneRunning < adaptiveAdmissionPolicy().fastLaneSlots && running < memory);
+        };
       }).finally(() => { expires = performance.now() + 1000; });
     }
     return cached;

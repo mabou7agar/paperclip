@@ -15,7 +15,7 @@ const free = { hostTotal: 48 * GiB, hostCpus: 12, idleCpus: 11, cpuLimit: 10, cp
   hostAvailable: 30 * GiB, memoryLimit: 20 * GiB, memoryUsed: 4 * GiB };
 it("reserves host and container headroom and shares burst capacity", async () => {
   const ceiling = (patch: Partial<typeof free>) => capacity.admissionCeiling({ ...free, ...patch }, 2, 0,
-    { cpuReserve: 2, minRunning: 0, maxRunning: null });
+    { cpuReserve: 2, minRunning: 0, maxRunning: null, fastLaneSlots: 2 });
   expect(ceiling({})).toBe(10);
   expect(ceiling({ hostTotal: 8 * GiB, hostAvailable: 8 * GiB, memoryLimit: Infinity })).toBe(6);
   expect(ceiling({ idleCpus: 2 })).toBe(2);
@@ -29,7 +29,7 @@ it("reserves host and container headroom and shares burst capacity", async () =>
 });
 
 it("keeps a minimum of runs active under processor load, but never without memory", () => {
-  const policy = { cpuReserve: 2, minRunning: 4, maxRunning: null };
+  const policy = { cpuReserve: 2, minRunning: 4, maxRunning: null, fastLaneSlots: 2 };
   const busy = { ...free, idleCpus: 0, cpuUsed: 10 };
   const at = (running: number, patch = {}, p = {}) =>
     capacity.admissionCeiling({ ...busy, ...patch }, running, 0, { ...policy, ...p });
@@ -52,17 +52,40 @@ it("keeps a minimum of runs active under processor load, but never without memor
 
 it("applies the configured reserve, minimum and maximum, and ignores invalid values", () => {
   try {
-    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 2, minRunning: 4, maxRunning: null });
+    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 2, minRunning: 4, maxRunning: null, fastLaneSlots: 2 });
     vi.stubEnv("PAPERCLIP_ADMISSION_CPU_RESERVE", "0");
     vi.stubEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", "6");
     vi.stubEnv("PAPERCLIP_ADMISSION_MAX_RUNNING", "14");
-    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 0, minRunning: 6, maxRunning: 14 });
+    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 0, minRunning: 6, maxRunning: 14, fastLaneSlots: 2 });
     expect(capacity.admissionCeiling({ ...free, idleCpus: 0 }, 0)).toBe(6);
     expect(capacity.admissionCeiling({ ...free, idleCpus: 12, cpuUsed: 0 }, 9)).toBe(14);
     vi.stubEnv("PAPERCLIP_ADMISSION_CPU_RESERVE", "-1");
     vi.stubEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", "many");
     vi.stubEnv("PAPERCLIP_ADMISSION_MAX_RUNNING", "0");
-    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 2, minRunning: 4, maxRunning: null });
+    expect(adaptiveAdmissionPolicy()).toEqual({ cpuReserve: 2, minRunning: 4, maxRunning: null, fastLaneSlots: 2 });
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("lets a fast-lane run start on a busy host, within its own places and never without memory", async () => {
+  const busy = { ...free, idleCpus: 0, cpuUsed: 10 };
+  const at = async (running: number, fastLaneRunning?: number, patch = {}, starting = 0) =>
+    (await capacity.capacitySampler(async () => ({ ...busy, ...patch }))())(running, starting, fastLaneRunning);
+  try {
+    // Ten runs fill the host. Only the fast lane still starts, twice.
+    expect(await at(10)).toBe(false);
+    expect(await at(10, 0)).toBe(true);
+    expect(await at(11, 1)).toBe(true);
+    expect(await at(12, 2)).toBe(false);
+    // Memory on the host or in the controller, or a missing metric, still holds it.
+    expect(await at(10, 0, { hostAvailable: 2 * GiB })).toBe(false);
+    expect(await at(10, 0, { memoryUsed: 18 * GiB })).toBe(false);
+    expect(await at(10, 0, { hostAvailable: 5 * GiB }, 3)).toBe(false);
+    expect(await at(10, 0, { memoryUsed: NaN })).toBe(false);
+    expect(await at(10, 0, { idleCpus: NaN })).toBe(false);
+    // Zero places turns it off; a full fast lane still uses normal places.
+    vi.stubEnv("PAPERCLIP_ADMISSION_FAST_LANE_SLOTS", "0");
+    expect(await at(10, 0)).toBe(false);
+    expect(await at(3, 2)).toBe(true);
   } finally { vi.unstubAllEnvs(); }
 });
 
@@ -142,6 +165,56 @@ it("serializes competing claim transactions even across different agents", async
   })));
   expect(results.filter(Boolean)).toHaveLength(1);
   for (const id of ids) await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+});
+
+it("counts fast-lane runs across agents and keeps each agent's own limit", async () => {
+  const fast = await seed("FA", 2, 3);
+  const other = await seed("FB", 5, 3);
+  const normal = await seed("FN", 5, 1);
+  for (const { agent } of [fast, other]) await db.update(agents)
+    .set({ runtimeConfig: { heartbeat: { ...(agent.runtimeConfig.heartbeat as object), fastLane: true } } }).where(eq(agents.id, agent.id));
+  const seenFast: Array<number | undefined> = [];
+  const full = (_running: number, _starting?: number, fastLaneRunning?: number) => {
+    seenFast.push(fastLaneRunning);
+    return fastLaneRunning !== undefined && fastLaneRunning < 2;
+  };
+  const claim = (id: string, limit: number, fastLane?: boolean) => db.transaction(async tx => {
+    if (!await reserveAdmission(tx as unknown as Db, id, limit, full, undefined, fastLane)) return false;
+    await tx.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, id));
+    return true;
+  });
+  expect(await claim(normal.runs[0].id, 5)).toBe(false);
+  expect(await claim(fast.runs[0].id, 1, true)).toBe(true);
+  // One run of this agent is active, so its own limit of one holds the next.
+  expect(await claim(fast.runs[1].id, 1, true)).toBe(false);
+  expect(await claim(other.runs[0].id, 5, true)).toBe(true);
+  // Both places are taken, by two agents.
+  expect(await claim(other.runs[1].id, 5, true)).toBe(false);
+  expect(seenFast).toEqual([undefined, 0, 1, 2]);
+  for (const { runs } of [fast, other, normal]) for (const run of runs)
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
+});
+
+it("starts a fast-lane agent's queued run while the host is full, and no other agent's", async () => {
+  vi.stubEnv("PAPERCLIP_ADAPTIVE_ADMISSION", "true");
+  vi.stubEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", "0");
+  const sample = vi.spyOn(capacity, "sampleAdmission").mockImplementation(async () =>
+    capacity.capacitySampler(async () => ({ ...free, idleCpus: 0, cpuUsed: 10 }))());
+  try {
+    const normal = await seed("BUSY", 5, 1);
+    const quick = await seed("QUICK", 5, 1);
+    const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 5, fastLane: true } } })
+      .where(eq(agents.id, quick.agent.id)).returning();
+    const byId = new Map([[normal.agent.id, normal.agent], [agent.id, agent]]);
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockImplementation(async (id: string) => byId.get(id)!);
+    const queue = createHeartbeatQueue(db, deps);
+    await queue.startNextQueuedRunForAgent(normal.agent.id);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    await queue.startNextQueuedRunForAgent(agent.id);
+    await vi.waitFor(() => expect(deps.executeRun.mock.calls.map(([id]) => id)).toEqual([quick.runs[0].id]));
+    for (const { runs } of [normal, quick]) await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, runs[0].id));
+  } finally { sample.mockRestore(); vi.unstubAllEnvs(); }
 });
 
 it("drains independent tasks once after pressure clears and preserves every session", async () => {

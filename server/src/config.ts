@@ -483,6 +483,11 @@ export interface AdaptiveAdmissionPolicy {
   minRunning: number;
   /** Replaces the limit derived from the processor count. Memory still applies. */
   maxRunning: number | null;
+  /**
+   * Extra runs, across the instance, for agents with `heartbeat.fastLane` that
+   * may start whatever the processor load or normal limit. Memory still limits them.
+   */
+  fastLaneSlots: number;
 }
 
 function wholeNumberEnv(name: string, minimum: number): number | null {
@@ -496,4 +501,5 @@ export const adaptiveAdmissionPolicy = (): AdaptiveAdmissionPolicy => ({
   cpuReserve: wholeNumberEnv("PAPERCLIP_ADMISSION_CPU_RESERVE", 0) ?? 2,
   minRunning: wholeNumberEnv("PAPERCLIP_ADMISSION_MIN_RUNNING", 0) ?? 4,
   maxRunning: wholeNumberEnv("PAPERCLIP_ADMISSION_MAX_RUNNING", 1),
+  fastLaneSlots: wholeNumberEnv("PAPERCLIP_ADMISSION_FAST_LANE_SLOTS", 0) ?? 2,
 });

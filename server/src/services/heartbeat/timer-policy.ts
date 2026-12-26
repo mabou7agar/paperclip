@@ -40,7 +40,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
   if (heartbeat === undefined) return true;
   if (!record(heartbeat)) return false;
   for (const key of ["enabled", "wakeOnDemand", "wakeOnAssignment", "wakeOnOnDemand", "wakeOnAutomation",
-    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer"]) {
+    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer", "fastLane"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
   for (const key of ["intervalSec", "maxConcurrentRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
@@ -65,6 +65,8 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
     maxConcurrentRuns: isHeartbeatConcurrencyConfigurable(agent) ? normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns) : 1,
+    // For agents that answer people quickly: may start on a busy host. Off unless exactly true.
+    fastLane: heartbeat.fastLane === true,
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??

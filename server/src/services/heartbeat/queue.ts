@@ -1766,7 +1766,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         stage: "claim",
       });
     // Host-capacity admission (adaptive admission) shares the per-agent slot signal.
-    const admit = await prepareAdmission(run.id, parseHeartbeatPolicy(agent).maxConcurrentRuns, () => { if (slots) slots.full = true; });
+    const { maxConcurrentRuns, fastLane } = parseHeartbeatPolicy(agent);
+    const admit = await prepareAdmission(run.id, maxConcurrentRuns, () => { if (slots) slots.full = true; }, fastLane);
     const claimTxStartMs = Date.now();
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
