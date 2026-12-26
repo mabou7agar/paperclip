@@ -1,4 +1,5 @@
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { withExistingFastLane } from "./heartbeat/timer-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -1352,7 +1353,8 @@ function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRunt
     if (Object.keys(debug).length === 0) delete next.debug;
     else next.debug = debug;
   }
-  return next;
+  // The fast lane is guarded the same way. An update keeps what the agent has.
+  return withExistingFastLane(next, existingRuntimeConfig);
 }
 
 function sanitizeImportedIssueAssigneeAdapterOverrides(value: unknown) {

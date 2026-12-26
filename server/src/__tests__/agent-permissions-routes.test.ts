@@ -937,6 +937,62 @@ describe("agent permission routes", () => {
     expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
   });
 
+  describe("fast lane", () => {
+    const on = { heartbeat: { fastLane: true, maxConcurrentRuns: 5 } };
+    const refusal = /User access required|Instance admin access required/;
+    const callers = {
+      "an agent": { type: "agent", agentId, companyId, runId: null, source: "agent_key" },
+      "a member": { type: "board", userId: "agent-admin-user", source: "session", isInstanceAdmin: false, companyIds: [companyId] },
+      "an administrator": { type: "board", userId: "instance-admin-user", source: "session", isInstanceAdmin: true, companyIds: [companyId] },
+    };
+    const patch = async (caller: keyof typeof callers, id: string, runtimeConfig: Record<string, unknown>, existing = {}) => {
+      mockAgentService.getById.mockImplementation(async (wanted: string) => ({ ...baseAgent, id: wanted, runtimeConfig: wanted === id ? existing : {} }));
+      const app = await createApp(callers[caller]);
+      return requestApp(app, (baseUrl) => request(baseUrl).patch(`/api/agents/${id}`).send({ runtimeConfig }));
+    };
+    const otherId = "44444444-4444-4444-8444-444444444444";
+
+    it.each([["an agent", agentId], ["an agent", otherId], ["a member", agentId]] as const)(
+      "refuses %s to turn it on or off for agent %s", async (caller, id) => {
+        for (const [next, existing] of [[on, {}], [{ heartbeat: {} }, on], [{}, on]]) {
+          const res = await patch(caller, id, next, existing);
+          expect(res.status, JSON.stringify(res.body)).toBe(403);
+          expect(res.body.error).toMatch(refusal);
+        }
+        expect(mockAgentService.update).not.toHaveBeenCalled();
+      });
+
+    it("lets an administrator turn it on, and an agent change other settings while it stays on", async () => {
+      expect((await patch("an administrator", agentId, on)).status).toBe(200);
+      const kept = { heartbeat: { ...on.heartbeat, maxConcurrentRuns: 3 } };
+      const res = await patch("an agent", agentId, kept, on);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenLastCalledWith(agentId, expect.objectContaining({ runtimeConfig: kept }), expect.anything());
+    });
+
+    it.each(["an agent", "a member"] as const)("refuses %s to create or hire with it", async (caller) => {
+      const app = await createApp(callers[caller]);
+      for (const path of ["agents", "agent-hires"]) {
+        const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/companies/${companyId}/${path}`)
+          .send({ name: "Fast", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: on }));
+        expect(res.status, JSON.stringify(res.body)).toBe(403);
+        expect(res.body.error).toMatch(refusal);
+      }
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses a member to roll back into it", async () => {
+      const revision = "33333333-3333-4333-8333-333333333333";
+      mockAgentService.getConfigRevision.mockResolvedValue({ id: revision,
+        afterConfig: { adapterType: "process", adapterConfig: {}, runtimeConfig: on } });
+      const app = await createApp(callers["a member"]);
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/agents/${agentId}/config-revisions/${revision}/rollback`));
+      expect(res.status).toBe(403);
+      expect(res.body.error).toMatch(refusal);
+      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+    });
+  });
+
   it("redacts plaintext env values in configuration rollback responses", async () => {
     const revisionId = "33333333-3333-4333-8333-333333333333";
     const plaintextValue = "rollback-value-must-not-leak";

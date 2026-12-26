@@ -40,7 +40,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
   if (heartbeat === undefined) return true;
   if (!record(heartbeat)) return false;
   for (const key of ["enabled", "wakeOnDemand", "wakeOnAssignment", "wakeOnOnDemand", "wakeOnAutomation",
-    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer"]) {
+    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer", "fastLane"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
   for (const key of ["intervalSec", "maxConcurrentRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
@@ -56,6 +56,21 @@ export function isHeartbeatConcurrencyConfigurable(agent: Pick<typeof agents.$in
     !SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider));
 }
 
+/** The fast lane is on only when `heartbeat.fastLane` is exactly true. */
+export function isFastLane(runtimeConfig: unknown) {
+  return parseObject(parseObject(runtimeConfig).heartbeat).fastLane === true;
+}
+
+/**
+ * For settings from a company import or a plugin, which are not checked for
+ * instance administration: keep the agent's current lane, whatever they ask for.
+ */
+export function withExistingFastLane(runtimeConfig: Record<string, unknown>, existingRuntimeConfig?: unknown): Record<string, unknown> {
+  const { fastLane: requested, ...heartbeat } = parseObject(runtimeConfig.heartbeat);
+  if (isFastLane(existingRuntimeConfig)) return { ...runtimeConfig, heartbeat: { ...heartbeat, fastLane: true } };
+  return requested === undefined ? runtimeConfig : { ...runtimeConfig, heartbeat };
+}
+
 export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
   const runtimeConfig = parseObject(agent.runtimeConfig);
   const heartbeat = parseObject(runtimeConfig.heartbeat);
@@ -65,6 +80,8 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
     maxConcurrentRuns: isHeartbeatConcurrencyConfigurable(agent) ? normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns) : 1,
+    // For agents that answer people quickly: may start on a busy host.
+    fastLane: isFastLane(runtimeConfig),
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??
