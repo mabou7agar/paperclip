@@ -18,6 +18,7 @@ const SCANNED_ROOTS = [
   "integrations",
   "packages/adapters",
   "packages/skills-catalog",
+  "packages/kv-demo-mcp-server",
   "server/src/services",
 ];
 
@@ -36,8 +37,12 @@ const EXCLUDED: Record<string, string> = {
 const SKIPPED_DIRS = new Set(["node_modules", "dist", ".git", "coverage"]);
 const TEXT_EXTENSIONS = new Set([".md", ".mdx", ".ts", ".tsx", ".mjs", ".js", ".sh", ".json", ".txt", ".yaml", ".yml"]);
 
-// The unsafe form: a bearer header whose value is the run key variable, in any quoting or brace style.
-const UNSAFE_KEY_EXAMPLE = /Bearer\s+\$\{?PAPERCLIP_API_KEY\b/;
+// Variables whose value is a credential the examples must not put in an argument: the run key, the board key
+// (`board_curl` in doc/MCP-*.md) and the Cloudflare token (`cf_curl` in .agents/skills/paperclip-page/README.md).
+const KEY_VARIABLES = "(?:PAPERCLIP_API_KEY|BOARD_API_KEY|CF_API_TOKEN)";
+
+// The unsafe form: a bearer header whose value is one of those variables, in any quoting or brace style.
+const UNSAFE_KEY_EXAMPLE = new RegExp(`Bearer\\s+\\$\\{?${KEY_VARIABLES}\\b`);
 
 function listFiles(relativeDir: string): string[] {
   const absolute = path.join(repoRoot, relativeDir);
@@ -66,7 +71,7 @@ function findUnsafeKeyExamples(files: string[], read: (file: string) => string):
 }
 
 // A line that expands the key into curl's stdin config must run with shell tracing off, or `set -x` prints the key.
-const STDIN_KEY_LINE = /Bearer %s.*\$PAPERCLIP_API_KEY/;
+const STDIN_KEY_LINE = new RegExp(`Bearer %s.*\\$${KEY_VARIABLES}`);
 const TRACE_OFF = /\bset \+x\b/;
 
 function findTracedKeyExpansions(files: string[], read: (file: string) => string): string[] {
@@ -101,6 +106,11 @@ describe("agent-facing API key examples", () => {
     expect(findTracedKeyExpansions(["a.md"], () => bare)).toEqual(["a.md:1"]);
     expect(findTracedKeyExpansions(["a.md"], () => `( set +x\n${bare} )`)).toEqual([]);
     expect(findTracedKeyExpansions(["a.sh"], () => `set -e\nset +x\nf() {\n${bare}\n}`)).toEqual([]);
+    for (const variable of ["BOARD_API_KEY", "CF_API_TOKEN"]) {
+      const other = bare.replace("PAPERCLIP_API_KEY", variable);
+      expect(findTracedKeyExpansions(["a.md"], () => other)).toEqual(["a.md:1"]);
+      expect(findTracedKeyExpansions(["a.md"], () => `( set +x\n${other} )`)).toEqual([]);
+    }
   });
 
   it("detects each unsafe form it is meant to stop", () => {
@@ -109,6 +119,9 @@ describe("agent-facing API key examples", () => {
       "curl -H 'Authorization: Bearer ${PAPERCLIP_API_KEY}' \"$URL\"",
       "Use Authorization: Bearer $PAPERCLIP_API_KEY on every API call.",
       "`Authorization: Bearer $PAPERCLIP_API_KEY` on Paperclip API requests",
+      'curl -fsS -H "Authorization: Bearer $BOARD_API_KEY" "$PAPERCLIP_URL/api/companies"',
+      "curl -H 'Authorization: Bearer ${BOARD_API_KEY}' \"$URL\"",
+      'curl -sS -H "Authorization: Bearer $CF_API_TOKEN" "$CF_URL"',
     ];
     for (const line of unsafe) expect(UNSAFE_KEY_EXAMPLE.test(line)).toBe(true);
     expect(UNSAFE_KEY_EXAMPLE.test(`printf 'header = "Authorization: Bearer %s"\\n' "$PAPERCLIP_API_KEY" | curl -K -`)).toBe(false);

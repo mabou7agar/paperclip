@@ -72,19 +72,27 @@ connector matrix.
 
 ## Quick start
 
+Board calls send the key to curl on stdin through `board_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+board_curl() { # curl with the BOARD_API_KEY sent on stdin, never in an argument
+  ( set +x
+    case "$BOARD_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$BOARD_API_KEY" | curl -q -K - "$@" )
+}
+```
+
 The fastest path is the bundled example. From the Tools & Access UI (`/<prefix>/companies/<companyId>/tools/examples`), pick **Safe read-only Todo / KV fixture** and click **Install**. Then run **Smoke**. You can also do it via API:
 
 ```sh
 # Install the example application + connection + profile in one call.
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/examples/safe-read-only-todo-kv/install" \
   -d '{}' | jq .
 
 # Run the bundled smoke check (validates an allowed read, a denied write, audit visibility).
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/examples/safe-read-only-todo-kv/smoke" \
   -d '{}' | jq '{ok, checks: [.checks[] | {name, ok, decision, reasonCode}]}'
@@ -165,8 +173,7 @@ Operators do not paste arbitrary `command` / `args` for stdio. Allowed stdio ent
 ### Create a connection (remote_http)
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/connections" \
   -d '{
@@ -190,22 +197,22 @@ Connections are created `enabled: false`. Run a health check and a catalog refre
 
 ```sh
 # Health check (no secrets in output)
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID/health-check" -d '{}' \
   | jq '{connection: {healthStatus: .connection.healthStatus, healthMessage: .connection.healthMessage}}'
 
 # Catalog refresh (pulls schema, sets risk levels, quarantines unexpected writes)
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID/catalog/refresh" -d '{}' \
   | jq '{discoveredCount, quarantinedCount}'
 
 # Enable
-curl -fsS -X PATCH -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X PATCH -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID" \
   -d '{"enabled": true, "status": "active"}' | jq '{id, enabled, status, healthStatus}'
 
 # Disable (does not delete; preserves audit history)
-curl -fsS -X PATCH -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X PATCH -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID" \
   -d '{"enabled": false, "status": "disabled"}' | jq '{id, enabled, status}'
 ```
@@ -234,7 +241,7 @@ Example: create a profile that allows only read-only tools and bind it to a proj
 
 ```sh
 # Profile with default-deny and one include entry for read-only catalog entries.
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/profiles" \
   -d '{
     "profileKey": "engineering.read-only",
@@ -246,7 +253,7 @@ curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: ap
   }' | jq '{id, name, defaultAction}'
 
 # Bind it to a project so every agent run in that project gets this profile.
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/profiles/$PROFILE_ID/bind" \
   -d '{ "targetType": "project", "targetId": "'"$PROJECT_ID"'", "priority": 10 }' | jq .
 ```
@@ -263,7 +270,7 @@ Effects: `include` adds to the allowed set, `exclude` removes. `defaultAction` i
 Binding scopes, narrowest first: `issue` > `routine` > `agent` > `project` > `company`. The effective profile for an agent is computed at session time and cached on the gateway session. To preview:
 
 ```sh
-curl -fsS -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/profiles/effective/agents/$AGENT_ID" \
   | jq '{profileIds, allowedToolNames}'
 ```
@@ -311,7 +318,7 @@ Order of evaluation:
 To dry-run a policy decision without making a real call. The dry-run endpoint takes a structured `{ companyId, actor, request, runContext? }` body and returns the decision under `.decision`:
 
 ```sh
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/policy/test" \
   -d '{
     "companyId": "'"$COMPANY_ID"'",
@@ -344,7 +351,7 @@ After approval, the operator can promote that approval into a **trust rule**: a 
 
 ```sh
 # Approve via API (UI does the same). Approval requires companyId — body or query.
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-gateway/action-requests/$ACTION_REQUEST_ID/approve" \
   -d '{ "companyId": "'"$COMPANY_ID"'" }' | jq '{id, status, resolvedAt, resolvedByUserId}'
 
@@ -358,7 +365,7 @@ curl -fsS -X POST -H "X-Paperclip-Tool-Gateway-Token: $GATEWAY_TOKEN" -H "Conten
   }' | jq '{invocationId, status, tool, result}'
 
 # Promote the approval to a trust rule
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/action-requests/$ACTION_REQUEST_ID/trust-rule" \
   -d '{
     "approvalThreshold": 2,
@@ -366,7 +373,7 @@ curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: ap
   }' | jq '{id, policyType, priority, config: {trustRule: .config.trustRule}}'
 
 # Revoke a trust rule (audit-safe; does not delete)
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/trust-rules/$POLICY_ID/revoke" \
   -d '{ "reason": "Catalog schema changed." }' | jq '{id, enabled, config: {revokedAt: .config.trustRule.revokedAt}}'
 ```
@@ -403,7 +410,7 @@ Every tool invocation lands in the **call event log** (`tool_call_events`). Each
 To pull recent audit:
 
 ```sh
-curl -fsS -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS \
   "$PAPERCLIP_URL/api/tool-gateway/audit?companyId=$COMPANY_ID&limit=100" \
   | jq '[.[] | {createdAt, action: .action, decision: .details.decision, tool: .details.tool, outcome: .details.outcome, reasonCode: .details.reasonCode}]'
 ```

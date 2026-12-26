@@ -26,7 +26,8 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
-import { queuedRunDispatchFacts } from "./queued-run-line.js";
+import { issueRunPriorityRank, queuedRunDispatchFacts } from "./queued-run-line.js";
+import { orderAgentsForDispatch } from "./queued-run-dispatch-order.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -2718,9 +2719,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const cutoff = await getWorktreeExecutionCutoff();
     const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
+      .select({ agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt, priority: issues.priority })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .leftJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+        sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+          ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`))
       .where(
         and(
           eq(heartbeatRuns.status, "queued"),
@@ -2730,7 +2734,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ),
       );
 
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
+    // Agents share host capacity, so whoever is offered it first may use it up.
+    const agentIds = orderAgentsForDispatch(queuedRuns.map(run => ({
+      agentId: run.agentId, createdAt: run.createdAt, priorityRank: issueRunPriorityRank(run.priority),
+    })), new Date());
     for (const agentId of agentIds) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }

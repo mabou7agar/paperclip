@@ -3,6 +3,7 @@ import type {
   IssueExecutionPolicy,
   IssueExecutionStageParticipant,
   IssueExecutionStagePrincipal,
+  IssueReviewedCandidate,
 } from "@paperclipai/shared";
 import { issueExecutionPolicySchema } from "@paperclipai/shared";
 import { parseAssigneeValue } from "./assignees.js";
@@ -51,17 +52,21 @@ export function buildExecutionStageDecisionUpdate(input: {
   stageAttemptId?: string | null;
   decision: "approve" | "request_changes";
   comment: string;
+  /** Approve only: the commit or revision the approver reviewed (R-1). */
+  reviewedCandidate?: IssueReviewedCandidate | null;
 }): {
   status: "done" | "in_progress";
   comment: string;
   expectedExecutionStageId: string;
   expectedExecutionStageAttemptId: string | null;
+  reviewedCandidate?: IssueReviewedCandidate;
 } {
   return {
     status: input.decision === "approve" ? "done" : "in_progress",
     comment: input.comment.trim(),
     expectedExecutionStageId: input.stageId,
     expectedExecutionStageAttemptId: input.stageAttemptId ?? null,
+    ...(input.decision === "approve" && input.reviewedCandidate ? { reviewedCandidate: input.reviewedCandidate } : {}),
   };
 }
 const nullablePolicySchema = issueExecutionPolicySchema.nullable();

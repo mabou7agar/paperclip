@@ -464,14 +464,23 @@ Cloudflare UI:
   - Proxy status: DNS only or Proxied
   - TTL: Auto
 
-API equivalent:
+API equivalent. Cloudflare calls send the key to curl on stdin through `cf_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+cf_curl() { # curl with the CF_API_TOKEN sent on stdin, never in an argument
+  ( set +x
+    case "$CF_API_TOKEN" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" | curl -q -K - "$@" )
+}
+```
+
+Then:
 
 ```bash
 export CF_ZONE_ID=<paperclip.ing-zone-id>
 export CF_API_TOKEN=<token-with-zone-dns-edit>
 
-curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records" \
-  -H "Authorization: Bearer $CF_API_TOKEN" \
+cf_curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records" \
   -H "Content-Type: application/json" \
   --data "$(jq -n \
     --arg name pages \

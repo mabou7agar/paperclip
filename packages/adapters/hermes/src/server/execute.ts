@@ -100,8 +100,6 @@ const HERMES_RUNTIME_IDENTITY_TEMPLATE = [
   "- API base: {{paperclipApiUrl}}",
 ].join("\n");
 
-// Hermes applies this overlay at each API call, including after compaction,
-// without storing it in conversation history. Keep run/task deltas in -q.
 /**
  * Shell helper shown to agents so the run key never appears in a command-line argument.
  * Same form as the ACPX engine prompt (packages/adapter-utils/src/acpx-engine/execute.ts):
@@ -122,6 +120,8 @@ const PAPERCLIP_API_HELPER_LINES: string[] = [
   String.raw`  }`,
 ];
 
+// Hermes applies this overlay at each API call, including after compaction,
+// without storing it in conversation history. Keep run/task deltas in -q.
 const HERMES_SYSTEM_PROMPT_TEMPLATE = [
   "Paperclip API guidance:",
   "- Use `curl` from the terminal for Paperclip API calls; browser/web extraction tools may not reach localhost.",

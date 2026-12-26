@@ -50,11 +50,20 @@ takes priority.
 
 ## Metrics
 
+Board calls send the key to curl on stdin through `board_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+board_curl() { # curl with the BOARD_API_KEY sent on stdin, never in an argument
+  ( set +x
+    case "$BOARD_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$BOARD_API_KEY" | curl -q -K - "$@" )
+}
+```
+
 The board runtime health API summarizes one-hour event windows plus current durable slot state:
 
 ```sh
-curl -fsS \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-health" | jq .
 ```
 
@@ -87,24 +96,21 @@ Metrics surfaced there include:
 1. Read the health summary and note firing alert names:
 
    ```sh
-   curl -fsS \
-     -H "Authorization: Bearer $BOARD_API_KEY" \
+   board_curl -fsS \
      "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-health" | jq '{status, metrics, alerts}'
    ```
 
 2. List durable runtime slots:
 
    ```sh
-   curl -fsS \
-     -H "Authorization: Bearer $BOARD_API_KEY" \
+   board_curl -fsS \
      "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-slots" | jq .
    ```
 
 3. Inspect recent gateway audit events without printing secrets:
 
    ```sh
-   curl -fsS \
-     -H "Authorization: Bearer $BOARD_API_KEY" \
+   board_curl -fsS \
      "$PAPERCLIP_URL/api/tool-gateway/audit?companyId=$COMPANY_ID&limit=100" \
      | jq '[.[] | {createdAt, action, entityType, entityId, reasonCode: .details.reasonCode, tool: .details.tool, durationMs: .details.durationMs}]'
    ```
@@ -116,8 +122,7 @@ Metrics surfaced there include:
 Stop the slot first when it is stale, idle, failed, or confirmed not to be serving a healthy active call:
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-slots/$SLOT_ID/stop" \
   -d '{}' | jq .
@@ -126,8 +131,7 @@ curl -fsS -X POST \
 Restart once when the template/config is expected to recover:
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-slots/$SLOT_ID/restart" \
   -d '{}' | jq .
@@ -136,8 +140,7 @@ curl -fsS -X POST \
 If restart suppression fires, do not keep retrying. Disable the connection:
 
 ```sh
-curl -fsS -X PATCH \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X PATCH \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID" \
   -d '{"enabled":false,"status":"disabled"}' | jq '{id, name, enabled, status, healthStatus}'
@@ -160,8 +163,7 @@ below to restore access after verifying the endpoint.
 1. Run the connection health check:
 
    ```sh
-   curl -fsS -X POST \
-     -H "Authorization: Bearer $BOARD_API_KEY" \
+   board_curl -fsS -X POST \
      -H "Content-Type: application/json" \
      "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID/health-check" \
      -d '{}' | jq '{connection: {id: .connection.id, healthStatus: .connection.healthStatus, healthMessage: .connection.healthMessage}, runtimeSlot}'
@@ -170,8 +172,7 @@ below to restore access after verifying the endpoint.
 2. Refresh the catalog after a remote endpoint or stdio template recovers:
 
    ```sh
-   curl -fsS -X POST \
-     -H "Authorization: Bearer $BOARD_API_KEY" \
+   board_curl -fsS -X POST \
      -H "Content-Type: application/json" \
      "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID/catalog/refresh" \
      -d '{}' | jq '{discoveredCount, quarantinedCount}'
@@ -180,8 +181,7 @@ below to restore access after verifying the endpoint.
 3. Re-read runtime health:
 
    ```sh
-   curl -fsS \
-     -H "Authorization: Bearer $BOARD_API_KEY" \
+   board_curl -fsS \
      "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/runtime-health" | jq '{status, metrics, alerts}'
    ```
 

@@ -18,7 +18,17 @@ Before you start the recording:
 - The Tools & Access UI open at `/<prefix>/companies/<companyId>/tools`.
 - A browser tab open on the **Values UI** at `http://127.0.0.1:8848/` (you will open this in Step 1).
 
-All API requests use `Authorization: Bearer $BOARD_API_KEY` for board calls. Gateway calls use a dedicated session token via the `X-Paperclip-Tool-Gateway-Token` header — they do not use `Authorization`. See Step 5 for how the token is minted.
+Board calls authenticate with `$BOARD_API_KEY`, sent on stdin by the `board_curl` helper below. Gateway calls use a dedicated session token via the `X-Paperclip-Tool-Gateway-Token` header — they do not use `Authorization`. See Step 5 for how the token is minted.
+
+Board calls send the key to curl on stdin through `board_curl`, so it never appears in a command line, process list or `set -x` trace. Define it once per shell:
+
+```sh
+board_curl() { # curl with the BOARD_API_KEY sent on stdin, never in an argument
+  ( set +x
+    case "$BOARD_API_KEY" in ""|*[!A-Za-z0-9._~+/=-]*) echo "error: invalid key" >&2; exit 2;; esac
+    printf 'header = "Authorization: Bearer %s"\n' "$BOARD_API_KEY" | curl -q -K - "$@" )
+}
+```
 
 ## Step 0 — Frame the demo
 
@@ -61,8 +71,7 @@ This is the user-facing path. Open **Apps → Connect an app → Connect with a 
 API equivalent for the recording (the wizard hits these two routes back-to-back):
 
 ```sh
-CONNECT=$(curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+CONNECT=$(board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/apps/connect" \
   -d '{
@@ -88,8 +97,7 @@ Expected: four catalog entries (`kv_list`, `kv_get`, `kv_set`, `kv_delete`). On 
 Finish the wizard (allow reads, ask-first on `kv_set`, leave `kv_delete` quarantined):
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/apps/$CONNECTION_ID/finish" \
   -d '{
@@ -103,8 +111,7 @@ curl -fsS -X POST \
     askFirstPolicies: (.policies | length)
   }'
 
-export PROFILE_ID=$(curl -fsS \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+export PROFILE_ID=$(board_curl -fsS \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/profiles/effective/agents/$AGENT_ID" \
   | jq -r '.profileIds[0]')
 ```
@@ -114,8 +121,7 @@ Expected: `connectionStatus: "active"`, one profile bound to the company, one `r
 ## Step 3 — Confirm the effective profile
 
 ```sh
-curl -fsS \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/profiles/effective/agents/$AGENT_ID" \
   | jq '{profileIds, allowedToolNames}'
 ```
@@ -129,8 +135,7 @@ Gateway sessions are scoped to an active heartbeat run. When a board key mints t
 Grab the most recent active run for the demo agent:
 
 ```sh
-export RUN_ID=$(curl -fsS \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+export RUN_ID=$(board_curl -fsS \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/heartbeat-runs?agentId=$AGENT_ID&limit=20" \
   | jq -r '[.[] | select(.status == "running")] | first | .id')
 
@@ -140,8 +145,7 @@ test -n "$RUN_ID" || { echo "No active run for agent — start one before record
 Mint the session:
 
 ```sh
-SESSION=$(curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+SESSION=$(board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-gateway/sessions" \
   -d '{
@@ -228,8 +232,7 @@ In the UI, switch to the **Audit** tab and find the approval card. Point at the 
 Approve via the API for the recording (the UI button does the same thing). The approval endpoint requires `companyId` (in the body or as a query parameter):
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-gateway/action-requests/$ACTION_REQUEST_ID/approve" \
   -d '{ "companyId": "'"$COMPANY_ID"'" }' \
@@ -279,8 +282,7 @@ Expected: `status: "completed"`, `result` content shows `{ "found": true, "key":
 Skip this on a 5-minute recording. Include it for the 10-minute version because it shows the operator-side automation story.
 
 ```sh
-curl -fsS -X POST \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS -X POST \
   -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/action-requests/$ACTION_REQUEST_ID/trust-rule" \
   -d '{
@@ -304,8 +306,7 @@ Spoken note:
 Pull the audit timeline for the demo:
 
 ```sh
-curl -fsS \
-  -H "Authorization: Bearer $BOARD_API_KEY" \
+board_curl -fsS \
   "$PAPERCLIP_URL/api/tool-gateway/audit?companyId=$COMPANY_ID&limit=20" \
   | jq '[.[] | {createdAt, action, tool: .details.tool, decision: .details.decision, reasonCode: .details.reasonCode}]'
 ```
@@ -349,17 +350,17 @@ Run these if you want the connection and application out of the way as well. Ski
 
 ```sh
 # Revoke the trust rule (if you created one in Step 11)
-curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X POST -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/companies/$COMPANY_ID/tools/trust-rules/$TRUST_RULE_POLICY_ID/revoke" \
   -d '{ "reason": "Demo cleanup." }' | jq '{id, enabled}'
 
 # Disable the connection
-curl -fsS -X PATCH -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X PATCH -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-connections/$CONNECTION_ID" \
   -d '{ "enabled": false, "status": "disabled" }' | jq '{id, enabled, status}'
 
 # Archive the application
-curl -fsS -X PATCH -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: application/json" \
+board_curl -fsS -X PATCH -H "Content-Type: application/json" \
   "$PAPERCLIP_URL/api/tool-applications/$APPLICATION_ID" \
   -d '{ "status": "archived" }' | jq '{id, status}'
 ```

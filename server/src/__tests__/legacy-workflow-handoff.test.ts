@@ -9,7 +9,9 @@ const run = { id: "55555555-5555-4555-8555-555555555555", companyId: issue.compa
   runtimeMode: "legacy", status: "running", contextSnapshot: { issueId: issue.id } };
 const policy = normalizeIssueExecutionPolicy({ stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewer }] }] })!;
 const transition = applyIssueExecutionPolicyTransition({ issue, policy, requestedStatus: "done", requestedAssigneePatch: {},
-  actor: { agentId: worker }, commentBody: "Ready for review" });
+  actor: { agentId: worker }, commentBody: "Ready for review",
+  // R-1: a submit names its candidate.
+  candidateSubmission: { kind: "git_commit", sha: "1".repeat(40), repositoryId: "github.com/acme/app", verification: "declared" } });
 const input = { actor: { type: "agent", source: "agent_jwt", agentId: worker, runId: run.id }, issue, run,
   targetAgentId: reviewer, targetUserId: null, workflowControlledAssignment: transition.workflowControlledAssignment,
   explicitAssignee: false, status: transition.patch.status, executionState: transition.patch.executionState };

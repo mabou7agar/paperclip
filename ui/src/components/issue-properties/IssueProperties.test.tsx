@@ -461,3 +461,54 @@ describe("IssueProperties lazy query gating", () => {
     expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "blocker")).toHaveLength(1);
   });
 });
+
+describe("IssueProperties review submit", () => {
+  const SHA = "d".repeat(40);
+
+  it("opens the candidate form from Run review now and sends the named commit", async () => {
+    const onUpdate = vi.fn();
+    const onSubmitForReview = vi.fn(async () => undefined);
+    const issue = makeIssue({
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: "11111111-1111-4111-8111-111111111111",
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: "22222222-2222-4222-8222-222222222222", type: "agent", agentId: "33333333-3333-4333-8333-333333333333", userId: null }],
+        }],
+      },
+    } as Partial<Issue>);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={issue} onUpdate={onUpdate} onSubmitForReview={onSubmitForReview} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const button = [...container.querySelectorAll("button")].find((b) => b.textContent === "Run review now");
+    expect(button).toBeDefined();
+    await act(async () => { button!.click(); });
+    // The button no longer fires a bare status change.
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(onSubmitForReview).not.toHaveBeenCalled();
+
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="review-candidate-sha"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, SHA);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="review-candidate-submit"]')!.click();
+    });
+    expect(onSubmitForReview).toHaveBeenCalledWith({
+      status: "in_review",
+      reviewRequest: { instructions: `Review commit ${SHA}`, candidateSha: SHA },
+    });
+  });
+});

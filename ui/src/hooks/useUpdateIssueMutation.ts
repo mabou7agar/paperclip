@@ -1,3 +1,4 @@
+import { isReviewCandidateRefusal } from "../lib/review-candidate";
 import { useCallback, useMemo, useRef } from "react";
 import {
   useQueryClient,
@@ -19,6 +20,8 @@ export interface UpdateIssueVariables {
   /** Issue id or identifier. */
   id: string;
   data: Record<string, unknown>;
+  /** The caller shows a review-candidate refusal inline, so no error toast for it. Never sent to the server. */
+  inlineReviewRefusal?: boolean;
 }
 
 /** One cached copy of the issue, as it was before and right after the optimistic update. */
@@ -256,9 +259,10 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
     onSuccess: (result: IssueUpdateResponse, variables: UpdateIssueVariables) => {
       onSuccess?.(result, variables);
     },
-    onError: (error: Error, _variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {
+    onError: (error: Error, variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {
       if (context) rollbackOptimisticIssueUpdate(queryClient, context.refs, context.rollback);
       if (error instanceof TaskCancellationDismissedError) return;
+      if (variables?.inlineReviewRefusal && isReviewCandidateRefusal(error)) return;
       if (error instanceof SubtaskCancellationError) {
         pushToast({ title: "Some subtasks could not be canceled", body: error.message, tone: "error" });
         return;
