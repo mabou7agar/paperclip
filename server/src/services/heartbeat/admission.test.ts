@@ -8,6 +8,7 @@ import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/he
 import { createHeartbeatQueue } from "./queue.js";
 import * as capacity from "./admission-capacity.js";
 import { reserveAdmission } from "./admission.js";
+import { isFastLane, withExistingFastLane } from "./timer-policy.js";
 import { adaptiveAdmissionPolicy } from "../../config.js";
 
 const GiB = 1024 ** 3;
@@ -81,12 +82,23 @@ it("lets a fast-lane run start on a busy host, within its own places and never w
     expect(await at(10, 0, { memoryUsed: 18 * GiB })).toBe(false);
     expect(await at(10, 0, { hostAvailable: 5 * GiB }, 3)).toBe(false);
     expect(await at(10, 0, { memoryUsed: NaN })).toBe(false);
-    expect(await at(10, 0, { idleCpus: NaN })).toBe(false);
+    for (const metric of ["idleCpus", "cpuUsed", "hostCpus", "cpuLimit"])
+      expect(await at(10, 0, { [metric]: NaN })).toBe(false);
     // Zero places turns it off; a full fast lane still uses normal places.
     vi.stubEnv("PAPERCLIP_ADMISSION_FAST_LANE_SLOTS", "0");
     expect(await at(10, 0)).toBe(false);
     expect(await at(3, 2)).toBe(true);
   } finally { vi.unstubAllEnvs(); }
+});
+
+it("keeps an agent's own lane when settings come from an import or a plugin", () => {
+  const on = { heartbeat: { fastLane: true, enabled: false } }, off = { heartbeat: { enabled: false } };
+  expect(withExistingFastLane(on)).toEqual(off);
+  expect(withExistingFastLane(on, off)).toEqual(off);
+  expect(withExistingFastLane(off, on)).toEqual(on);
+  expect(withExistingFastLane({}, on)).toEqual({ heartbeat: { fastLane: true } });
+  expect(withExistingFastLane({ a: 1 })).toEqual({ a: 1 });
+  expect(isFastLane({ heartbeat: { fastLane: "true" } })).toBe(false);
 });
 
 it("averages processor use over fifteen seconds instead of one moment", async () => {

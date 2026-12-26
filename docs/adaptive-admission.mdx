@@ -22,6 +22,10 @@ Invalid values use the default.
 
 An agent that answers people, such as a dispatcher, should not wait behind long jobs. Set `runtimeConfig.heartbeat.fastLane` to `true` on that agent. Its runs may then start when the processor is busy or every normal place is taken, up to the number of fast-lane places. The memory limit, the agent's own run limit and one run per checkout still apply. Once the fast-lane places are taken, its runs wait for a normal place like any other.
 
+Only an instance administrator can turn it on or off, because its places are shared by the whole instance. Agents and other board users are refused, also when they create an agent or roll its settings back. A company import or a plugin cannot change it.
+
+All active runs of fast-lane agents count towards the fast-lane places, including those that started in a normal place.
+
 Keep it for agents with short runs. The setting is read for every start, so changing it needs no restart.
 
 When a queue pass offers capacity to several agents, the agent with the most urgent queued task goes first, then the one waiting longest. A run that has waited an hour counts as at least high priority. A new request, or an agent finishing a run, can still take a free slot directly, without waiting for such a pass.
