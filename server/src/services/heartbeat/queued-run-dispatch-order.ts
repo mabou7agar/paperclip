@@ -84,6 +84,8 @@ export function queuedRunDispatchClass(run: QueuedRunDispatchFacts, now: Date): 
 // starts that would otherwise go to agent work.
 const CLASS_TIER: Record<QueuedRunDispatchClass, number> = { person: 0, work: 1, recovery: 2, recovery_backlog: 3 };
 const NOT_READY_RANK = 3;
+/** What `issueRunPriorityRank` returns for a critical task. */
+const CRITICAL_PRIORITY_RANK = 0;
 const NOT_READY_TIER = 4;
 
 const isReady = (run: QueuedRunDispatchFacts) => run.readinessRank < NOT_READY_RANK;
@@ -197,9 +199,12 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
     return runClass === "recovery_backlog" && hasQueuedRunAged(run, now) ? CLASS_TIER.recovery : CLASS_TIER[runClass];
   };
   const backgroundRank = (run: T) => (isBackgroundAutomationRun(run) ? 1 : 0);
+  // A new critical task must not wait behind every task that is already in progress.
+  const criticalRank = (run: T) => (run.priorityRank === CRITICAL_PRIORITY_RANK ? 0 : 1);
   return [...runs].sort((left, right) =>
     tier(left) - tier(right)
     || backgroundRank(left) - backgroundRank(right)
+    || criticalRank(left) - criticalRank(right)
     || left.readinessRank - right.readinessRank
     || left.priorityRank - right.priorityRank
     || left.createdAt.getTime() - right.createdAt.getTime());

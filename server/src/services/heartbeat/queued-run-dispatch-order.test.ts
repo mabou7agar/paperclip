@@ -134,9 +134,29 @@ describe("queued run dispatch order", () => {
     const earlier = run({ wakeReason: "issue_assigned", createdAt: minutesAgo(5) });
     const urgent = run({ wakeReason: "issue_assigned", priorityRank: 0, createdAt: minutesAgo(1) });
     const inProgress = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 3, createdAt: minutesAgo(1) });
-    const todo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(9) });
+    const todo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 1, createdAt: minutesAgo(9) });
     const ordered = orderQueuedRunsForDispatch([todo, later, earlier, urgent, inProgress], { now, startsSinceRecovery: 0 });
     expect(ordered.map(entry => entry.id)).toEqual([urgent.id, earlier.id, later.id, inProgress.id, todo.id]);
+  });
+
+  it("starts a new critical task before other tasks that are already in progress", () => {
+    const inProgress = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 1, createdAt: minutesAgo(9) });
+    const criticalTodo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(1) });
+    const criticalInProgress = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 0, createdAt: minutesAgo(1) });
+    const order = (runs: QueuedRunDispatchFacts[]) =>
+      orderQueuedRunsForDispatch(runs, { now, startsSinceRecovery: 0 }).map(entry => entry.id);
+    const expected = [criticalInProgress.id, criticalTodo.id, inProgress.id];
+    expect(order([inProgress, criticalTodo, criticalInProgress])).toEqual(expected);
+    expect(queuedRunDispatchLine([inProgress, criticalTodo, criticalInProgress], { now, startsSinceRecovery: 0 })
+      .map(entry => entry.id)).toEqual(expected);
+  });
+
+  it("keeps a critical task in its own tier and never starts it before it is ready", () => {
+    const person = run({ wakeReason: "issue_assigned", personTask: true, readinessRank: 1, priorityRank: 3 });
+    const criticalWork = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 0 });
+    const criticalBlocked = run({ wakeReason: "issue_assigned", personTask: true, readinessRank: 3, priorityRank: 0 });
+    expect(orderQueuedRunsForDispatch([criticalBlocked, criticalWork, person], { now, startsSinceRecovery: 0 })
+      .map(entry => entry.id)).toEqual([person.id, criticalWork.id, criticalBlocked.id]);
   });
 
   it("starts an old queued continuation within a bounded number of starts while fresh agent and recovery work keeps arriving", () => {
