@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { logger } from "../middleware/logger.js";
 
@@ -12,7 +13,10 @@ const SEEDS_KEPT = 2;
 const STAGING_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const SEED_NAME = /^(\d{13})-([a-f0-9]{40}|[a-f0-9]{64})$/;
 
-export type SeedGitResult = { code: number | null; stdout: string; stderr: string };
+/** File lists must arrive whole. A runner must not cut output below this size. */
+export const SEED_GIT_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+export type SeedGitResult = { code: number | null; stdout: string; stderr: string; stdoutTruncated?: boolean };
 /** Runs Git and reports a non-zero exit in `code`. It may throw when Git cannot run. */
 export type SeedGit = (args: string[], cwd: string) => Promise<SeedGitResult>;
 
@@ -38,14 +42,23 @@ export function worktreeSeedRoot(env: NodeJS.ProcessEnv = process.env): string |
 async function must(git: SeedGit, args: string[], cwd: string): Promise<string> {
   const result = await git(args, cwd);
   if (result.code !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.trim() || result.code}`);
+  if (result.stdoutTruncated) throw new Error(`git ${args[0]} returned too much output`);
   return result.stdout;
 }
+
+const names = (output: string) => output.split("\0").filter(Boolean);
 
 /** Seeds hold checked-out bytes, so repositories and checkout settings that can
  * produce different bytes for the same commit never share one. */
 async function seedKey(git: SeedGit, worktree: string) {
   const common = (await must(git, ["rev-parse", "--path-format=absolute", "--git-common-dir"], worktree)).trim();
-  const settings = await git(["config", "--get-regexp", "^(core\\.(autocrlf|eol|safecrlf|symlinks|filemode|sparsecheckout)|filter\\.)"], worktree);
+  // These change file bytes outside the commit, so a seed could not be verified.
+  const converting = await git(["config", "--get-regexp", "^core\\.(autocrlf|eol|attributesfile|sparsecheckout)$"], worktree);
+  if (converting.code !== 1) throw new Error("the repository converts files on checkout");
+  if (await fs.stat(path.join(common, "info", "attributes")).then(stat => stat.size > 0, () => false)) {
+    throw new Error("the repository has private file attributes");
+  }
+  const settings = await git(["config", "--get-regexp", "^(core\\.(symlinks|filemode)|filter\\.)"], worktree);
   if (settings.code !== 0 && settings.code !== 1) throw new Error("checkout settings are unreadable");
   return createHash("sha256").update(await fs.realpath(common)).update("\0").update(settings.stdout).digest("hex").slice(0, 32);
 }
@@ -83,6 +96,46 @@ async function createSeed(git: SeedGit, worktree: string, directory: string, com
   }
 }
 
+/** Attributes decide the bytes Git writes, so a seed fits only commits with the same ones. */
+async function seedFits(git: SeedGit, worktree: string, seedCommit: string, commit: string) {
+  const changed = await git(["diff", "--name-only", "--no-renames", "-z", seedCommit, commit, "--", ":(glob)**/.gitattributes"], worktree);
+  return changed.code === 0 && !changed.stdoutTruncated && changed.stdout === "";
+}
+
+/** `git ls-files --others` hides a nested `.git` and everything inside a
+ * submodule, so compare the real files with the index instead. */
+async function assertOnlyIndexedFiles(git: SeedGit, worktree: string) {
+  const files = new Set<string>();
+  const directories = new Set<string>();
+  for (const entry of names(await must(git, ["ls-files", "--stage", "-z"], worktree))) {
+    const name = entry.slice(entry.indexOf("\t") + 1);
+    (entry.startsWith("160000 ") ? directories : files).add(name);
+    for (let parent = path.posix.dirname(name); parent !== "."; parent = path.posix.dirname(parent)) directories.add(parent);
+  }
+  const walk = async (relative: string): Promise<void> => {
+    for (const entry of await fs.readdir(path.join(worktree, relative), { withFileTypes: true })) {
+      const name = relative ? `${relative}/${entry.name}` : entry.name;
+      if (name === ".git") continue;
+      const known = entry.isDirectory() ? directories.has(name) : (entry.isFile() || entry.isSymbolicLink()) && files.has(name);
+      if (!known) throw new Error("the seed holds files outside its commit");
+      if (entry.isDirectory()) await walk(name);
+    }
+  };
+  await walk("");
+}
+
+const CONVERTING_ATTRIBUTES = ["eol", "crlf", "ident", "filter", "working-tree-encoding"];
+
+/** A raw comparison cannot judge files that Git converts on checkout, so Git writes those itself. */
+async function rewriteConvertedFiles(git: SeedGit, worktree: string) {
+  const converted = new Set<string>();
+  for (const attribute of CONVERTING_ATTRIBUTES) {
+    for (const name of names(await must(git, ["ls-files", "-z", "--", ":/", `:(exclude,attr:!${attribute})`], worktree))) converted.add(name);
+  }
+  for (const name of converted) await fs.rm(path.join(worktree, name), { force: true });
+  if (converted.size > 0) await must(git, ["reset", "--hard", "--quiet", "HEAD"], worktree);
+}
+
 async function removeCheckoutFiles(worktree: string) {
   for (const name of await fs.readdir(worktree)) {
     if (name !== ".git") await fs.rm(path.join(worktree, name), { recursive: true, force: true });
@@ -93,8 +146,9 @@ async function removeCheckoutFiles(worktree: string) {
  * Fill a worktree made with `--no-checkout`. A shared seed supplies the files
  * as copy-on-write clones, and Git rewrites only what differs from the
  * worktree's commit. The new index holds no file stats, so Git compares the
- * content of every file: a damaged or altered seed cannot reach a task. Any
- * problem ends in Git's normal full checkout.
+ * raw bytes of every file, and files outside the commit are refused: a damaged
+ * or altered seed cannot reach a task. Any problem ends in Git's normal full
+ * checkout.
  */
 export async function populateWorktree(input: {
   git: SeedGit; worktree: string; seedRoot: string; now?: number; copyMode?: number;
@@ -106,9 +160,13 @@ export async function populateWorktree(input: {
     const directory = path.join(input.seedRoot, await seedKey(git, worktree));
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     await withSeedLock(directory, async () => {
-      let seed = (await listSeeds(directory))[0];
-      if (!seed || now - seed.createdAt > SEED_MAX_AGE_MS
-        || (await git(["cat-file", "-e", `${seed.commit}^{tree}`], worktree)).code !== 0) {
+      let seed: Awaited<ReturnType<typeof listSeeds>>[number] | undefined;
+      for (const candidate of await listSeeds(directory)) {
+        if (now - candidate.createdAt > SEED_MAX_AGE_MS || !await seedFits(git, worktree, candidate.commit, commit)) continue;
+        seed = candidate;
+        break;
+      }
+      if (!seed) {
         seed = await createSeed(git, worktree, directory, commit, now);
         await pruneSeeds(directory, now);
       }
@@ -117,12 +175,15 @@ export async function populateWorktree(input: {
         await fs.cp(seed.path, worktree, { recursive: true, force: false, verbatimSymlinks: true,
           mode: input.copyMode ?? constants.COPYFILE_FICLONE_FORCE });
         await must(git, ["read-tree", seed.commit], worktree);
+        await assertOnlyIndexedFiles(git, worktree);
+        // Git normally ignores line-ending differences. Without attributes it compares raw bytes.
+        const emptyTree = (await must(git, ["hash-object", "-t", "tree", os.devNull], worktree)).trim();
         // Exit 1 only reports files that differ. The reset below rewrites them.
-        const refreshed = await git(["update-index", "-q", "--refresh"], worktree);
+        const refreshed = await git([`--attr-source=${emptyTree}`, "-c", "core.autocrlf=false", "update-index", "-q", "--refresh"], worktree);
         if (refreshed.code !== 0 && refreshed.code !== 1) throw new Error("the seed index could not be refreshed");
         await must(git, ["reset", "--hard", "--quiet", "HEAD"], worktree);
+        await rewriteConvertedFiles(git, worktree);
         await must(git, ["diff-index", "--quiet", "HEAD", "--"], worktree);
-        if (await must(git, ["ls-files", "--others", "-z"], worktree)) throw new Error("the seed holds files outside the commit");
       } catch (error) {
         // Never offer a seed again after it failed.
         await fs.rm(seed.path, { recursive: true, force: true });
@@ -149,9 +210,16 @@ export async function addWorktreeFromSeed(input: {
   const position = input.args.indexOf("add") + 1;
   const added = await input.git([...input.args.slice(0, position), "--no-checkout", ...input.args.slice(position)], input.cwd);
   if (added.code !== 0) return added;
-  const { result } = await populateWorktree({ git: input.git, worktree: input.worktree, seedRoot, copyMode: input.copyMode });
-  if (result.code === 0) return added;
-  // Git removes the worktree itself when its own checkout fails.
-  await input.git(["worktree", "remove", "--force", input.worktree], input.cwd).catch(() => undefined);
-  return result;
+  // Git removes the worktree itself when its own checkout fails. A half-filled
+  // one must not stay registered, or a later run could accept it.
+  const discard = () => input.git(["worktree", "remove", "--force", input.worktree], input.cwd).catch(() => undefined);
+  try {
+    const { result } = await populateWorktree({ git: input.git, worktree: input.worktree, seedRoot, copyMode: input.copyMode });
+    if (result.code === 0) return added;
+    await discard();
+    return result;
+  } catch (error) {
+    await discard();
+    throw error;
+  }
 }

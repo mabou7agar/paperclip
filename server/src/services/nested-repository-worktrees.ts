@@ -11,7 +11,7 @@ import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { deriveRepoNameFromRepoUrl } from "./managed-project-checkout-name.js";
 import { scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
-import { addWorktreeFromSeed } from "./worktree-seeds.js";
+import { addWorktreeFromSeed, SEED_GIT_OUTPUT_BYTES } from "./worktree-seeds.js";
 
 const NESTED_WORKTREE_GIT_TIMEOUT_MS = 10 * 60 * 1000;
 const NESTED_WORKTREE_BRANCH = /^paperclip\/[a-f0-9]{12}\/./;
@@ -19,11 +19,11 @@ export const OWNED_NESTED_REF_LIMIT = 64;
 export const DETACHED_REPOSITORIES_DIR = path.join(".paperclip-runtime", "detached-repositories");
 
 export type LinkedNestedCheckout = { checkout: string; base: string; gitDir: string; admin: string; branchPrefix: string };
-type GitInvocation = { configArgs?: string[]; env?: Record<string, string>; timeout?: number; network?: boolean };
+type GitInvocation = { configArgs?: string[]; env?: Record<string, string>; timeout?: number; network?: boolean; maxBuffer?: number };
 
 async function git(cwd: string, args: string[], options: GitInvocation = {}) {
   const result = await serverGit([...options.configArgs ?? [], "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-    timeout: options.timeout ?? 60_000, maxBuffer: 16 * 1024 * 1024, network: options.network,
+    timeout: options.timeout ?? 60_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, network: options.network,
     env: { ...sanitizeRuntimeServiceBaseEnv(process.env), GIT_TERMINAL_PROMPT: "0", ...options.env },
   });
   return result.stdout;
@@ -33,7 +33,8 @@ async function addWorktree(base: string, cwd: string, args: string[]) {
   const added = await addWorktreeFromSeed({ args, cwd: base, worktree: cwd,
     git: async (command, directory) => {
       try {
-        return { code: 0, stdout: await git(directory, command, { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS }), stderr: "" };
+        return { code: 0, stdout: await git(directory, command,
+          { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS, maxBuffer: SEED_GIT_OUTPUT_BYTES }), stderr: "" };
       } catch (error) {
         // Only an exit code is an answer from Git. Everything else stays an error.
         const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };

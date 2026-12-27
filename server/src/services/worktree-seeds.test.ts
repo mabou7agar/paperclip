@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -8,6 +8,9 @@ import { addWorktreeFromSeed, populateWorktree, worktreeSeedRoot, type SeedGit }
 
 // Test hosts may have no copy-on-write filesystem. A plain copy exercises the same steps.
 const copyMode = constants.COPYFILE_FICLONE;
+// Comparing raw bytes needs `git --attr-source`. Older versions always check out every file.
+const [major, minor] = execFileSync("git", ["--version"], { encoding: "utf8" }).match(/(\d+)\.(\d+)/)!.slice(1).map(Number);
+const supported = major! > 2 || (major === 2 && minor! >= 41);
 const DAY = 24 * 60 * 60 * 1000;
 let root: string;
 let repo: string;
@@ -16,7 +19,8 @@ let commands: string[][];
 
 const git: SeedGit = (args, cwd) => new Promise(resolve => {
   commands.push(args);
-  execFile("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-C", cwd, ...args], (error, stdout, stderr) =>
+  execFile("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-C", cwd, ...args],
+    { env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" } }, (error, stdout, stderr) =>
     resolve({ code: error ? Number(error.code) : 0, stdout, stderr }));
 });
 const ok = async (args: string[], cwd = repo) => {
@@ -50,7 +54,7 @@ beforeEach(async () => {
 });
 afterEach(() => fs.rm(root, { recursive: true, force: true }));
 
-describe("worktree seeds", () => {
+describe.skipIf(!supported)("worktree seeds", () => {
   it("is off unless an absolute directory is configured", async () => {
     expect(worktreeSeedRoot({})).toBeNull();
     expect(worktreeSeedRoot({ PAPERCLIP_WORKTREE_SEED_DIR: "relative" })).toBeNull();
@@ -120,12 +124,76 @@ describe("worktree seeds", () => {
     expect(await read("one", "a.txt")).toBe("one\n");
   });
 
-  it("keeps the worktree's own Git link when a seed holds one", async () => {
+  it.each([".git", "dir with space/.git"])("refuses a seed with a planted %s", async name => {
     await add("one");
-    await fs.writeFile(path.join((await seeds())[0]!, ".git"), "gitdir: /elsewhere\n");
+    await fs.writeFile(path.join((await seeds())[0]!, name), "gitdir: /elsewhere\n");
     expect((await add("two")).code).toBe(0);
     expect(await ok(["symbolic-ref", "--short", "HEAD"], path.join(root, "two"))).toBe("task/two");
     expect(await clean("two")).toBe("");
+    await expect(read("two", "dir with space/.git")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses a seed with files inside a submodule folder", async () => {
+    await ok(["update-index", "--add", "--cacheinfo", `160000,${await ok(["rev-parse", "HEAD"])},module`]);
+    await ok(["commit", "-qm", "submodule"]);
+    await add("one");
+    await fs.mkdir(path.join((await seeds())[0]!, "module"), { recursive: true });
+    await fs.writeFile(path.join((await seeds())[0]!, "module", "planted.txt"), "planted\n");
+    expect((await add("two")).code).toBe(0);
+    expect(await fs.readdir(path.join(root, "two", "module"))).toEqual([]);
+    expect(await seeds()).toEqual([]);
+  });
+
+  it("repairs line endings that Git treats as equal", async () => {
+    await fs.writeFile(path.join(repo, ".gitattributes"), "* text=auto\n*.bat text eol=crlf\n");
+    await fs.writeFile(path.join(repo, "win.bat"), "echo\n");
+    await ok(["add", "-A"]);
+    await ok(["commit", "-qm", "attributes"]);
+    await add("one");
+    const [seed] = await seeds();
+    await fs.writeFile(path.join(seed!, "run.sh"), "#!/bin/sh\r\n");
+    await fs.writeFile(path.join(seed!, "win.bat"), "echo\n");
+    await add("two");
+    expect(await read("two", "run.sh")).toBe("#!/bin/sh\n");
+    expect(await read("two", "win.bat")).toBe("echo\r\n");
+    expect(await clean("two")).toBe("");
+    expect(await seeds()).toEqual([seed]);
+  });
+
+  it("makes a new seed when only attributes changed", async () => {
+    await fs.writeFile(path.join(repo, "dir with space", ".gitattributes"), "b.txt text eol=crlf\n");
+    await ok(["add", "-A"]);
+    await ok(["commit", "-qm", "crlf"]);
+    await add("one");
+    expect(await read("one", "dir with space/b.txt")).toBe("two\r\n");
+    await fs.writeFile(path.join(repo, "dir with space", ".gitattributes"), "b.txt text eol=lf\n");
+    await ok(["commit", "-qam", "lf"]);
+    await add("two");
+    expect(await read("two", "dir with space/b.txt")).toBe("two\n");
+    expect(await seeds()).toHaveLength(2);
+    await add("three", "main~1");
+    expect(await read("three", "dir with space/b.txt")).toBe("two\r\n");
+    expect(await seeds()).toHaveLength(2);
+  });
+
+  it("never copies from a seed when Git's output was cut", async () => {
+    const cut: SeedGit = async (args, cwd) => ({ ...await git(args, cwd), stdoutTruncated: args[0] === "ls-files" });
+    const target = path.join(root, "one");
+    await ok(["worktree", "add", "-q", "--no-checkout", "--detach", target, "main"]);
+    expect(await populateWorktree({ git: cut, worktree: target, seedRoot, copyMode })).toMatchObject({ seeded: false, result: { code: 0 } });
+    expect(await clean("one")).toBe("");
+  });
+
+  it("removes a half-filled worktree when Git times out, and passes the error on", async () => {
+    const target = path.join(root, "one");
+    const timeout: SeedGit = async (args, cwd) => {
+      if (args[0] === "reset") throw new Error("git timed out");
+      return git(args, cwd);
+    };
+    await expect(addWorktreeFromSeed({ git: timeout, cwd: repo, seedRoot, copyMode, worktree: target,
+      args: ["worktree", "add", "-b", "one", target, "main"] })).rejects.toThrow("git timed out");
+    await expect(fs.stat(target)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await ok(["worktree", "list", "--porcelain"])).not.toContain(target);
   });
 
   it("reports a failed add unchanged and makes no seed", async () => {
@@ -165,11 +233,10 @@ describe("worktree seeds", () => {
     for (const name of ["one", "two", "three"]) expect(await clean(name)).toBe("");
   });
 
-  it("does not share seeds between different line-ending settings", async () => {
-    await add("one");
+  it("does not use seeds when the repository converts line endings", async () => {
     await ok(["config", "core.autocrlf", "true"]);
-    await add("two");
-    expect(await fs.readdir(seedRoot)).toHaveLength(2);
-    expect(await read("two", "a.txt")).toBe("one\r\n");
+    expect((await add("one")).code).toBe(0);
+    expect(await read("one", "a.txt")).toBe("one\r\n");
+    await expect(fs.readdir(seedRoot)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

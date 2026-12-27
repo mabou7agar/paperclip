@@ -131,7 +131,7 @@ import {
 } from "./runtime-exposure/port-reservation.js";
 import { resolveTailscaleDnsName } from "./runtime-exposure/tailscale-hostname.js";
 import { collectNestedRepositoryWorktrees, releaseNestedRepositoryWorktrees } from "./nested-repository-worktrees.js";
-import { addWorktreeFromSeed } from "./worktree-seeds.js";
+import { addWorktreeFromSeed, SEED_GIT_OUTPUT_BYTES } from "./worktree-seeds.js";
 
 export function resolveShell(): string {
   const fallback = process.platform === "win32" ? "sh" : "/bin/sh";
@@ -3231,7 +3231,8 @@ async function runWorktreeAdd(args: string[], cwd: string, branchIndex: number) 
   let last: Awaited<ReturnType<typeof executeProcess>> | null = null;
   const result = await addWorktreeFromSeed({ args, cwd, worktree: args[branchIndex > 0 ? branchIndex + 2 : 2]!,
     git: async (command, directory) => {
-      last = await executeProcess({ command: "git", args: command, cwd: directory, timeoutMs: worktreeCreateLimits.timeoutMs });
+      last = await executeProcess({ command: "git", args: command, cwd: directory, timeoutMs: worktreeCreateLimits.timeoutMs,
+        maxStdoutBytes: SEED_GIT_OUTPUT_BYTES });
       return last;
     } });
   return { ...last!, ...result };

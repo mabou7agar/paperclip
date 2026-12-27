@@ -730,8 +730,11 @@ an absolute directory on the same filesystem as the worktrees. Paperclip then:
 1. keeps one clean checkout ("seed") per repository there, replaces it after a
    day, and keeps the newest two
 2. clones the seed's files into each new worktree, so only changed files use space
-3. lets Git compare every file with the task's commit, rewrite what differs and
-   refuse extra files
+3. lets Git compare the raw bytes of every file with the task's commit and
+   rewrite what differs, and refuses files outside the commit
+
+This needs Git 2.41 or newer. Repositories with `core.autocrlf`, `core.eol` or
+private attributes always get a full checkout.
 
 If the seed is missing, damaged or cannot be cloned, the task gets Git's normal
 full checkout and the server logs `shared worktree seed not used`. A seed that
