@@ -729,9 +729,9 @@ an absolute directory on the same filesystem as the worktrees. Paperclip then:
 
 1. keeps one clean checkout ("seed") per repository there, replaces it after a
    day, and keeps the newest two
-2. clones the seed's files into each new worktree, so only changed files use space
+2. clones the seed's tracked files into each new worktree, so only changed files use space
 3. lets Git compare the raw bytes of every file with the task's commit and
-   rewrite what differs, and refuses files outside the commit
+   rewrite what differs. Files outside the commit are never copied
 
 This needs Git 2.41 or newer. Repositories with `core.autocrlf`, `core.eol` or
 private attributes always get a full checkout.
@@ -742,5 +742,5 @@ failed is deleted. Existing worktrees are not changed, and removing the setting
 restores the default. The directory holds only files that Git can recreate, so
 it can be deleted at any time while Paperclip is stopped.
 
-Measured on a 651 MB repository: 6 MB of new space for each worktree instead of
-651 MB, and about 30 seconds to prepare instead of 10.
+Measured on a 651 MB repository: 5 MB of new space for each worktree instead of
+651 MB, and 48 seconds to prepare instead of 22 on a busy server.

@@ -109,12 +109,11 @@ describe.skipIf(!supported)("worktree seeds", () => {
     expect(await clean("two")).toBe("");
   });
 
-  it.each(["extra.txt", "ignored.txt"])("drops a seed that gained %s and still delivers a clean checkout", async name => {
+  it.each(["extra.txt", "ignored.txt"])("does not copy %s that a seed gained", async name => {
     await add("one");
     await fs.writeFile(path.join((await seeds())[0]!, name), "planted\n");
     expect((await add("two")).code).toBe(0);
     expect(await clean("two")).toBe("");
-    expect(await seeds()).toEqual([]);
   });
 
   it("falls back to a full checkout when files cannot be cloned", async () => {
@@ -124,7 +123,7 @@ describe.skipIf(!supported)("worktree seeds", () => {
     expect(await read("one", "a.txt")).toBe("one\n");
   });
 
-  it.each([".git", "dir with space/.git"])("refuses a seed with a planted %s", async name => {
+  it.each([".git", "dir with space/.git"])("does not copy a planted %s", async name => {
     await add("one");
     await fs.writeFile(path.join((await seeds())[0]!, name), "gitdir: /elsewhere\n");
     expect((await add("two")).code).toBe(0);
@@ -133,7 +132,7 @@ describe.skipIf(!supported)("worktree seeds", () => {
     await expect(read("two", "dir with space/.git")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("refuses a seed with files inside a submodule folder", async () => {
+  it("does not copy files inside a submodule folder", async () => {
     await ok(["update-index", "--add", "--cacheinfo", `160000,${await ok(["rev-parse", "HEAD"])},module`]);
     await ok(["commit", "-qm", "submodule"]);
     await add("one");
@@ -141,7 +140,22 @@ describe.skipIf(!supported)("worktree seeds", () => {
     await fs.writeFile(path.join((await seeds())[0]!, "module", "planted.txt"), "planted\n");
     expect((await add("two")).code).toBe(0);
     expect(await fs.readdir(path.join(root, "two", "module"))).toEqual([]);
-    expect(await seeds()).toEqual([]);
+    expect(await clean("two")).toBe("");
+  });
+
+  it("restores files a seed lost or replaced with a folder or a link", async () => {
+    await add("one");
+    const [seed] = await seeds();
+    await fs.rm(path.join(seed!, "a.txt"));
+    await fs.rm(path.join(seed!, "run.sh"));
+    await fs.mkdir(path.join(seed!, "run.sh"));
+    await fs.rm(path.join(seed!, "dir with space"), { recursive: true });
+    await fs.symlink("/etc", path.join(seed!, "dir with space"));
+    await add("two");
+    expect(await read("two", "a.txt")).toBe("one\n");
+    expect(await read("two", "run.sh")).toBe("#!/bin/sh\n");
+    expect(await read("two", "dir with space/b.txt")).toBe("two\n");
+    expect(await clean("two")).toBe("");
   });
 
   it("repairs line endings that Git treats as equal", async () => {

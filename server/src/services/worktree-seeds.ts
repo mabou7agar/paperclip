@@ -102,26 +102,41 @@ async function seedFits(git: SeedGit, worktree: string, seedCommit: string, comm
   return changed.code === 0 && !changed.stdoutTruncated && changed.stdout === "";
 }
 
-/** `git ls-files --others` hides a nested `.git` and everything inside a
- * submodule, so compare the real files with the index instead. */
-async function assertOnlyIndexedFiles(git: SeedGit, worktree: string) {
-  const files = new Set<string>();
+const COPIES_AT_ONCE = 16;
+
+/** Copies only the paths in the index, never what else the seed may hold. A
+ * missing or odd entry is left out, and Git writes that file itself. */
+async function copyIndexedFiles(git: SeedGit, seed: string, worktree: string, copyMode: number) {
+  const files: string[] = [];
   const directories = new Set<string>();
   for (const entry of names(await must(git, ["ls-files", "--stage", "-z"], worktree))) {
     const name = entry.slice(entry.indexOf("\t") + 1);
-    (entry.startsWith("160000 ") ? directories : files).add(name);
-    for (let parent = path.posix.dirname(name); parent !== "."; parent = path.posix.dirname(parent)) directories.add(parent);
+    if (entry.startsWith("160000 ")) directories.add(name);
+    else files.push(name);
+    const parent = path.posix.dirname(name);
+    if (parent !== ".") directories.add(parent);
   }
-  const walk = async (relative: string): Promise<void> => {
-    for (const entry of await fs.readdir(path.join(worktree, relative), { withFileTypes: true })) {
-      const name = relative ? `${relative}/${entry.name}` : entry.name;
-      if (name === ".git") continue;
-      const known = entry.isDirectory() ? directories.has(name) : (entry.isFile() || entry.isSymbolicLink()) && files.has(name);
-      if (!known) throw new Error("the seed holds files outside its commit");
-      if (entry.isDirectory()) await walk(name);
+  for (const directory of directories) await fs.mkdir(path.join(worktree, directory), { recursive: true });
+  let next = 0;
+  let failed = false;
+  const copy = async () => {
+    while (next < files.length && !failed) {
+      const name = files[next++]!;
+      const source = path.join(seed, name);
+      const target = path.join(worktree, name);
+      try {
+        const stat = await fs.lstat(source).catch(() => null);
+        if (stat?.isSymbolicLink()) await fs.symlink(await fs.readlink(source), target);
+        else if (stat?.isFile()) await fs.copyFile(source, target, copyMode);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   };
-  await walk("");
+  // Every copy must have stopped before the caller cleans up.
+  const results = await Promise.allSettled(Array.from({ length: COPIES_AT_ONCE }, copy));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 const CONVERTING_ATTRIBUTES = ["eol", "crlf", "ident", "filter", "working-tree-encoding"];
@@ -146,8 +161,8 @@ async function removeCheckoutFiles(worktree: string) {
  * Fill a worktree made with `--no-checkout`. A shared seed supplies the files
  * as copy-on-write clones, and Git rewrites only what differs from the
  * worktree's commit. The new index holds no file stats, so Git compares the
- * raw bytes of every file, and files outside the commit are refused: a damaged
- * or altered seed cannot reach a task. Any problem ends in Git's normal full
+ * raw bytes of every file, and only files of the seed's commit are copied: a
+ * damaged or altered seed cannot reach a task. Any problem ends in Git's normal full
  * checkout.
  */
 export async function populateWorktree(input: {
@@ -171,11 +186,8 @@ export async function populateWorktree(input: {
         await pruneSeeds(directory, now);
       }
       try {
-        // `force: false` keeps the worktree's own `.git` file, whatever the seed holds.
-        await fs.cp(seed.path, worktree, { recursive: true, force: false, verbatimSymlinks: true,
-          mode: input.copyMode ?? constants.COPYFILE_FICLONE_FORCE });
         await must(git, ["read-tree", seed.commit], worktree);
-        await assertOnlyIndexedFiles(git, worktree);
+        await copyIndexedFiles(git, seed.path, worktree, input.copyMode ?? constants.COPYFILE_FICLONE_FORCE);
         // Git normally ignores line-ending differences. Without attributes it compares raw bytes.
         const emptyTree = (await must(git, ["hash-object", "-t", "tree", os.devNull], worktree)).trim();
         // Exit 1 only reports files that differ. The reset below rewrites them.
