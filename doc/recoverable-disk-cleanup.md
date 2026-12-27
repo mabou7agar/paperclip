@@ -720,3 +720,24 @@ the old path. The workspace is
 rebuilt as a worktree of the shared clone at the standard location, with the saved commit
 and restore point imported and applied as before. Without a shared clone, the old
 behavior applies.
+
+## Shared starting copies for task worktrees
+
+By default every new task worktree is a full checkout. On a copy-on-write
+filesystem (Btrfs, or XFS with reflinks), set `PAPERCLIP_WORKTREE_SEED_DIR` to
+an absolute directory on the same filesystem as the worktrees. Paperclip then:
+
+1. keeps one clean checkout ("seed") per repository there, replaces it after a
+   day, and keeps the newest two
+2. clones the seed's files into each new worktree, so only changed files use space
+3. lets Git compare every file with the task's commit, rewrite what differs and
+   refuse extra files
+
+If the seed is missing, damaged or cannot be cloned, the task gets Git's normal
+full checkout and the server logs `shared worktree seed not used`. A seed that
+failed is deleted. Existing worktrees are not changed, and removing the setting
+restores the default. The directory holds only files that Git can recreate, so
+it can be deleted at any time while Paperclip is stopped.
+
+Measured on a 651 MB repository: 6 MB of new space for each worktree instead of
+651 MB, and about 30 seconds to prepare instead of 10.

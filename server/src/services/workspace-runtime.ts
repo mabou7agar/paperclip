@@ -131,6 +131,7 @@ import {
 } from "./runtime-exposure/port-reservation.js";
 import { resolveTailscaleDnsName } from "./runtime-exposure/tailscale-hostname.js";
 import { collectNestedRepositoryWorktrees, releaseNestedRepositoryWorktrees } from "./nested-repository-worktrees.js";
+import { addWorktreeFromSeed } from "./worktree-seeds.js";
 
 export function resolveShell(): string {
   const fallback = process.platform === "win32" ? "sh" : "/bin/sh";
@@ -3225,6 +3226,17 @@ function isGitConfigLockFailure(result: { code: number | null; stderr: string })
   return result.code !== 0 && /could not lock config file/i.test(result.stderr);
 }
 
+/** The callers pass `[path, ref]`, or `[-b, branch, path, ref]`. */
+async function runWorktreeAdd(args: string[], cwd: string, branchIndex: number) {
+  let last: Awaited<ReturnType<typeof executeProcess>> | null = null;
+  const result = await addWorktreeFromSeed({ args, cwd, worktree: args[branchIndex > 0 ? branchIndex + 2 : 2]!,
+    git: async (command, directory) => {
+      last = await executeProcess({ command: "git", args: command, cwd: directory, timeoutMs: worktreeCreateLimits.timeoutMs });
+      return last;
+    } });
+  return { ...last!, ...result };
+}
+
 async function executeGitCommand(args: string[], cwd: string) {
   if (args[0] !== "worktree" || args[1] !== "add") return executeProcess({ command: "git", args, cwd });
   return withRepositoryWorktreeLock(cwd, async () => {
@@ -3235,7 +3247,7 @@ async function executeGitCommand(args: string[], cwd: string) {
       args: ["rev-parse", "--verify", "--quiet", `${startPoint}^{commit}`], cwd }).then(result => result.code === 0 ? result.stdout.trim() : null)
       .catch(ifGitFails(() => null)) : null;
     for (let attempt = 0; ; attempt += 1) {
-      const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
+      const result = await runWorktreeAdd(args, cwd, branchIndex);
       if (!isGitConfigLockFailure(result)) return result;
       // `worktree add -b` creates the branch, then fails writing its upstream,
       // and adds no worktree. The branch did not exist before (otherwise git
