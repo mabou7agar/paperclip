@@ -11,6 +11,7 @@ import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { deriveRepoNameFromRepoUrl } from "./managed-project-checkout-name.js";
 import { scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
+import { addWorktreeFromSeed, SEED_GIT_OUTPUT_BYTES } from "./worktree-seeds.js";
 
 const NESTED_WORKTREE_GIT_TIMEOUT_MS = 10 * 60 * 1000;
 const NESTED_WORKTREE_BRANCH = /^paperclip\/[a-f0-9]{12}\/./;
@@ -18,14 +19,30 @@ export const OWNED_NESTED_REF_LIMIT = 64;
 export const DETACHED_REPOSITORIES_DIR = path.join(".paperclip-runtime", "detached-repositories");
 
 export type LinkedNestedCheckout = { checkout: string; base: string; gitDir: string; admin: string; branchPrefix: string };
-type GitInvocation = { configArgs?: string[]; env?: Record<string, string>; timeout?: number; network?: boolean };
+type GitInvocation = { configArgs?: string[]; env?: Record<string, string>; timeout?: number; network?: boolean; maxBuffer?: number };
 
 async function git(cwd: string, args: string[], options: GitInvocation = {}) {
   const result = await serverGit([...options.configArgs ?? [], "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-    timeout: options.timeout ?? 60_000, maxBuffer: 16 * 1024 * 1024, network: options.network,
+    timeout: options.timeout ?? 60_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, network: options.network,
     env: { ...sanitizeRuntimeServiceBaseEnv(process.env), GIT_TERMINAL_PROMPT: "0", ...options.env },
   });
   return result.stdout;
+}
+
+async function addWorktree(base: string, cwd: string, args: string[]) {
+  const added = await addWorktreeFromSeed({ args, cwd: base, worktree: cwd,
+    git: async (command, directory) => {
+      try {
+        return { code: 0, stdout: await git(directory, command,
+          { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS, maxBuffer: SEED_GIT_OUTPUT_BYTES }), stderr: "" };
+      } catch (error) {
+        // Only an exit code is an answer from Git. Everything else stays an error.
+        const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+        if (typeof failure.code !== "number" || command[0] === "worktree") throw error;
+        return { code: failure.code, stdout: String(failure.stdout ?? ""), stderr: String(failure.stderr ?? "") };
+      }
+    } });
+  if (added.code !== 0) throw new Error(added.stderr.trim() || "git worktree add failed");
 }
 
 async function missing(target: string) {
@@ -207,7 +224,7 @@ export async function addNestedRepositoryWorktree(input: {
       await removeStaleNestedRegistrations(input.base, cwd);
       await input.beforeAdd?.().catch((error: unknown) => { throw new NestedWorktreeAuthorizationFailure(error); });
       if (!branch) {
-        await git(input.base, ["worktree", "add", "--quiet", "--detach", cwd, start], { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS });
+        await addWorktree(input.base, cwd, ["worktree", "add", "--quiet", "--detach", cwd, start]);
         return { branchName: null };
       }
       const prefix = await nestedWorktreeBranchPrefix(cwd);
@@ -216,9 +233,8 @@ export async function addNestedRepositoryWorktree(input: {
       for (let attempt = 2; held.has(`refs/heads/${owned}`); attempt += 1) owned = `${prefix}r${attempt}/${branch}`;
       await git(input.base, ["check-ref-format", "--branch", owned]);
       const existing = (await git(input.base, ["rev-parse", "--verify", "-q", `refs/heads/${owned}`]).catch(ifGitFails(() => ""))).trim();
-      await git(input.base, existing ? ["worktree", "add", "--quiet", cwd, owned]
-        : ["worktree", "add", "--quiet", "--track", "-b", owned, cwd, start],
-      { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS });
+      await addWorktree(input.base, cwd, existing ? ["worktree", "add", "--quiet", cwd, owned]
+        : ["worktree", "add", "--quiet", "--track", "-b", owned, cwd, start]);
       return { branchName: owned };
     });
   } catch (error) {
@@ -246,7 +262,7 @@ export async function restoreNestedRepositoryWorktree(input: {
     const existing = input.branchName
       ? (await git(input.base, ["rev-parse", "--verify", "-q", `refs/heads/${input.branchName}`]).catch(ifGitFails(() => ""))).trim() : "";
     if (existing && existing !== input.commit) throw new Error("nested_worktree_branch_moved");
-    await git(input.base, ["worktree", "add", "--quiet", "--detach", cwd, input.commit], { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS });
+    await addWorktree(input.base, cwd, ["worktree", "add", "--quiet", "--detach", cwd, input.commit]);
     try {
       for (const commit of input.preserved ?? []) {
         await git(cwd, ["update-ref", "--no-deref", "-m", "paperclip: restore preserved history", "HEAD", commit]);
